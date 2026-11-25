@@ -40,6 +40,9 @@ if(PACKGUARD_ENABLE_SANITIZERS)
                     -fno-omit-frame-pointer)
   target_compile_options(packguard_build_options INTERFACE ${_pg_san_flags})
   target_link_options(packguard_build_options INTERFACE -fsanitize=address,undefined)
+  # Lets the worker sandbox keep stderr open and allow the few extra syscalls
+  # the sanitizer runtimes need to print a report (never in production).
+  target_compile_definitions(packguard_build_options INTERFACE PACKGUARD_SANITIZER_BUILD=1)
 endif()
 
 # --- Fuzzing instrumentation for the library --------------------------------

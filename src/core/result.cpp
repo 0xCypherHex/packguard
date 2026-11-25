@@ -31,6 +31,9 @@ ErrorCategory category_of(ErrorCode code) noexcept {
     case ErrorCode::SandboxUserNotFound:
     case ErrorCode::SandboxPrivDropFailed:
     case ErrorCode::SandboxVerificationFailed:
+    case ErrorCode::SandboxSetupFailed:
+    case ErrorCode::SandboxWorkerCrashed:
+    case ErrorCode::SandboxInterrupted:
       return ErrorCategory::Sandbox;
     case ErrorCode::ContainerMalformed:
     case ErrorCode::ContainerUnsupported:
@@ -86,6 +89,12 @@ std::string_view to_string(ErrorCode code) noexcept {
       return "sandbox_privdrop_failed";
     case ErrorCode::SandboxVerificationFailed:
       return "sandbox_verification_failed";
+    case ErrorCode::SandboxSetupFailed:
+      return "sandbox_setup_failed";
+    case ErrorCode::SandboxWorkerCrashed:
+      return "sandbox_worker_crashed";
+    case ErrorCode::SandboxInterrupted:
+      return "sandbox_interrupted";
     case ErrorCode::ContainerMalformed:
       return "container_malformed";
     case ErrorCode::ContainerUnsupported:

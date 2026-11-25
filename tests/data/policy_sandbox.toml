@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# Policy used by the corpus CLI tests. It allows the nobody/nogroup fallback
+# so that the suite also runs as root on hosts without the _packguard account.
+# Production policies must keep allow_nobody_fallback = false.
+schema_version = 1
+
+[policy]
+profile = "balanced"
+
+[sandbox]
+worker_user = "_packguard"
+allow_nobody_fallback = true

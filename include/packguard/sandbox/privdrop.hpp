@@ -7,6 +7,7 @@
 #include <sys/types.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -33,6 +34,16 @@ struct PrivDropOutcome {
 
 // Resolves a user name via getpwnam_r. SandboxUserNotFound if absent.
 [[nodiscard]] Result<Identity> resolve_user(const std::string& name);
+
+// True if any of the real, effective or saved UIDs is 0.
+[[nodiscard]] bool process_is_privileged() noexcept;
+
+// The identity drop_privileges_if_root() would switch to, without changing
+// anything: nullopt when the process is not privileged. Applies the same
+// fallback and UID/GID-0 refusal rules. The supervisor uses it to prepare
+// worker-owned workspaces before forking.
+[[nodiscard]] Result<std::optional<Identity>> resolve_worker_identity(
+    const std::string& target_user = "_packguard", FallbackPolicy fallback = FallbackPolicy::Deny);
 
 // If any of the real, effective or saved UIDs is 0:
 //   1. resolve `target_user` (or nobody/nogroup when the user is missing and

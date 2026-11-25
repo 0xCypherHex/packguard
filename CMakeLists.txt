@@ -75,6 +75,28 @@ add_library(
   src/rules/allowlist.cpp
   src/rules/scorer.cpp
   src/sandbox/privdrop.cpp
+  src/ingestion/manifest.cpp
+  src/ingestion/magic_bytes.cpp
+  src/ingestion/archive_reader.cpp
+  src/ingestion/ingest_common.cpp
+  src/ingestion/deb_reader.cpp
+  src/ingestion/arch_reader.cpp
+  src/ingestion/pkgbuild_reader.cpp
+  src/ingestion/metadata_parsers.cpp
+  src/ingestion/blob_store.cpp
+  src/analyzers/container_analyzer.cpp
+  src/sandbox/cancellation.cpp
+  src/sandbox/ipc_frames.cpp
+  src/sandbox/ipc_codec.cpp
+  src/sandbox/rlimits.cpp
+  src/sandbox/namespaces.cpp
+  src/sandbox/landlock.cpp
+  src/sandbox/seccomp.cpp
+  src/sandbox/workspace.cpp
+  src/sandbox/sandbox_setup.cpp
+  src/sandbox/worker_manager.cpp
+  src/sandbox/worker_roles.cpp
+  src/sandbox/backend.cpp
   src/reporting/sanitize.cpp
   src/reporting/terminal_reporter.cpp
   src/reporting/json_reporter.cpp
@@ -92,7 +114,7 @@ target_include_directories(
 target_link_libraries(
   packguard_lib
   PUBLIC OpenSSL::Crypto nlohmann_json::nlohmann_json packguard::tomlplusplus
-  PRIVATE packguard::cli11 packguard_build_options)
+  PRIVATE packguard::cli11 LibArchive::LibArchive packguard::seccomp packguard_build_options)
 
 add_executable(packguard src/main.cpp)
 target_include_directories(packguard PRIVATE "${PROJECT_SOURCE_DIR}/src")

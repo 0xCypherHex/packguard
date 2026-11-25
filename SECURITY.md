@@ -28,18 +28,22 @@ Treat the following as security vulnerabilities:
 * privilege-drop or sandbox escapes, or analysis of untrusted content while running as UID 0;
 * terminal escape-sequence or bidi injection that gets through the reporters;
 * policy-loading flaws that let an unprivileged user weaken a policy that root uses;
-* temporary files left behind, or files written outside their intended location.
+* temporary files left behind, or files written outside their intended location;
+* a worker that escapes its namespaces, Landlock domain or seccomp filter, or outlives its supervisor;
+* a decompression bomb or oversized input that exhausts memory, disk or time instead of failing closed.
 
 Out of scope: findings that need an attacker who already has root, and misconfigurations the documentation explicitly warns against (for example `allow_nobody_fallback = true`).
 
 ## Security invariants (by design)
 
-1. **Fail closed.** Worker crashes, signals, timeouts, decompression bombs, malformed archives, IPC/protocol errors and an unavailable analysis backend all exit with `1` or `2`, never `0`.
-2. **No untrusted parsing as root or in the parent process.** The parent only classifies targets by name and hashes them. Analysis runs in unprivileged workers, which drop privileges with `drop_privileges_if_root()`. That function verifies the drop and aborts the process if root can be regained.
+1. **Fail closed.** Worker crashes, signals, timeouts, decompression bombs, malformed archives, IPC/protocol errors, an unavailable analysis backend and install-time content that the build cannot analyse (the coverage gate) all exit with `1` or `2`, never `0`.
+2. **No untrusted parsing as root or in the parent process.** The parent only classifies targets by name, hashes them and passes descriptors to workers. Workers drop privileges with `drop_privileges_if_root()` before they read anything. That function verifies the drop and aborts the process if root can be regained. Workers then enter user, network, IPC and UTS namespaces, drop all capabilities, apply rlimits, Landlock and a seccomp allowlist. The `strict` profile refuses to run when namespaces or Landlock are unavailable.
 3. **Validated boundary.** Everything an analyzer returns is checked again before scoring: rule ids, enum ranges, weights, lengths and package names.
 4. **Strict policy.** Unknown keys, wrong types and out-of-range values are errors. As root, the policy file must be owned by root and must not be group- or world-writable.
 5. **Safe output.** Untrusted text is sanitised before it reaches a terminal. JSON output replaces invalid UTF-8 instead of aborting the report.
 6. **No shell.** PackGuard never calls `system()` or `popen()`. Subprocesses use `fork()`/`execve()` with explicit argument vectors.
+7. **Member names never touch the filesystem.** The ingestion worker stores regular-file payloads as flat blobs named by entry index, and only records links and special files. Traversal attempts are reported, never followed. Workspaces are private (0700), worker-owned, and removed without following symlinks.
+8. **Findings are bound to bytes.** Workers hash exactly the bytes they parse. A mismatch with the supervisor's digest (a file swapped between hashing and analysis) fails closed. Findings may only reference the artifact's digest or one of its members' digests.
 
 ## Supported versions
 

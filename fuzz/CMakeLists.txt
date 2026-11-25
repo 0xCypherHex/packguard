@@ -6,8 +6,15 @@
 #       -DPACKGUARD_ENABLE_SANITIZERS=ON -DCMAKE_BUILD_TYPE=Debug
 #   ./build-fuzz/fuzz/fuzz_policy_parser -max_total_time=60
 
-foreach(target fuzz_policy_parser fuzz_terminal_sanitizer fuzz_hook_input)
+foreach(target fuzz_policy_parser fuzz_terminal_sanitizer fuzz_hook_input fuzz_ipc_decoder)
   add_executable(${target} ${target}.cpp)
   target_link_libraries(${target} PRIVATE packguard_lib packguard_build_options)
   target_link_options(${target} PRIVATE -fsanitize=fuzzer)
 endforeach()
+
+# Phase 2: archive ingestion (magic bytes, libarchive, bomb guard, manifest,
+# IPC round trip, container analyzer). The source lives with the corpus
+# tests; seed it with the output of packguard_corpus_gen.
+add_executable(fuzz_archive_ingestion "${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_archive_ingestion.cpp")
+target_link_libraries(fuzz_archive_ingestion PRIVATE packguard_lib packguard_build_options)
+target_link_options(fuzz_archive_ingestion PRIVATE -fsanitize=fuzzer)

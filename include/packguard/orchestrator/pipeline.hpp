@@ -13,7 +13,8 @@
 //
 // If no backend is available the pipeline fails closed with
 // InternalAnalyzerUnavailable (exit 2). It never reports an artifact as
-// clean without analysing it.
+// clean without analysing it. The production backend is
+// sandbox::SandboxedAnalysisBackend (packguard/sandbox/backend.hpp).
 #pragma once
 
 #include <filesystem>
@@ -34,7 +35,8 @@ namespace packguard::orchestrator {
 struct ArtifactDescriptor {
   ArtifactKind kind{ArtifactKind::DebPackage};
   // DebPackage/ArchPackage: the package file. Pkgbuild: the build directory
-  // (sha256 is then the digest of its PKGBUILD). PackageDiff: the new package.
+  // or a lone PKGBUILD file (sha256 is the digest of the PKGBUILD).
+  // PackageDiff: the new package.
   std::filesystem::path path;
   Sha256Digest sha256;
   // PackageDiff only: the old package and the kind shared by both packages.
@@ -86,7 +88,8 @@ class Pipeline {
   [[nodiscard]] ScanResult scan_package(const std::filesystem::path& path,
                                         const ScanOptions& options);
 
-  // `packguard scan-pkgbuild <dir>` — a directory containing PKGBUILD.
+  // `packguard scan-pkgbuild <dir>` — a directory containing PKGBUILD, or a
+  // PKGBUILD file itself (which must be a regular file, never a symlink).
   [[nodiscard]] ScanResult scan_pkgbuild(const std::filesystem::path& directory,
                                          const ScanOptions& options);
 

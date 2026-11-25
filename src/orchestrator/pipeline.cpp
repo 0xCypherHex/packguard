@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 PackGuard Contributors
 
+#include <sys/stat.h>
+
 #include <string>
 #include <utility>
 
@@ -78,6 +80,35 @@ ScanResult Pipeline::scan_pkgbuild(const fs::path& directory, const ScanOptions&
   reporting::TargetInfo target;
   target.path = directory.string();
   target.kind = ArtifactKind::Pkgbuild;
+
+  // A lone PKGBUILD file is accepted as well as a build directory. It must be
+  // a regular file: a symlink named PKGBUILD is an attack, not a usage error.
+  struct stat lst {};
+  if (directory.filename() == kPkgbuildName && ::lstat(directory.c_str(), &lst) == 0 &&
+      !S_ISDIR(lst.st_mode)) {
+    auto fd = open_regular_file(directory, SymlinkPolicy::Refuse);
+    if (!fd) {
+      Error e = std::move(fd).error();
+      if (e.code == ErrorCode::IoNotRegularFile) {
+        e = Error{ErrorCode::ContainerMalformed,
+                  directory.string() +
+                      ": PKGBUILD must be a regular file, not a symlink, directory or device"};
+      }
+      return fail_scan(make_error(std::move(e), target));
+    }
+    auto digest = sha256_fd(fd->get(), kMaxPkgbuildBytes);
+    if (!digest) {
+      Error e = map_hash_error(std::move(digest).error());
+      e.message = directory.string() + ": " + e.message;
+      return fail_scan(make_error(std::move(e), target));
+    }
+    target.sha256 = *digest;
+    ArtifactDescriptor artifact;
+    artifact.kind = ArtifactKind::Pkgbuild;
+    artifact.path = directory;
+    artifact.sha256 = *digest;
+    return run(artifact, std::move(target), options);
+  }
 
   auto dir_fd = open_directory(directory);
   if (!dir_fd) {

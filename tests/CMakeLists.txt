@@ -4,6 +4,25 @@
 include(Catch)
 
 # ---------------------------------------------------------------------------
+# Reproducible synthetic adversarial corpus (see corpus/README.md)
+# ---------------------------------------------------------------------------
+add_library(packguard_corpus STATIC corpus/corpus_builder.cpp)
+target_include_directories(packguard_corpus PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/corpus")
+target_link_libraries(packguard_corpus PRIVATE LibArchive::LibArchive packguard_build_options)
+
+add_executable(packguard_corpus_gen corpus/generate_corpus.cpp)
+target_link_libraries(packguard_corpus_gen PRIVATE packguard_corpus packguard_build_options)
+
+set(PG_CORPUS "${CMAKE_CURRENT_BINARY_DIR}/corpus-fixtures")
+add_custom_command(
+  OUTPUT "${PG_CORPUS}/.stamp"
+  COMMAND packguard_corpus_gen "${PG_CORPUS}"
+  DEPENDS packguard_corpus_gen
+  COMMENT "Generating the synthetic adversarial corpus"
+  VERBATIM)
+add_custom_target(packguard_corpus_fixtures ALL DEPENDS "${PG_CORPUS}/.stamp")
+
+# ---------------------------------------------------------------------------
 # Unit tests (Catch2 v3)
 # ---------------------------------------------------------------------------
 add_executable(
@@ -17,18 +36,56 @@ add_executable(
   unit/test_reporters.cpp
   unit/test_pipeline.cpp
   unit/test_hook_input.cpp
-  unit/test_privdrop.cpp)
+  unit/test_privdrop.cpp
+  unit/test_magic_bytes.cpp
+  unit/test_manifest.cpp
+  unit/test_ingestion.cpp
+  unit/test_container_analyzer.cpp
+  unit/test_ipc.cpp
+  unit/test_sandbox_primitives.cpp)
 
 target_compile_definitions(packguard_unit_tests
                            PRIVATE PACKGUARD_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-target_link_libraries(packguard_unit_tests PRIVATE packguard_lib Catch2::Catch2WithMain
-                                                   packguard_build_options)
+target_link_libraries(packguard_unit_tests PRIVATE packguard_lib packguard_corpus
+                                                   Catch2::Catch2WithMain packguard_build_options)
 
 catch_discover_tests(
   packguard_unit_tests
   TEST_PREFIX "unit."
   DISCOVERY_MODE PRE_TEST
   PROPERTIES ENVIRONMENT "NO_COLOR=1")
+
+# ---------------------------------------------------------------------------
+# Integration tests: real sandboxed workers (fork, namespaces, Landlock,
+# seccomp), the backend over the adversarial corpus, and the pipeline.
+# ---------------------------------------------------------------------------
+add_executable(
+  packguard_integration_tests
+  integration/test_isolation_primitives.cpp
+  integration/test_worker_manager.cpp
+  integration/test_backend.cpp)
+target_include_directories(packguard_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unit")
+target_link_libraries(packguard_integration_tests PRIVATE packguard_lib packguard_corpus
+                                                          Catch2::Catch2WithMain packguard_build_options)
+catch_discover_tests(
+  packguard_integration_tests
+  TEST_PREFIX "integration."
+  DISCOVERY_MODE PRE_TEST
+  # Catch2 exits with 4 when a test SKIPs (e.g. a kernel without Landlock).
+  PROPERTIES ENVIRONMENT "NO_COLOR=1" TIMEOUT 300 SKIP_RETURN_CODE 4)
+
+# Running the suite as root drops worker privileges to the dedicated account,
+# exactly as in production. The corpus tests use a policy with the nobody
+# fallback; the Phase 1 CLI tests use the default policy and therefore need
+# the account (Debian: adduser --system --group --no-create-home _packguard).
+execute_process(COMMAND id -u OUTPUT_VARIABLE _pg_uid OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(_pg_uid STREQUAL "0")
+  execute_process(COMMAND getent passwd _packguard RESULT_VARIABLE _pg_has_user OUTPUT_QUIET)
+  if(NOT _pg_has_user EQUAL 0)
+    message(WARNING "Tests are configured as root but the '_packguard' account does not exist; "
+                    "scans with the default policy will fail closed with sandbox_user_not_found.")
+  endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # CLI tests: exact exit codes of the installed binary
@@ -84,7 +141,9 @@ packguard_cli_test(verify_short_hash_policy 1 STDERR_REGEX "64 hexadecimal"
 packguard_cli_test(verify_missing_policy 1 ARGS verify-policy "${PG_DATA}/does-not-exist.toml")
 
 # --- scan pipeline: fails closed without an analysis backend ---
-packguard_cli_test(scan_deb_fails_closed 2 STDERR_REGEX "internal_analyzer_unavailable"
+# Phase 2: the fixture ("!<arch>\n", no members) is now really parsed by the
+# sandboxed ingestion worker and rejected as malformed (still exit 2).
+packguard_cli_test(scan_deb_fails_closed 2 STDERR_REGEX "container_malformed"
                    ARGS scan --non-interactive "${PG_FIXTURES}/demo_1.0_amd64.deb")
 packguard_cli_test(scan_arch_fails_closed 2
                    ARGS scan "${PG_FIXTURES}/demo-1.0-1-x86_64.pkg.tar.zst")
@@ -113,3 +172,59 @@ packguard_cli_test(hook_apt_empty 0 STDIN "${PG_FIXTURES}/apt_empty.txt" ARGS sc
 packguard_cli_test(hook_apt_bad_input 1 STDIN "${PG_FIXTURES}/apt_bad.txt" ARGS scan-hook --apt)
 packguard_cli_test(hook_pacman_names_unverifiable 1 STDIN "${PG_FIXTURES}/pacman_names.txt"
                    ARGS scan-hook --pacman)
+
+# --- Phase 2: adversarial corpus through the sandboxed backend ---------------
+set(PG_SANDBOX_POLICY "${PG_DATA}/policy_sandbox.toml")
+# packguard_corpus_test(<name> <expected-exit> <fixture> [STDOUT_REGEX re] [STDERR_REGEX re] [EXTRA args...])
+function(packguard_corpus_test name expected fixture)
+  cmake_parse_arguments(PARSE_ARGV 3 T "" "STDOUT_REGEX;STDERR_REGEX;CMD" "EXTRA")
+  if(NOT T_CMD)
+    set(T_CMD scan)
+  endif()
+  packguard_cli_test(
+    "corpus.${name}" ${expected} STDOUT_REGEX "${T_STDOUT_REGEX}" STDERR_REGEX "${T_STDERR_REGEX}"
+    ARGS ${T_CMD} --non-interactive --policy "${PG_SANDBOX_POLICY}" ${T_EXTRA} "${PG_CORPUS}/${fixture}")
+  set_tests_properties("cli.corpus.${name}" PROPERTIES DEPENDS "" REQUIRED_FILES
+                                                       "${PG_CORPUS}/.stamp")
+endfunction()
+
+packguard_corpus_test(clean_deb 0 clean.deb STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(clean_zstd_deb 0 clean-zstd.deb)
+packguard_corpus_test(clean_gzip_deb 0 clean-gzip.deb)
+packguard_corpus_test(clean_arch_zst 0 clean.pkg.tar.zst STDOUT_REGEX "Package +packguard-fixture")
+packguard_corpus_test(clean_arch_xz 0 clean.pkg.tar.xz)
+packguard_corpus_test(clean_arch_gz 0 clean.pkg.tar.gz)
+packguard_corpus_test(clean_arch_uncompressed 0 clean.pkg.tar)
+packguard_corpus_test(zipslip_deb 30 zipslip.deb STDOUT_REGEX "CONT-ZIPSLIP-001")
+packguard_corpus_test(zipslip_arch 30 zipslip.pkg.tar.zst STDOUT_REGEX "CONT-ZIPSLIP-001")
+packguard_corpus_test(shadow_deb 30 shadow.deb STDOUT_REGEX "CONT-SHADOW-001")
+packguard_corpus_test(shadow_arch 30 shadow.pkg.tar.zst STDOUT_REGEX "CONT-SHADOW-001")
+packguard_corpus_test(device_deb 30 device.deb STDOUT_REGEX "CONT-DEV-001")
+packguard_corpus_test(device_arch 30 device.pkg.tar.zst STDOUT_REGEX "CONT-DEV-001")
+packguard_corpus_test(disguised_elf_deb 20 disguised-elf.deb STDOUT_REGEX "CONT-MAGIC-001")
+packguard_corpus_test(disguised_elf_arch 20 disguised-elf.pkg.tar.zst STDOUT_REGEX "CONT-MAGIC-001")
+packguard_corpus_test(polyglot_deb 20 polyglot.deb STDOUT_REGEX "CONT-POLYGLOT-001")
+packguard_corpus_test(mislabeled_arch 20 mislabeled.pkg.tar.zst STDOUT_REGEX "CONT-MAGIC-001")
+packguard_corpus_test(bomb_deb 2 bomb.deb STDERR_REGEX "CONT-BOMB-001")
+packguard_corpus_test(bomb_arch 2 bomb.pkg.tar.zst STDERR_REGEX "container_decompression_bomb")
+packguard_corpus_test(elf_named_deb 2 elf-named.deb STDERR_REGEX "CONT-MAGIC-001")
+packguard_corpus_test(postinst_gate 2 postinst.deb STDERR_REGEX "control/postinst")
+packguard_corpus_test(install_gate 2 install.pkg.tar.zst STDERR_REGEX "internal_analyzer_unavailable")
+packguard_corpus_test(json_findings 30 zipslip.deb EXTRA --format json
+                      STDOUT_REGEX "\"rule_id\": \"CONT-ZIPSLIP-001\"")
+packguard_corpus_test(sarif_findings 20 disguised-elf.deb EXTRA --format sarif
+                      STDOUT_REGEX "CONT-MAGIC-001")
+packguard_corpus_test(json_bomb 2 bomb.pkg.tar.zst EXTRA --format json
+                      STDOUT_REGEX "\"code\": \"container_decompression_bomb\"")
+packguard_corpus_test(strict_profile 30 device.deb EXTRA --profile strict STDOUT_REGEX "VERDICT: BLOCK")
+packguard_corpus_test(pkgbuild_dir_gate 2 pkgbuild-clean CMD scan-pkgbuild
+                      STDERR_REGEX "PKGBUILD build script")
+packguard_corpus_test(pkgbuild_file_gate 2 pkgbuild-clean/PKGBUILD CMD scan-pkgbuild
+                      STDERR_REGEX "internal_analyzer_unavailable")
+packguard_corpus_test(pkgbuild_escape 2 pkgbuild-escape CMD scan-pkgbuild
+                      STDERR_REGEX "CONT-ZIPSLIP-001")
+packguard_corpus_test(pkgbuild_symlinked 2 pkgbuild-symlinked CMD scan-pkgbuild
+                      STDERR_REGEX "container_malformed")
+packguard_cli_test(corpus.diff_gate 2 STDERR_REGEX "package diff analysis is not available"
+                   ARGS diff --policy "${PG_SANDBOX_POLICY}" "${PG_CORPUS}/clean.deb"
+                        "${PG_CORPUS}/clean-zstd.deb")

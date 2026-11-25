@@ -9,6 +9,10 @@
 #   nlohmann/json  MIT          nlohmann-json3-dev      nlohmann-json
 #   toml++ 3       MIT          libtomlplusplus-dev     tomlplusplus
 #   CLI11 2        BSD-3        libcli11-dev            cli11
+#   libarchive 3.6 BSD-2-Clause libarchive-dev          libarchive
+#   libseccomp 2.5 LGPL-2.1+    libseccomp-dev          libseccomp
+#   Linux UAPI     GPL-2.0 WITH Linux-syscall-note (headers only: <linux/landlock.h>)
+#                               linux-libc-dev          linux-api-headers
 #   Catch2 3       BSL-1.0      catch2                  catch2   (tests only)
 #
 # All of the above are compatible with GPL-3.0-or-later.
@@ -47,6 +51,31 @@ else()
   pkg_check_modules(PG_CLI11 REQUIRED IMPORTED_TARGET CLI11>=2.0)
   add_library(packguard::cli11 ALIAS PkgConfig::PG_CLI11)
   message(STATUS "Found CLI11 (pkg-config): ${PG_CLI11_VERSION}")
+endif()
+
+# --- libarchive (archive parsing inside the ingestion worker only) -----------
+find_package(LibArchive 3.6 REQUIRED)
+if(NOT TARGET LibArchive::LibArchive)
+  add_library(LibArchive::LibArchive UNKNOWN IMPORTED)
+  set_target_properties(LibArchive::LibArchive PROPERTIES IMPORTED_LOCATION "${LibArchive_LIBRARIES}"
+                        INTERFACE_INCLUDE_DIRECTORIES "${LibArchive_INCLUDE_DIRS}")
+endif()
+message(STATUS "Found libarchive: ${LibArchive_VERSION}")
+
+# --- libseccomp (worker syscall allowlists) ---------------------------------
+if(NOT PkgConfig_FOUND)
+  message(FATAL_ERROR "pkg-config is required to locate libseccomp")
+endif()
+pkg_check_modules(PG_SECCOMP REQUIRED IMPORTED_TARGET libseccomp>=2.5)
+add_library(packguard::seccomp ALIAS PkgConfig::PG_SECCOMP)
+message(STATUS "Found libseccomp: ${PG_SECCOMP_VERSION}")
+
+# --- Landlock UAPI header (the syscalls are invoked directly) ---------------
+include(CheckIncludeFileCXX)
+check_include_file_cxx("linux/landlock.h" PACKGUARD_HAVE_LINUX_LANDLOCK_H)
+if(NOT PACKGUARD_HAVE_LINUX_LANDLOCK_H)
+  message(FATAL_ERROR "<linux/landlock.h> not found; install the Linux UAPI headers "
+                      "(Debian: linux-libc-dev, Arch: linux-api-headers)")
 endif()
 
 # --- Catch2 v3 (tests only) -------------------------------------------------

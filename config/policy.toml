@@ -36,6 +36,12 @@ schema_version = 1
 # In non-interactive runs (--non-interactive, package-manager hooks) "prompt"
 # becomes "block". The process exit code depends only on the highest
 # unsuppressed severity: 0 = info/low, 10 = medium, 20 = high, 30 = critical.
+#
+# The profile also decides how strictly the worker sandbox is enforced. If the
+# host forbids unprivileged user namespaces (e.g. kernel.unprivileged_userns_clone=0)
+# or the kernel lacks Landlock, "strict" refuses to scan (exit code 2), while
+# "balanced" and "permissive" continue and print "sandbox degraded" warnings.
+# Privilege drop, seccomp and resource limits are always mandatory.
 profile = "balanced"
 
 # ---------------------------------------------------------------------------
@@ -47,13 +53,16 @@ profile = "balanced"
 max_extracted_bytes = 2147483648   # 2 GiB
 
 # Largest permitted decompressed:compressed ratio (guards against
-# decompression bombs). Range: 1 .. 10000.
+# decompression bombs). It is checked continuously while decompressing, once
+# the first 1 MiB has been produced. Range: 1 .. 10000.
 max_compression_ratio = 100
 
-# Wall-clock budget per analysis worker, in seconds. Range: 1 .. 3600.
+# Wall-clock budget per analysis worker, in seconds (each artifact uses an
+# ingestion and an analysis worker). A worker that runs out of time is killed.
+# Also the RLIMIT_CPU of each worker. Range: 1 .. 3600.
 worker_timeout_sec = 120
 
-# Address-space limit per analysis worker, in MiB. Range: 64 .. 65536.
+# Address-space limit (RLIMIT_AS) per analysis worker, in MiB. Range: 64 .. 65536.
 max_memory_mb = 1024
 
 # ---------------------------------------------------------------------------

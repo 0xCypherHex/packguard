@@ -24,6 +24,8 @@
 #include <packguard/reporting/sarif_reporter.hpp>
 #include <packguard/reporting/terminal_reporter.hpp>
 #include <packguard/rules/policy_loader.hpp>
+#include <packguard/sandbox/backend.hpp>
+#include <packguard/sandbox/cancellation.hpp>
 #include <packguard/sandbox/privdrop.hpp>
 #include <packguard/version.hpp>
 
@@ -161,10 +163,19 @@ bool interactive_session(bool non_interactive) {
   return !non_interactive && ::isatty(STDIN_FILENO) == 1 && ::isatty(STDERR_FILENO) == 1;
 }
 
-// No sandboxed analysis backend is linked into this build, so the pipeline
-// fails closed (exit 2) for every artifact rather than reporting it clean.
+// Every artifact is analysed by unprivileged, sandboxed workers (see
+// packguard/sandbox/backend.hpp). Sandbox degradations that the profile
+// tolerates are reported as explicit warnings on stderr.
 Pipeline make_pipeline(rules::Policy policy) {
-  return Pipeline{std::move(policy), nullptr};
+  sandbox::BackendConfig config;
+  config.profile = policy.profile;
+  config.sandbox = policy.sandbox;
+  auto backend = std::make_unique<sandbox::SandboxedAnalysisBackend>(
+      std::move(config), [](std::string_view warning) {
+        std::cerr << "packguard: warning: sandbox degraded: "
+                  << reporting::sanitize_for_terminal(warning, 2048) << '\n';
+      });
+  return Pipeline{std::move(policy), std::move(backend)};
 }
 
 // --- verify-policy ----------------------------------------------------------
@@ -217,6 +228,7 @@ int cmd_verify_policy(const std::string& path) {
 
 template <typename ScanFn>
 int run_scan(const PolicyOptions& popts, const OutputOptions& oopts, ScanFn&& scan) {
+  sandbox::install_cancellation_handlers();
   auto policy = resolve_policy(popts);
   if (!policy) {
     return emit_setup_error(
@@ -249,6 +261,7 @@ int cmd_scan_hook(const PolicyOptions& popts, const HookOptions& hopts) {
     return to_int(ExitCode::OperationalError);
   }
 
+  sandbox::install_cancellation_handlers();
   auto policy = resolve_policy(popts);
   if (!policy) {
     print_error(policy.error());
@@ -337,9 +350,10 @@ int run(int argc, const char* const* argv) {
   std::string pkgbuild_dir;
   PolicyOptions pkgbuild_popts;
   OutputOptions pkgbuild_oopts;
-  CLI::App* scan_pkgbuild =
-      app.add_subcommand("scan-pkgbuild", "Audit an Arch build directory containing a PKGBUILD");
-  scan_pkgbuild->add_option("dir", pkgbuild_dir, "Directory containing PKGBUILD")->required();
+  CLI::App* scan_pkgbuild = app.add_subcommand(
+      "scan-pkgbuild", "Audit an Arch build directory containing a PKGBUILD (or a PKGBUILD file)");
+  scan_pkgbuild->add_option("dir", pkgbuild_dir, "Directory containing PKGBUILD, or the PKGBUILD")
+      ->required();
   add_policy_options(scan_pkgbuild, pkgbuild_popts);
   add_output_options(scan_pkgbuild, pkgbuild_oopts);
 

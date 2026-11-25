@@ -154,6 +154,8 @@ Result<void> set_no_new_privs() {
   return ok();
 }
 
+}  // namespace
+
 bool process_is_privileged() noexcept {
   uid_t ruid = 0;
   uid_t euid = 0;
@@ -164,7 +166,28 @@ bool process_is_privileged() noexcept {
   return ruid == 0 || euid == 0 || suid == 0;
 }
 
-}  // namespace
+Result<std::optional<Identity>> resolve_worker_identity(const std::string& target_user,
+                                                        FallbackPolicy fallback) {
+  if (!process_is_privileged()) {
+    return std::optional<Identity>{};
+  }
+  auto identity = resolve_user(target_user);
+  if (!identity) {
+    if (identity.error().code != ErrorCode::SandboxUserNotFound ||
+        fallback != FallbackPolicy::AllowNobody) {
+      return fail(std::move(identity).error());
+    }
+    identity = resolve_fallback_identity();
+    if (!identity) {
+      return fail(std::move(identity).error());
+    }
+  }
+  if (identity->uid == 0 || identity->gid == 0) {
+    return fail(ErrorCode::SandboxPrivDropFailed,
+                "refusing to run workers as '" + identity->user + "': UID or GID is 0");
+  }
+  return std::optional<Identity>{std::move(*identity)};
+}
 
 Result<Identity> resolve_user(const std::string& name) {
   if (name.empty() || name.find('\0') != std::string::npos) {

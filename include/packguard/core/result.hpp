@@ -55,6 +55,9 @@ enum class ErrorCode : std::uint8_t {
   SandboxUserNotFound,
   SandboxPrivDropFailed,
   SandboxVerificationFailed,
+  SandboxSetupFailed,    // namespaces / Landlock / seccomp / rlimits could not be applied
+  SandboxWorkerCrashed,  // worker died from a signal or exited abnormally
+  SandboxInterrupted,    // the scan was cancelled (SIGINT/SIGTERM/SIGHUP)
   // Container
   ContainerMalformed,
   ContainerUnsupported,
