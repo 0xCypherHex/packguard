@@ -1,0 +1,4 @@
+57:unit.Explicitly permitted fallback drops to nobody irreversibly
+90:unit.Missing worker user fails closed by default
+115:unit.Refuses to 'drop' to a root identity
+206:integration.Without unprivileged user namespaces strict fails closed and balanced warns

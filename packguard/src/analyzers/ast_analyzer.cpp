@@ -1,0 +1,1785 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 PackGuard Contributors
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+
+#include <packguard/analyzers/ast_analyzer.hpp>
+#include <packguard/analyzers/text_scan.hpp>
+#include <packguard/core/sha256.hpp>
+
+namespace packguard::analyzers {
+
+using shell::Command;
+using shell::FileOp;
+using shell::kNone;
+using shell::ScriptKind;
+using shell::ScriptModel;
+using shell::Word;
+
+namespace {
+
+struct BuiltinRule {
+  std::string_view id;
+  std::string_view rationale;
+  std::string_view remediation;
+};
+
+constexpr BuiltinRule kUniRule{
+    kRuleInvisibleUnicode,
+    "The script contains bidirectional control or zero-width characters. Editors, terminals "
+    "and code review tools render such text differently from how the shell executes it "
+    "(\"Trojan Source\"), so the code a reviewer sees is not the code that runs.",
+    "Do not install the package. Inspect the exact bytes at the reported line and column (for "
+    "example with `cat -A` or a hex viewer); legitimate maintainer scripts and PKGBUILDs never "
+    "need these characters."};
+constexpr BuiltinRule kDecodeRule{
+    kRuleDecodeExec,
+    "Encoded or compressed data is decoded and then executed. Decode-to-exec pipelines hide the "
+    "real payload from reviewers and from text-based scanners; legitimate install scripts have "
+    "no reason to ship code they only reveal at run time.",
+    "Do not install the package. Decode the payload in isolation (without executing it) and "
+    "review what it does; report the package to its distributor."};
+constexpr BuiltinRule kEvalRule{
+    kRuleDynamicEval,
+    "Code is evaluated dynamically (eval, source <(...), sh -c with computed input). The code "
+    "that runs is only known at install time, so it cannot be reviewed and may be fetched or "
+    "assembled from attacker-controlled data.",
+    "Review where the evaluated text comes from. Install scripts should run fixed, reviewable "
+    "commands only."};
+constexpr BuiltinRule kInlineRule{
+    kRuleInlineInterpreter,
+    "Code for another interpreter is embedded inline (python -c, perl -e, ruby -e, awk "
+    "system(), ...). Inline interpreter code escapes shell-level review and is a common way to "
+    "open sockets, spawn shells or decode payloads.",
+    "Read the embedded program. If it is not trivially benign, treat the package as suspicious "
+    "and ask the maintainer to replace it with packaged, reviewable code."};
+constexpr BuiltinRule kEntropyRule{
+    kRuleHighEntropy,
+    "A long string literal has the statistical profile of encoded or encrypted data (Shannon "
+    "entropy above 4.8 bits per character). Embedded blobs are how payloads are smuggled past "
+    "review before being decoded and run.",
+    "Decode the literal in isolation and check what it contains and where it is used."};
+constexpr BuiltinRule kNetRule{
+    kRuleNetwork,
+    "The install-time script performs network activity. Packages must be self-contained: "
+    "downloads during installation (or, for a PKGBUILD, anywhere outside source=()) bypass "
+    "signature and checksum verification, and piping a download into a shell executes "
+    "unreviewed remote code as root.",
+    "Do not install the package. Files a package needs belong in the package itself, or for a "
+    "PKGBUILD in source=() with a checksum."};
+constexpr BuiltinRule kSystemdRule{
+    kRuleSystemd,
+    "The script creates, links or enables systemd units outside the package payload. Units "
+    "written at install time (especially hidden ones, generators, or overrides of core system "
+    "services) are a persistence mechanism that survives package removal and escapes the "
+    "package manager's file tracking.",
+    "Units belong in the package payload under /usr/lib/systemd/; maintainer scripts should only "
+    "call deb-systemd-helper / systemctl daemon-reload. Inspect the unit's ExecStart."};
+
+std::string clip(std::string_view s, std::size_t max) {
+  return printable_excerpt(s, max);
+}
+
+// --- Finding collection with bounded output ---------------------------------------
+
+class Collector {
+ public:
+  explicit Collector(const ScriptInput& input) : input_(input) {}
+
+  void add(std::string_view rule_id, Severity severity, Confidence confidence, double weight,
+           SourceLocation where, std::string evidence, std::string_view rationale,
+           std::string_view remediation) {
+    if (evidence.size() > kMaxScriptEvidenceBytes) {
+      evidence.resize(kMaxScriptEvidenceBytes - 3);
+      evidence += "...";
+    }
+    const std::string key = std::string(rule_id) + '\x1f' + std::to_string(where.line) + ':' +
+                            std::to_string(where.column) + '\x1f' + evidence;
+    if (!seen_.insert(key).second) {
+      return;
+    }
+    auto& bucket = by_rule_[std::string(rule_id)];
+    if (bucket.size() >= kMaxScriptFindingsPerRulePerScript) {
+      ++omitted_[std::string(rule_id)];
+      return;
+    }
+    Finding f;
+    f.rule_id = std::string(rule_id);
+    f.category = Category::Script;
+    f.severity = severity;
+    f.confidence = confidence;
+    f.score_weight = weight;
+    f.artifact_path = input_.artifact_path;
+    f.location = where;
+    f.evidence = std::move(evidence);
+    f.rationale = std::string(rationale.substr(0, kMaxRationaleLength));
+    f.remediation = std::string(remediation.substr(0, kMaxRemediationLength));
+    f.artifact_sha256 = input_.digest;
+    bucket.push_back(std::move(f));
+  }
+
+  std::vector<Finding> take() {
+    std::vector<Finding> out;
+    for (auto& [rule, bucket] : by_rule_) {
+      if (const auto it = omitted_.find(rule); it != omitted_.end() && !bucket.empty()) {
+        append_omitted(bucket.back(), it->second);
+      }
+      for (Finding& f : bucket) {
+        out.push_back(std::move(f));
+      }
+    }
+    return out;
+  }
+
+  static void append_omitted(Finding& f, std::size_t count) {
+    const std::string note =
+        " [+" + std::to_string(count) + " more " + f.rule_id + " occurrences omitted]";
+    if (f.evidence.size() + note.size() > kMaxEvidenceLength) {
+      f.evidence.resize(kMaxEvidenceLength - note.size());
+    }
+    f.evidence += note;
+  }
+
+ private:
+  const ScriptInput& input_;
+  std::set<std::string> seen_;
+  std::map<std::string, std::vector<Finding>> by_rule_;
+  std::map<std::string, std::size_t> omitted_;
+};
+
+// --- Command classification ----------------------------------------------------------
+
+template <std::size_t N>
+bool in(const std::array<std::string_view, N>& set, std::string_view value) noexcept {
+  return std::find(set.begin(), set.end(), value) != set.end();
+}
+
+constexpr std::array<std::string_view, 19> kFetchTools = {
+    "curl",        "wget",       "wget2", "fetch", "aria2c", "axel", "lwp-download",
+    "lwp-request", "lwp-mirror", "GET",   "POST",  "HEAD",   "http", "https",
+    "xh",          "tftp",       "ftp",   "scp",   "sftp"};
+// Text browsers render local files too; they count only when given a URL.
+constexpr std::array<std::string_view, 4> kBrowsers = {"lynx", "links", "elinks", "w3m"};
+
+bool has_url_argument(const Command& c) {
+  return std::any_of(c.args.begin(), c.args.end(), [](const Word& w) {
+    const std::size_t scheme = w.text.find("://");
+    return scheme != std::string::npos && scheme > 0 && scheme < 10;
+  });
+}
+constexpr std::array<std::string_view, 7> kSocketTools = {"nc",     "ncat",     "netcat", "socat",
+                                                          "telnet", "cryptcat", "pwncat"};
+constexpr std::array<std::string_view, 7> kDnsTools = {"dig",  "nslookup", "host",      "drill",
+                                                       "kdig", "delv",     "resolvectl"};
+
+bool rsync_remote(const Command& c) {
+  return std::any_of(c.args.begin(), c.args.end(), [](const Word& w) {
+    if (w.text.starts_with("rsync://") || w.text.find("::") != std::string::npos) {
+      return true;
+    }
+    const std::size_t colon = w.text.find(':');
+    const std::size_t slash = w.text.find('/');
+    return !w.text.starts_with("-") && colon != std::string::npos && colon > 0 &&
+           (slash == std::string::npos || colon < slash);
+  });
+}
+
+enum class NetKind : std::uint8_t { None, Fetch, Socket, Dns, DevTcp };
+
+bool mentions_dev_tcp(std::string_view s) noexcept {
+  return s.find("/dev/tcp/") != std::string_view::npos ||
+         s.find("/dev/udp/") != std::string_view::npos;
+}
+
+NetKind classify_network(const Command& c) {
+  for (const shell::Redirect& r : c.redirects) {
+    if (mentions_dev_tcp(r.target.text)) {
+      return NetKind::DevTcp;
+    }
+  }
+  for (const Word& w : c.args) {
+    if (mentions_dev_tcp(w.text)) {
+      return NetKind::DevTcp;
+    }
+  }
+  if (in(kFetchTools, c.base) || (c.base == "rsync" && rsync_remote(c)) ||
+      (in(kBrowsers, c.base) && has_url_argument(c))) {
+    return NetKind::Fetch;
+  }
+  if (in(kSocketTools, c.base)) {
+    return NetKind::Socket;
+  }
+  if (c.base == "openssl" && !c.args.empty() && c.args[0].text == "s_client") {
+    return NetKind::Socket;
+  }
+  if (in(kDnsTools, c.base)) {
+    const bool dynamic = std::any_of(c.args.begin(), c.args.end(), [](const Word& w) {
+      return !w.text.starts_with("-") && (w.has_substitution || !w.is_static);
+    });
+    if (dynamic) {
+      return NetKind::Dns;
+    }
+  }
+  return NetKind::None;
+}
+
+bool socket_spawns_shell(const Command& c) {
+  for (const Word& w : c.args) {
+    std::string lower = w.text;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](char ch) {
+      return static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    });
+    if (c.base == "socat" &&
+        (lower.find("exec:") != std::string::npos || lower.find("system:") != std::string::npos)) {
+      return true;
+    }
+    if (c.base != "socat" && (w.text == "-e" || w.text == "-c" || w.text == "--exec" ||
+                              w.text == "--sh-exec" || w.text == "--lua-exec" ||
+                              w.text.starts_with("--exec=") || w.text.starts_with("--sh-exec=") ||
+                              (w.text.size() > 1 && w.text[0] == '-' && w.text[1] != '-' &&
+                               w.text.find('e') != std::string::npos && w.text.size() <= 4))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<std::size_t> first_operand_index(const Command& c) {
+  for (std::size_t i = 0; i < c.args.size(); ++i) {
+    const std::string& a = c.args[i].text;
+    if (a == "--") {
+      return i + 1 < c.args.size() ? std::optional<std::size_t>(i + 1) : std::nullopt;
+    }
+    if (a.size() > 1 && (a[0] == '-' || a[0] == '+')) {
+      if (a == "-o" || a == "+o" || a == "-O" || a == "+O" || a == "--rcfile" ||
+          a == "--init-file" || a == "-W" || a == "-X" || a == "-m" || a == "-I" || a == "-M") {
+        ++i;
+      }
+      continue;
+    }
+    return i;
+  }
+  return std::nullopt;
+}
+
+// Inline code given to an interpreter: python -c, perl -e/-E, ruby -e,
+// node -e/-p/--eval/--print, php -r, lua -e.
+const Word* interpreter_code(const Command& c) {
+  if (!shell::is_interpreter(c.base)) {
+    return nullptr;
+  }
+  const bool python = c.base.starts_with("python") || c.base.starts_with("pypy");
+  const bool php = c.base.starts_with("php");
+  for (std::size_t i = 0; i < c.args.size(); ++i) {
+    const std::string& a = c.args[i].text;
+    if (a == "--eval" || a == "--print") {
+      return i + 1 < c.args.size() ? &c.args[i + 1] : nullptr;
+    }
+    if (a.size() < 2 || a[0] != '-' || a[1] == '-') {
+      if (!(a.size() >= 2 && a[0] == '-')) {
+        return nullptr;  // script operand: no inline code
+      }
+      continue;
+    }
+    const char flag = python ? 'c' : (php ? 'r' : 'e');
+    const std::size_t pos = a.find(flag);
+    const std::size_t pos2 = c.base.starts_with("perl") ? a.find('E') : std::string::npos;
+    const std::size_t p = std::min(pos, pos2);
+    if (p != std::string::npos) {
+      if (p + 1 < a.size()) {
+        return &c.args[i];  // attached: the word itself carries the code after the flag
+      }
+      return i + 1 < c.args.size() ? &c.args[i + 1] : nullptr;
+    }
+    if (c.base.starts_with("node") && a.find('p') != std::string::npos) {
+      return i + 1 < c.args.size() ? &c.args[i + 1] : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+bool interpreter_reads_stdin(const Command& c) {
+  if (!shell::is_interpreter(c.base) || interpreter_code(c) != nullptr) {
+    return false;
+  }
+  for (const Word& w : c.args) {
+    if (w.text == "-" || w.text == "/dev/stdin") {
+      return true;
+    }
+    if (w.text == "-m" || w.text.starts_with("-m")) {
+      return false;
+    }
+    if (!w.text.starts_with("-")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// nullopt: not a sink; true: a shell (or eval/source) executes stdin;
+// false: another interpreter executes stdin.
+std::optional<bool> exec_sink(const Command& e) {
+  if (shell::shell_reads_stdin(e)) {
+    return true;
+  }
+  if ((e.base == "source" || e.base == ".") && !e.args.empty() &&
+      (e.args[0].text == "/dev/stdin" || e.args[0].text == "-" ||
+       e.args[0].text == "/proc/self/fd/0" || e.args[0].text == "/dev/fd/0")) {
+    return true;
+  }
+  if (std::find(e.wrappers.begin(), e.wrappers.end(), "xargs") != e.wrappers.end() &&
+      (shell::is_shell(e.base) || e.base == "eval")) {
+    return true;
+  }
+  if (interpreter_reads_stdin(e)) {
+    return false;
+  }
+  return std::nullopt;
+}
+
+// True when the value of word `arg` (nullopt: the command name) of `o` is
+// executed as code or as a script.
+bool executes_word(const Command& o, std::optional<std::size_t> arg) {
+  if (!arg.has_value()) {
+    return true;
+  }
+  const std::size_t i = *arg;
+  if (o.base == "eval") {
+    return true;
+  }
+  if (o.base == "source" || o.base == ".") {
+    return i == 0;
+  }
+  if (shell::is_shell(o.base)) {
+    if (shell::shell_command_string(o) == &o.args[i]) {
+      return true;
+    }
+    const auto first = first_operand_index(o);
+    return first.has_value() && *first == i;
+  }
+  if (shell::is_interpreter(o.base)) {
+    if (interpreter_code(o) == &o.args[i]) {
+      return true;
+    }
+    const auto first = first_operand_index(o);
+    return first.has_value() && *first == i;
+  }
+  if ((o.base == "su" || o.base == "runuser") && i > 0 &&
+      (o.args[i - 1].text == "-c" || o.args[i - 1].text == "--command")) {
+    return true;
+  }
+  return false;
+}
+
+std::string lower(std::string_view s) {
+  std::string out(s);
+  std::transform(out.begin(), out.end(), out.begin(), [](char c) {
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  });
+  return out;
+}
+
+bool suspicious_code(std::string_view code) {
+  // Primitives for networking, process execution, dynamic evaluation and
+  // payload decoding across python, perl, ruby, node, php and awk.
+  constexpr std::array<std::string_view, 58> kPrimitives = {"socket",
+                                                            "urllib",
+                                                            "urlopen",
+                                                            "requests.get",
+                                                            "requests.post",
+                                                            "http.client",
+                                                            "subprocess",
+                                                            "os.system",
+                                                            "os.popen",
+                                                            "os.exec",
+                                                            "pty.spawn",
+                                                            "exec(",
+                                                            "eval(",
+                                                            "compile(",
+                                                            "base64",
+                                                            "b64decode",
+                                                            "marshal.loads",
+                                                            "zlib.decompress",
+                                                            "__import__",
+                                                            "ctypes",
+                                                            "io::socket",
+                                                            "lwp::",
+                                                            "lwp/",
+                                                            "http::tiny",
+                                                            "net::",
+                                                            "mime::base64",
+                                                            "decode_base64",
+                                                            "system(",
+                                                            "qx(",
+                                                            "qx{",
+                                                            "qx/",
+                                                            "qx'",
+                                                            "fork(",
+                                                            "tcpsocket",
+                                                            "open-uri",
+                                                            "net/http",
+                                                            "child_process",
+                                                            "require('net",
+                                                            "require(\"net",
+                                                            "require('http",
+                                                            "require(\"http",
+                                                            "buffer.from(",
+                                                            "fsockopen",
+                                                            "shell_exec",
+                                                            "passthru",
+                                                            "proc_open",
+                                                            "curl_exec",
+                                                            "base64_decode",
+                                                            "file_get_contents('http",
+                                                            "file_get_contents(\"http",
+                                                            "/dev/tcp",
+                                                            "/dev/udp",
+                                                            "chmod +s",
+                                                            "setuid",
+                                                            "ld_preload",
+                                                            "popen(",
+                                                            "/inet/tcp",
+                                                            "|&"};
+  const std::string l = lower(code);
+  if (std::any_of(kPrimitives.begin(), kPrimitives.end(),
+                  [&](std::string_view p) { return l.find(p) != std::string::npos; })) {
+    return true;
+  }
+  // Backticks run shell commands in perl, ruby and php.
+  return code.find('`') != std::string_view::npos;
+}
+
+bool is_awk(std::string_view base) noexcept {
+  return base == "awk" || base == "gawk" || base == "mawk" || base == "nawk" ||
+         base == "busybox-awk";
+}
+
+bool is_hex(std::string_view s) noexcept {
+  return std::all_of(s.begin(), s.end(),
+                     [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
+}
+
+// Encoded payloads (base64, base64url, base32, random tokens) consist only
+// of their alphabet, with '=' padding at the end. Paths, flags, assignments
+// and expansions contain other punctuation or many '/' separators, which
+// inflates their character diversity without making them encoded data.
+bool encoded_alphabet(std::string_view s) noexcept {
+  std::size_t slashes = 0;
+  std::size_t i = 0;
+  for (; i < s.size(); ++i) {
+    const char c = s[i];
+    if (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '+' || c == '-' || c == '_') {
+      continue;
+    }
+    if (c == '/') {
+      ++slashes;
+      continue;
+    }
+    break;
+  }
+  const std::size_t padding_start = i;
+  while (i < s.size() && s[i] == '=') {
+    ++i;
+  }
+  if (i != s.size() || s.size() - padding_start > 2) {
+    return false;
+  }
+  return slashes <= std::max<std::size_t>(2, s.size() / 24);
+}
+
+// PKGBUILD arrays whose values are checksums, URLs or key fingerprints.
+bool pkgbuild_data_variable(std::string_view name) noexcept {
+  constexpr std::array<std::string_view, 13> kStems = {
+      "md5sums", "sha1sums", "sha224sums",   "sha256sums", "sha384sums", "sha512sums", "b2sums",
+      "cksums",  "source",   "validpgpkeys", "noextract",  "url",        "_commit"};
+  for (const std::string_view stem : kStems) {
+    if (name == stem ||
+        (name.starts_with(stem) && name.size() > stem.size() && name[stem.size()] == '_')) {
+      return true;
+    }
+  }
+  // Signature verification keys (_validminisignkey, _signify_pubkey, ...).
+  const std::string l = lower(name);
+  return l.ends_with("key") || l.ends_with("keys");
+}
+
+// --- systemd -------------------------------------------------------------------------
+
+constexpr std::array<std::string_view, 10> kUnitDirs = {
+    "/etc/systemd/system/",  "/etc/systemd/user/",       "/lib/systemd/system/",
+    "/lib/systemd/user/",    "/usr/lib/systemd/system/", "/usr/lib/systemd/user/",
+    "/run/systemd/system/",  "/run/systemd/user/",       "/usr/local/lib/systemd/system/",
+    "/etc/xdg/systemd/user/"};
+constexpr std::array<std::string_view, 6> kGeneratorDirs = {
+    "/etc/systemd/system-generators/",   "/usr/lib/systemd/system-generators/",
+    "/lib/systemd/system-generators/",   "/etc/systemd/user-generators/",
+    "/usr/lib/systemd/user-generators/", "/run/systemd/system-generators/"};
+constexpr std::array<std::string_view, 6> kShippedUnitDirs = {
+    "/lib/systemd/system/", "/usr/lib/systemd/system/", "/etc/systemd/system/",
+    "/lib/systemd/user/",   "/usr/lib/systemd/user/",   "/etc/systemd/user/"};
+
+std::string_view unit_stem(std::string_view unit) noexcept {
+  for (const std::string_view suffix :
+       {".service", ".socket", ".timer", ".target", ".mount", ".path", ".automount", ".slice",
+        ".scope", ".swap", ".device"}) {
+    if (unit.ends_with(suffix)) {
+      return unit.substr(0, unit.size() - suffix.size());
+    }
+  }
+  return unit;
+}
+
+bool is_core_unit(std::string_view unit) noexcept {
+  const std::string_view stem = unit_stem(unit);
+  constexpr std::array<std::string_view, 46> kCore = {
+      "ssh",        "sshd",          "dbus",           "dbus-broker",
+      "cron",       "crond",         "cronie",         "anacron",
+      "atd",        "rsyslog",       "syslog",         "NetworkManager",
+      "networking", "network",       "network-online", "polkit",
+      "getty@",     "serial-getty@", "console-getty",  "gdm",
+      "gdm3",       "lightdm",       "sddm",           "display-manager",
+      "sudo",       "apparmor",      "auditd",         "ufw",
+      "firewalld",  "nftables",      "iptables",       "docker",
+      "containerd", "snapd",         "multi-user",     "default",
+      "graphical",  "basic",         "sysinit",        "sockets",
+      "timers",     "rescue",        "emergency",      "shutdown",
+      "reboot",     "local-fs"};
+  if (stem.starts_with("systemd-") || stem.starts_with("getty@") ||
+      stem.starts_with("serial-getty@")) {
+    return true;
+  }
+  return std::find(kCore.begin(), kCore.end(), stem) != kCore.end();
+}
+
+// --- The checker ---------------------------------------------------------------------
+
+class Checker {
+ public:
+  Checker(const ScriptInput& input, const ScriptModel& model, const LineIndex& index,
+          const CompiledRulePack& rules, const ScriptAnalysisOptions& options, Collector& out)
+      : in_(input), m_(model), index_(index), rules_(rules), options_(options), out_(out) {}
+
+  void run() {
+    check_network();
+    check_downloads_executed();
+    check_decode_exec();
+    check_dynamic_eval();
+    check_inline_interpreters();
+    check_entropy();
+    check_systemd();
+    check_declarative();
+  }
+
+  [[nodiscard]] const std::optional<std::string>& failure() const noexcept { return failure_; }
+
+ private:
+  // --- locations and evidence ------------------------------------------------------
+
+  std::uint32_t offset_of(std::uint32_t origin, std::uint32_t offset) const noexcept {
+    return origin == kNone ? offset : m_.origins[origin].offset;
+  }
+  SourceLocation where(const Command& c) const {
+    return index_.locate(offset_of(c.origin, c.offset));
+  }
+  SourceLocation where(const FileOp& f) const {
+    return index_.locate(offset_of(f.origin, f.offset));
+  }
+
+  std::string origin_note(std::uint32_t origin) const {
+    if (origin == kNone) {
+      return {};
+    }
+    const shell::Origin& o = m_.origins[origin];
+    const bool says = o.how.starts_with("decoded");
+    return std::string(" [inside ") + (o.decoded && !says ? "decoded " : "") + clip(o.how, 64) +
+           "]";
+  }
+
+  static std::string line_of(const Command& c) {
+    std::string out = c.name.text;
+    for (const Word& w : c.args) {
+      out.push_back(' ');
+      out += w.text;
+      if (out.size() > 512) {
+        break;
+      }
+    }
+    for (const shell::Redirect& r : c.redirects) {
+      if (r.kind == shell::RedirectKind::Heredoc) {
+        out += " <<" + r.target.text;
+      } else if (r.kind == shell::RedirectKind::Herestring) {
+        out += " <<< " + r.target.text;
+      } else if (r.kind != shell::RedirectKind::Duplicate) {
+        out += r.kind == shell::RedirectKind::Append
+                   ? " >> "
+                   : (r.kind == shell::RedirectKind::Read
+                          ? " < "
+                          : (r.kind == shell::RedirectKind::ReadWrite ? " <> " : " > "));
+        out += r.target.text;
+      }
+      if (out.size() > 640) {
+        break;
+      }
+    }
+    return out;
+  }
+
+  bool obfuscated(const Command& c) const {
+    return c.name.obfuscated ||
+           std::any_of(c.args.begin(), c.args.end(), [](const Word& w) { return w.obfuscated; });
+  }
+
+  std::string describe(const Command& c) const {
+    std::string out = clip(line_of(c), 600);
+    if (obfuscated(c) && c.origin == kNone && c.end > c.offset) {
+      out += " [deobfuscated from: " +
+             clip(in_.source.substr(c.offset, std::min<std::size_t>(c.end - c.offset, 200)), 220) +
+             "]";
+    }
+    if (!c.wrappers.empty()) {
+      out += " [via";
+      for (const std::string& w : c.wrappers) {
+        out += ' ' + clip(w, 32);
+      }
+      out += ']';
+    }
+    out += origin_note(c.origin);
+    return out;
+  }
+
+  std::string describe(const FileOp& f) const {
+    std::string out = clip(f.via, 32) + " -> " + clip(f.path, 300);
+    if (f.content.has_value() && !f.content->empty()) {
+      out += " content: \"" + clip(*f.content, 160) + "\"";
+    }
+    out += origin_note(f.origin);
+    return out;
+  }
+
+  void emit(const BuiltinRule& rule, Severity s, Confidence c, SourceLocation at,
+            std::string evidence) {
+    out_.add(rule.id, s, c, 1.0, at, std::move(evidence), rule.rationale, rule.remediation);
+  }
+
+  // --- pipelines and substitutions ---------------------------------------------------
+
+  std::vector<std::uint32_t> later_stages(const Command& c) const {
+    std::vector<std::uint32_t> out;
+    if (c.pipeline == kNone) {
+      return out;
+    }
+    const shell::Pipeline& p = m_.pipelines[c.pipeline];
+    for (std::size_t s = c.stage + 1; s < p.stages.size(); ++s) {
+      out.insert(out.end(), p.stages[s].begin(), p.stages[s].end());
+    }
+    return out;
+  }
+
+  // If command `i` runs inside a substitution whose value its owner executes,
+  // returns that owner.
+  std::optional<std::uint32_t> executing_owner(std::uint32_t i) const {
+    const Command& c = m_.commands[i];
+    if (!c.in_substitution || c.substitution_owner == kNone) {
+      return std::nullopt;
+    }
+    const Command& o = m_.commands[c.substitution_owner];
+    const auto contains = [&](const Word& w) {
+      return std::any_of(w.substitutions.begin(), w.substitutions.end(), [&](std::uint32_t s) {
+        const auto& cmds = m_.substitutions[s].commands;
+        return std::find(cmds.begin(), cmds.end(), i) != cmds.end();
+      });
+    };
+    if (contains(o.name) && executes_word(o, std::nullopt)) {
+      return c.substitution_owner;
+    }
+    for (std::size_t k = 0; k < o.args.size(); ++k) {
+      if (contains(o.args[k]) && executes_word(o, k)) {
+        return c.substitution_owner;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // --- AST-NET-001 -------------------------------------------------------------------
+
+  void check_network() {
+    for (std::uint32_t i = 0; i < m_.commands.size(); ++i) {
+      const Command& c = m_.commands[i];
+      const NetKind kind = classify_network(c);
+      if (kind == NetKind::None) {
+        continue;
+      }
+      Severity severity = Severity::High;
+      std::string why;
+      for (const std::uint32_t j : later_stages(c)) {
+        if (const auto sink = exec_sink(m_.commands[j]); sink.has_value()) {
+          severity = Severity::Critical;
+          why = "the download is piped into " + clip(m_.commands[j].base, 32);
+          break;
+        }
+      }
+      if (severity != Severity::Critical) {
+        if (const auto owner = executing_owner(i); owner.has_value()) {
+          severity = Severity::Critical;
+          why = "the output is executed by " + clip(m_.commands[*owner].base, 32);
+        }
+      }
+      if (kind == NetKind::Socket && socket_spawns_shell(c)) {
+        severity = Severity::Critical;
+        why = "it attaches a shell to a network connection (bind/reverse shell)";
+      }
+      if (kind == NetKind::DevTcp) {
+        const bool shellish =
+            c.base == "exec" || shell::is_shell(c.base) ||
+            std::any_of(c.redirects.begin(), c.redirects.end(), [](const auto& r) {
+              return r.kind == shell::RedirectKind::ReadWrite && mentions_dev_tcp(r.target.text);
+            });
+        if (shellish) {
+          severity = Severity::Critical;
+          why = "it opens a raw socket through /dev/tcp for a shell (reverse shell)";
+        }
+      }
+      std::string evidence = describe(c);
+      switch (kind) {
+        case NetKind::Dns:
+          evidence = "DNS query with computed name (possible exfiltration): " + evidence;
+          break;
+        case NetKind::DevTcp:
+          evidence = "raw /dev/tcp or /dev/udp socket: " + evidence;
+          break;
+        default:
+          break;
+      }
+      if (!why.empty()) {
+        evidence += " (" + why + ")";
+      }
+      emit(kNetRule, severity, Confidence::High, where(c), std::move(evidence));
+    }
+  }
+
+  // Download (or decode) to a file, then execute that file.
+  void check_downloads_executed() {
+    struct Produced {
+      std::string path;
+      std::uint32_t command;
+      bool network;
+    };
+    std::vector<Produced> produced;
+    for (const FileOp& f : m_.file_ops) {
+      if (f.command == kNone || f.path.empty() || f.path[0] != '/' || f.staged) {
+        continue;
+      }
+      const Command& c = m_.commands[f.command];
+      const bool network =
+          f.kind == rules::FileOperation::Download ||
+          ((f.kind == rules::FileOperation::Write || f.kind == rules::FileOperation::Append) &&
+           classify_network(c) == NetKind::Fetch);
+      const bool decoded =
+          (f.kind == rules::FileOperation::Write || f.kind == rules::FileOperation::Append) &&
+          shell::is_decoder(c);
+      if (network || decoded) {
+        produced.push_back(Produced{f.path, f.command, network});
+      }
+    }
+    if (produced.empty()) {
+      return;
+    }
+    for (std::uint32_t i = 0; i < m_.commands.size(); ++i) {
+      const Command& e = m_.commands[i];
+      std::optional<std::string> executed;
+      if ((shell::is_shell(e.base) && shell::shell_command_string(e) == nullptr) ||
+          shell::is_interpreter(e.base) || e.base == "source" || e.base == ".") {
+        const auto first = (e.base == "source" || e.base == ".")
+                               ? (e.args.empty() ? std::nullopt : std::optional<std::size_t>(0))
+                               : first_operand_index(e);
+        if (first.has_value()) {
+          executed = e.args[*first].text;
+        }
+      } else if (e.name.text.find('/') != std::string::npos) {
+        executed = e.name.text;
+      }
+      if (!executed.has_value()) {
+        continue;
+      }
+      const std::string path = shell::normalize_target(*executed, in_.kind).path;
+      for (const Produced& p : produced) {
+        if (p.path != path || p.command == i) {
+          continue;
+        }
+        const Command& src = m_.commands[p.command];
+        const std::string evidence = "\"" + clip(path, 200) + "\" is written by `" +
+                                     clip(line_of(src), 200) + "` (line " +
+                                     std::to_string(where(src).line) + ") and executed by `" +
+                                     clip(line_of(e), 200) + "`" + origin_note(e.origin);
+        if (p.network) {
+          emit(kNetRule, Severity::Critical, Confidence::High, where(e),
+               "downloaded file executed: " + evidence);
+        } else {
+          emit(kDecodeRule, Severity::Critical, Confidence::High, where(e),
+               "decoded file executed: " + evidence);
+        }
+        decode_reported_.insert(i);
+        break;
+      }
+    }
+  }
+
+  // --- AST-OBF-001 -------------------------------------------------------------------
+
+  void check_decode_exec() {
+    for (std::uint32_t p = 0; p < m_.pipelines.size(); ++p) {
+      const shell::Pipeline& pl = m_.pipelines[p];
+      bool reported = false;
+      for (std::size_t s = 0; s < pl.stages.size() && !reported; ++s) {
+        for (const std::uint32_t d : pl.stages[s]) {
+          if (!shell::is_decoder(m_.commands[d]) || reported) {
+            continue;
+          }
+          for (std::size_t t = s + 1; t < pl.stages.size() && !reported; ++t) {
+            for (const std::uint32_t e : pl.stages[t]) {
+              const auto sink = exec_sink(m_.commands[e]);
+              if (!sink.has_value()) {
+                continue;
+              }
+              std::string evidence =
+                  describe(m_.commands[d]) + " | ... | " + clip(line_of(m_.commands[e]), 120);
+              emit(kDecodeRule, *sink ? Severity::Critical : Severity::High, Confidence::High,
+                   where(m_.commands[d]), std::move(evidence));
+              decode_reported_.insert(e);
+              reported = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    // Decoded output of $(...) / <(...) executed by its owner.
+    for (std::uint32_t i = 0; i < m_.commands.size(); ++i) {
+      const Command& c = m_.commands[i];
+      if (!shell::is_decoder(c)) {
+        continue;
+      }
+      if (const auto owner = executing_owner(i); owner.has_value()) {
+        const Command& o = m_.commands[*owner];
+        emit(kDecodeRule, shell::is_interpreter(o.base) ? Severity::High : Severity::Critical,
+             Confidence::High, where(o),
+             "decoded output of `" + clip(line_of(c), 200) + "` is executed by " +
+                 clip(o.base, 32) + ": " + describe(o));
+        decode_reported_.insert(*owner);
+      }
+    }
+    // eval / sh -c of statically decoded text.
+    for (std::uint32_t i = 0; i < m_.commands.size(); ++i) {
+      const Command& c = m_.commands[i];
+      if (decode_reported_.count(i) != 0) {
+        continue;
+      }
+      bool decoded_code = false;
+      if (c.base == "eval") {
+        decoded_code =
+            std::any_of(c.args.begin(), c.args.end(), [](const Word& w) { return w.decoded; });
+      } else if (const Word* s = shell::shell_command_string(c); s != nullptr) {
+        decoded_code = s->decoded;
+      }
+      if (decoded_code) {
+        emit(kDecodeRule, Severity::Critical, Confidence::High, where(c),
+             "statically decoded code is executed: " + describe(c));
+        decode_reported_.insert(i);
+      }
+    }
+  }
+
+  // --- AST-OBF-002 -------------------------------------------------------------------
+
+  // eval "$(apt-config shell VAR Key)" and friends: the evaluated text is
+  // printed by a local configuration tool in shell-assignment syntax.
+  bool safe_eval_source(const Command& c) const {
+    bool any = false;
+    for (const Word& w : c.args) {
+      if (w.is_static) {
+        continue;
+      }
+      if (w.substitutions.empty()) {
+        return false;  // a plain variable: unknown content
+      }
+      for (const std::uint32_t s : w.substitutions) {
+        const shell::Substitution& sub = m_.substitutions[s];
+        if (sub.process || sub.commands.empty()) {
+          return false;
+        }
+        for (const std::uint32_t k : sub.commands) {
+          const Command& p = m_.commands[k];
+          const bool producer =
+              (p.base == "apt-config" && !p.args.empty() && p.args[0].text == "shell") ||
+              p.base == "dpkg-architecture" || p.base == "locale" || p.base == "dircolors" ||
+              (p.base == "debconf-escape");
+          if (!producer) {
+            return false;
+          }
+          any = true;
+        }
+      }
+    }
+    return any;
+  }
+
+  // The model parsed this eval's text as a code template (PKGBUILD
+  // split-package functions); its body was analysed as nested code.
+  bool analysed_as_template(std::uint32_t command) const {
+    return std::any_of(m_.origins.begin(), m_.origins.end(), [&](const shell::Origin& o) {
+      return o.command == command && o.how == shell::kTemplateEval;
+    });
+  }
+
+  // A shell reading its standard input executes text computed at run time:
+  // `echo "$PAYLOAD" | sh`, `$GEN | bash`, `sh <<EOF` with expansions. Like
+  // eval "$PAYLOAD"; static text was already parsed as nested code, and
+  // network/decoder producers are reported by their own detectors.
+  bool executes_computed_stdin(const Command& c) const {
+    if (c.stdin_dynamic) {
+      return true;
+    }
+    if (c.stdin_text.has_value() || c.pipeline == kNone || c.stage == 0) {
+      return false;
+    }
+    const shell::Pipeline& p = m_.pipelines[c.pipeline];
+    for (std::size_t s = 0; s < c.stage; ++s) {
+      for (const std::uint32_t k : p.stages[s]) {
+        const Command& producer = m_.commands[k];
+        if (classify_network(producer) != NetKind::None || shell::is_decoder(producer)) {
+          return false;
+        }
+      }
+    }
+    for (const std::uint32_t k : p.stages[c.stage - 1]) {
+      const Command& producer = m_.commands[k];
+      if (!producer.name.is_static) {
+        return true;
+      }
+      const bool printer = producer.base == "echo" || producer.base == "printf";
+      if (printer && std::any_of(producer.args.begin(), producer.args.end(),
+                                 [](const Word& w) { return !w.is_static; })) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void check_dynamic_eval() {
+    for (std::uint32_t i = 0; i < m_.commands.size(); ++i) {
+      const Command& c = m_.commands[i];
+      if (decode_reported_.count(i) != 0) {
+        continue;
+      }
+      std::string what;
+      if (c.base == "eval" && !c.args.empty() &&
+          std::any_of(c.args.begin(), c.args.end(), [](const Word& w) { return !w.is_static; }) &&
+          !safe_eval_source(c) && !analysed_as_template(i)) {
+        what = "eval of computed text";
+      } else if ((c.base == "source" || c.base == ".") && !c.args.empty()) {
+        const Word& a = c.args[0];
+        const bool process =
+            std::any_of(a.substitutions.begin(), a.substitutions.end(),
+                        [&](std::uint32_t s) { return m_.substitutions[s].process; });
+        if (process) {
+          what = "source of a process substitution";
+        } else if (exec_sink(c).has_value() && c.pipeline != kNone && c.stage > 0) {
+          what = "source of piped standard input";
+        }
+      } else if (shell::is_shell(c.base)) {
+        const Word* s = shell::shell_command_string(c);
+        if (s != nullptr && !s->is_static) {
+          what = c.base + " -c with computed code";
+        } else if (shell::shell_reads_stdin(c) && executes_computed_stdin(c)) {
+          what = c.base + " executes standard input computed at run time";
+        } else if (s == nullptr) {
+          const auto first = first_operand_index(c);
+          if (first.has_value()) {
+            const Word& a = c.args[*first];
+            const bool process =
+                std::any_of(a.substitutions.begin(), a.substitutions.end(),
+                            [&](std::uint32_t sub) { return m_.substitutions[sub].process; });
+            if (process) {
+              what = c.base + " executes a process substitution";
+            }
+          }
+        }
+      } else if ((c.base == "su" || c.base == "runuser")) {
+        for (std::size_t k = 0; k + 1 < c.args.size(); ++k) {
+          if ((c.args[k].text == "-c" || c.args[k].text == "--command") &&
+              !c.args[k + 1].is_static) {
+            what = c.base + " -c with computed code";
+          }
+        }
+      }
+      if (!what.empty()) {
+        emit(kEvalRule, Severity::High, Confidence::High, where(c), what + ": " + describe(c));
+      }
+    }
+    for (const shell::OpaqueCode& o : m_.opaque) {
+      const SourceLocation at = index_.locate(o.offset);
+      const std::string evidence = "static code passed to " + clip(o.how, 64) +
+                                   " could not be analysed (" + clip(o.reason, 300) + ")";
+      if (o.decoded) {
+        emit(kDecodeRule, Severity::Critical, Confidence::Medium, at, "decoded " + evidence);
+      } else {
+        emit(kEvalRule, Severity::High, Confidence::Medium, at, evidence);
+      }
+    }
+  }
+
+  // --- AST-OBF-003 -------------------------------------------------------------------
+
+  void check_inline_interpreters() {
+    for (const Command& c : m_.commands) {
+      std::optional<std::string> code;
+      bool dynamic = false;
+      if (const Word* w = interpreter_code(c); w != nullptr) {
+        code = w->text;
+        dynamic = !w->is_static;
+      } else if (interpreter_reads_stdin(c) && (c.stdin_text.has_value() || c.stdin_dynamic)) {
+        // python3 - <<'EOF' ... EOF: inline code by another name.
+        code = c.stdin_text.value_or(std::string{});
+        dynamic = c.stdin_dynamic;
+      } else if (is_awk(c.base)) {
+        const bool program_file = std::any_of(c.args.begin(), c.args.end(),
+                                              [](const Word& w2) { return w2.text == "-f"; });
+        if (!program_file) {
+          for (std::size_t k = 0; k < c.args.size(); ++k) {
+            const std::string& a = c.args[k].text;
+            if (a == "-F" || a == "-v") {
+              ++k;
+              continue;
+            }
+            if (a.starts_with("-")) {
+              continue;
+            }
+            const std::string l = lower(a);
+            const bool runs =
+                l.find("system(") != std::string::npos || l.find("getline") != std::string::npos ||
+                l.find("|&") != std::string::npos || l.find("/inet/") != std::string::npos;
+            if (runs) {
+              code = a;
+              dynamic = !c.args[k].is_static;
+            }
+            break;
+          }
+        }
+      }
+      if (!code.has_value()) {
+        continue;
+      }
+      // perl -pi -e 's/a/b/' file is sed in disguise.
+      if (c.base.starts_with("perl") && !dynamic) {
+        const bool in_place = std::any_of(c.args.begin(), c.args.end(), [](const Word& w) {
+          return w.text.size() > 1 && w.text[0] == '-' && w.text[1] != '-' &&
+                 w.text.find('i') != std::string::npos;
+        });
+        std::string_view body = *code;
+        while (!body.empty() && (body.front() == ' ' || body.front() == '\t')) {
+          body.remove_prefix(1);
+        }
+        const bool substitution_only =
+            (body.starts_with("s") || body.starts_with("y") || body.starts_with("tr")) &&
+            !suspicious_code(body) && body.find(';') == std::string_view::npos;
+        if (in_place && substitution_only) {
+          continue;
+        }
+      }
+      std::string_view trimmed = *code;
+      while (!trimmed.empty() &&
+             (trimmed.front() == ' ' || trimmed.front() == '\t' || trimmed.front() == '\n')) {
+        trimmed.remove_prefix(1);
+      }
+      if (trimmed.empty() && !dynamic) {
+        continue;  // e.g. perl -e "" (probing that the interpreter works)
+      }
+      const bool suspicious = dynamic || suspicious_code(*code);
+      // Tiers: suspicious primitives or code computed at run time -> high;
+      // awk running commands -> medium; other static one-liners -> low
+      // (reported for visibility; common in maintainer scripts).
+      Severity severity = Severity::Low;
+      Confidence confidence = Confidence::Medium;
+      if (suspicious) {
+        severity = Severity::High;
+        confidence = Confidence::High;
+      } else if (is_awk(c.base)) {
+        severity = Severity::Medium;
+      }
+      if (in_.kind == ScriptKind::ArchPkgbuild && severity != Severity::High) {
+        continue;  // build helpers (python -c 'import site; ...') are routine in PKGBUILDs
+      }
+      emit(kInlineRule, severity, confidence, where(c),
+           "inline " + clip(c.base, 32) + (dynamic ? " code computed at run time: " : " code: ") +
+               describe(c));
+    }
+  }
+
+  // --- AST-OBF-004 -------------------------------------------------------------------
+
+  void check_entropy() {
+    std::set<std::string> seen;
+    for (const shell::Literal& l : m_.literals) {
+      if (l.text.size() < kEntropyMinLength) {
+        continue;
+      }
+      if (in_.kind == ScriptKind::ArchPkgbuild && pkgbuild_data_variable(l.variable)) {
+        continue;
+      }
+      std::string_view rest = l.text;
+      while (!rest.empty()) {
+        const std::size_t ws = rest.find_first_of(" \t\r\n");
+        const std::string_view run = rest.substr(0, ws);
+        if (run.size() >= kEntropyMinLength && !is_hex(run) && encoded_alphabet(run)) {
+          const double h = shannon_entropy(run);
+          if (h > kEntropyThreshold && seen.insert(std::string(run.substr(0, 4096))).second) {
+            std::array<char, 16> hb{};
+            std::snprintf(hb.data(), hb.size(), "%.2f", h);
+            emit(kEntropyRule, Severity::Medium, Confidence::Medium,
+                 index_.locate(offset_of(l.origin, l.offset)),
+                 std::to_string(run.size()) + "-byte literal with " + hb.data() + " bits/char: \"" +
+                     clip(run, 64) + "\"" + origin_note(l.origin));
+          }
+        }
+        if (ws == std::string_view::npos) {
+          break;
+        }
+        rest.remove_prefix(ws + 1);
+      }
+    }
+  }
+
+  // --- AST-PERSIST-007 ---------------------------------------------------------------
+
+  bool ships_unit(std::string_view unit) const {
+    for (const std::string_view dir : kShippedUnitDirs) {
+      if (options_.shipped_paths.count(std::string(dir) + std::string(unit)) != 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool own_unit(std::string_view unit) const {
+    return options_.package_name.has_value() && !options_.package_name->empty() &&
+           unit.starts_with(*options_.package_name);
+  }
+
+  void check_systemd() {
+    for (const FileOp& f : m_.file_ops) {
+      if (f.staged || inert_operation(f) ||
+          (f.kind != rules::FileOperation::Write && f.kind != rules::FileOperation::Append &&
+           f.kind != rules::FileOperation::Link)) {
+        continue;
+      }
+      const std::string& path = f.path;
+      const bool generator = std::any_of(kGeneratorDirs.begin(), kGeneratorDirs.end(),
+                                         [&](std::string_view g) { return path.starts_with(g); });
+      if (generator) {
+        emit(
+            kSystemdRule, Severity::High, Confidence::High, where(f),
+            "installs a systemd generator, which runs as root early at every boot: " + describe(f));
+        continue;
+      }
+      {
+        std::string_view rel;
+        bool user = false;
+        for (const std::string_view d : kUnitDirs) {
+          if (path.starts_with(d)) {
+            rel = std::string_view(path).substr(d.size());
+            user = d.find("/user/") != std::string_view::npos;
+            break;
+          }
+        }
+        if (rel.empty()) {
+          const std::size_t at = path.find("/.config/systemd/user/");
+          if (at != std::string::npos) {
+            rel = std::string_view(path).substr(at + 22);
+            user = true;
+          }
+        }
+        if (rel.empty()) {
+          continue;
+        }
+        const std::size_t slash = rel.find('/');
+        std::string_view unit = rel.substr(0, slash);
+        std::string what = "writes the unit";
+        if (unit.ends_with(".d")) {
+          unit.remove_suffix(2);
+          what = "writes a drop-in override for";
+        } else if ((unit.ends_with(".wants") || unit.ends_with(".requires") ||
+                    unit.ends_with(".upholds")) &&
+                   slash != std::string_view::npos) {
+          unit = rel.substr(slash + 1);
+          what = "enables (links) the unit";
+        }
+        const bool hidden = rel.starts_with(".") || rel.find("/.") != std::string_view::npos;
+        const bool enabling = what.starts_with("enables");
+        // A link whose target is a unit file the package ships enables that unit.
+        const bool links_shipped =
+            f.kind == rules::FileOperation::Link && f.content.has_value() &&
+            options_.shipped_paths.count(shell::normalize_target(*f.content, in_.kind).path) != 0;
+        const bool shipped = ships_unit(unit) || links_shipped;
+        const bool own = own_unit(unit);
+        Severity s = Severity::High;
+        Confidence c = Confidence::High;
+        std::string why;
+        if (hidden) {
+          why = "hidden unit";
+        } else if (is_core_unit(unit) && !shipped) {
+          why = "modifies a core system unit";
+        } else if (enabling && shipped) {
+          why = "enables a unit the package ships";
+          s = Severity::Low;
+          c = Confidence::Medium;
+        } else if (user && !shipped && !own) {
+          why = "per-user unit (user-level persistence) the package does not ship";
+        } else if (!shipped && !own) {
+          why = "unit is neither shipped by nor named after the package";
+          c = Confidence::Medium;
+        } else {
+          why = "the package's own unit is written at install time instead of shipped";
+          s = Severity::Medium;
+          c = Confidence::Low;
+        }
+        emit(kSystemdRule, s, c, where(f),
+             what + " '" + clip(unit, 128) + "' (" + why + "): " + describe(f));
+      }
+    }
+    for (const Command& c : m_.commands) {
+      if (c.base != "systemctl") {
+        continue;
+      }
+      std::string verb;
+      std::vector<const Word*> units;
+      for (const Word& w : c.args) {
+        if (w.text.starts_with("-")) {
+          continue;
+        }
+        if (verb.empty()) {
+          verb = w.text;
+        } else {
+          units.push_back(&w);
+        }
+      }
+      if (verb == "link") {
+        for (const Word* u : units) {
+          emit(kSystemdRule, Severity::High, Confidence::High, where(c),
+               "links an arbitrary unit file into systemd ('" + clip(u->text, 200) +
+                   "'): " + describe(c));
+        }
+      } else if (verb == "set-default") {
+        emit(kSystemdRule, Severity::High, Confidence::High, where(c),
+             "changes the default boot target: " + describe(c));
+      } else if (verb == "enable" || verb == "reenable" || verb == "preset" || verb == "unmask" ||
+                 verb == "add-wants" || verb == "add-requires") {
+        for (const Word* u : units) {
+          std::string unit(shell::normalize_target(u->text, in_.kind).path);
+          const std::size_t slash = unit.rfind('/');
+          if (slash != std::string::npos) {
+            unit = unit.substr(slash + 1);
+          }
+          if (unit.find('.') == std::string::npos) {
+            unit += ".service";
+          }
+          if (!u->is_static || ships_unit(unit) || own_unit(unit)) {
+            continue;
+          }
+          emit(kSystemdRule, Severity::Medium, Confidence::Medium, where(c),
+               verb + " of the unit '" + clip(unit, 128) +
+                   "', which the package does not ship: " + describe(c));
+        }
+      }
+    }
+  }
+
+  // --- Declarative rules ---------------------------------------------------------------
+
+  bool search(const rules::BoundedRegex& re, std::string_view subject) {
+    if (failure_.has_value()) {
+      return false;
+    }
+    auto r = re.search(subject);
+    if (!r) {
+      failure_ = r.error().message;
+      return false;
+    }
+    return *r;
+  }
+
+  // A target name that no consumer reads (dpkg/ucf backups, editor backups):
+  // cron, sudoers.d, profile.d, ld.so.conf.d, PAM, udev and systemd all ignore
+  // or never reference such files.
+  static bool inert_name(std::string_view path) noexcept {
+    const std::size_t slash = path.rfind('/');
+    const std::string_view name = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    constexpr std::array<std::string_view, 13> kSuffixes = {
+        ".dpkg-old",    ".dpkg-bak",    ".dpkg-dist", ".dpkg-new", ".dpkg-tmp",
+        ".dpkg-remove", ".dpkg-backup", ".ucf-old",   ".ucf-dist", ".ucf-new",
+        ".pam-old",     ".pacsave",     ".pacnew"};
+    return name.ends_with("~") ||
+           std::any_of(kSuffixes.begin(), kSuffixes.end(),
+                       [&](std::string_view s) { return name.ends_with(s); });
+  }
+
+  // Operations that add no new content to a sensitive location: writing an
+  // inert backup name, or moving/copying a saved copy of the same file back
+  // into place (sudoers.pre-conffile -> sudoers) when the saved copy is not
+  // something the package itself ships.
+  bool inert_operation(const FileOp& f) const {
+    if (f.kind != rules::FileOperation::Write && f.kind != rules::FileOperation::Append &&
+        f.kind != rules::FileOperation::Link) {
+      return false;
+    }
+    if (inert_name(f.path)) {
+      return true;
+    }
+    if ((f.via == "mv" || f.via == "cp") && f.source.has_value() && f.path.starts_with("/")) {
+      const std::string& src = *f.source;
+      const bool saved_copy = src.size() > f.path.size() + 1 && src.starts_with(f.path) &&
+                              src[f.path.size()] == '.' &&
+                              src.find('/', f.path.size()) == std::string::npos;
+      return saved_copy && options_.shipped_paths.count(src) == 0;
+    }
+    return false;
+  }
+
+  // "foo", "foo.service", "foo@x.service" name the package "foo".
+  bool names_package(std::string_view text) const {
+    if (!options_.package_name.has_value() || options_.package_name->empty()) {
+      return false;
+    }
+    const std::string& p = *options_.package_name;
+    return text == p || (text.size() > p.size() && text.starts_with(p) &&
+                         (text[p.size()] == '.' || text[p.size()] == '@' || text[p.size()] == '-'));
+  }
+
+  bool command_names_package(const Command& c) const {
+    return std::any_of(c.args.begin(), c.args.end(),
+                       [&](const Word& w) { return names_package(w.text); });
+  }
+
+  bool path_names_package(std::string_view path) const {
+    while (!path.empty()) {
+      const std::size_t slash = path.find('/');
+      if (names_package(path.substr(0, slash))) {
+        return true;
+      }
+      if (slash == std::string_view::npos) {
+        break;
+      }
+      path.remove_prefix(slash + 1);
+    }
+    return false;
+  }
+
+  static bool prefix_match(std::string_view path, std::string_view prefix) noexcept {
+    if (prefix.ends_with("/") && path == prefix.substr(0, prefix.size() - 1)) {
+      return true;
+    }
+    return path.starts_with(prefix);
+  }
+
+  bool command_matches(const CompiledRulePack::Rule& r, const Command& c) {
+    const rules::ScriptRule& rule = r.rule;
+    if (std::find(rule.commands.begin(), rule.commands.end(), c.base) == rule.commands.end()) {
+      return false;
+    }
+    const auto any_arg = [&](auto&& pred) {
+      return std::any_of(c.args.begin(), c.args.end(), pred);
+    };
+    if (!rule.args_any.empty() && !any_arg([&](const Word& w) {
+          return std::find(rule.args_any.begin(), rule.args_any.end(), w.text) !=
+                 rule.args_any.end();
+        })) {
+      return false;
+    }
+    if (!rule.args_prefix.empty() && !any_arg([&](const Word& w) {
+          return std::any_of(rule.args_prefix.begin(), rule.args_prefix.end(),
+                             [&](const std::string& p) { return w.text.starts_with(p); });
+        })) {
+      return false;
+    }
+    if (!rule.args_contains.empty() && !any_arg([&](const Word& w) {
+          return std::any_of(
+              rule.args_contains.begin(), rule.args_contains.end(),
+              [&](const std::string& p) { return w.text.find(p) != std::string::npos; });
+        })) {
+      return false;
+    }
+    if (r.args_regex.has_value() &&
+        !any_arg([&](const Word& w) { return search(*r.args_regex, w.text); })) {
+      return false;
+    }
+    if (r.line_regex.has_value()) {
+      std::string line = c.base;
+      for (const Word& w : c.args) {
+        line.push_back(' ');
+        line += w.text;
+      }
+      if (!search(*r.line_regex, line)) {
+        return false;
+      }
+    }
+    if (!rule.piped_to.empty()) {
+      const auto later = later_stages(c);
+      const bool piped = std::any_of(later.begin(), later.end(), [&](std::uint32_t j) {
+        return std::find(rule.piped_to.begin(), rule.piped_to.end(), m_.commands[j].base) !=
+               rule.piped_to.end();
+      });
+      if (!piped) {
+        return false;
+      }
+    }
+    return !failure_.has_value();
+  }
+
+  bool file_matches(const CompiledRulePack::Rule& r, const FileOp& f) {
+    const rules::ScriptRule& rule = r.rule;
+    if (inert_operation(f)) {
+      return false;
+    }
+    if ((rule.operations & static_cast<std::uint8_t>(f.kind)) == 0) {
+      return false;
+    }
+    if (f.staged && !rule.include_staged) {
+      return false;
+    }
+    const bool path_ok =
+        std::find(rule.path_exact.begin(), rule.path_exact.end(), f.path) !=
+            rule.path_exact.end() ||
+        std::any_of(rule.path_prefix.begin(), rule.path_prefix.end(),
+                    [&](const std::string& p) { return prefix_match(f.path, p); }) ||
+        (r.path_regex.has_value() && search(*r.path_regex, f.path));
+    if (!path_ok) {
+      return false;
+    }
+    if (r.content_regex.has_value()) {
+      return f.content.has_value() && search(*r.content_regex, *f.content);
+    }
+    return !failure_.has_value();
+  }
+
+  // The subject is the literal; a literal assigned to a variable is also
+  // matched as NAME=literal, so `export LD_PRELOAD=/x.so` matches the same
+  // rules as a line written to /etc/environment.
+  bool string_matches(const CompiledRulePack::Rule& r, const shell::Literal& l) {
+    const rules::ScriptRule& rule = r.rule;
+    const auto matches = [&](const std::string& subject) {
+      if (std::any_of(rule.contains.begin(), rule.contains.end(),
+                      [&](const std::string& s) { return subject.find(s) != std::string::npos; })) {
+        return true;
+      }
+      return r.regex.has_value() && search(*r.regex, subject);
+    };
+    if (matches(l.text)) {
+      return true;
+    }
+    return !l.variable.empty() && !failure_.has_value() && matches(l.variable + "=" + l.text);
+  }
+
+  void check_declarative() {
+    const auto scope = static_cast<std::uint8_t>(shell::scope_of(in_.kind));
+    for (const CompiledRulePack::Rule& r : rules_.rules()) {
+      const rules::ScriptRule& rule = r.rule;
+      if ((rule.scopes & scope) == 0) {
+        continue;
+      }
+      const auto context_ok = [&](rules::ScriptContext ctx) {
+        return (rule.contexts & static_cast<std::uint16_t>(ctx)) != 0;
+      };
+      switch (rule.on) {
+        case rules::MatchOn::Command:
+          for (const Command& c : m_.commands) {
+            if (context_ok(c.context) && command_matches(r, c) &&
+                !(rule.skip_own_package && command_names_package(c))) {
+              out_.add(rule.id, rule.severity, rule.confidence, rule.score_weight, where(c),
+                       describe(c), rule.rationale, rule.remediation);
+            }
+          }
+          break;
+        case rules::MatchOn::FileOperation:
+          for (const FileOp& f : m_.file_ops) {
+            if (context_ok(f.context) && file_matches(r, f) &&
+                !(rule.skip_own_package && path_names_package(f.path))) {
+              out_.add(rule.id, rule.severity, rule.confidence, rule.score_weight, where(f),
+                       describe(f), rule.rationale, rule.remediation);
+            }
+          }
+          break;
+        case rules::MatchOn::String:
+          for (const shell::Literal& l : m_.literals) {
+            if (context_ok(l.context) && string_matches(r, l)) {
+              out_.add(rule.id, rule.severity, rule.confidence, rule.score_weight,
+                       index_.locate(offset_of(l.origin, l.offset)),
+                       "\"" + clip(l.text, 200) + "\"" + origin_note(l.origin), rule.rationale,
+                       rule.remediation);
+            }
+          }
+          break;
+      }
+      if (failure_.has_value()) {
+        failure_ = "rule " + rule.id + ": " + *failure_;
+        return;
+      }
+    }
+  }
+
+  const ScriptInput& in_;
+  const ScriptModel& m_;
+  const LineIndex& index_;
+  const CompiledRulePack& rules_;
+  const ScriptAnalysisOptions& options_;
+  Collector& out_;
+  std::set<std::uint32_t> decode_reported_;
+  std::optional<std::string> failure_;
+};
+
+void scan_unicode(const ScriptInput& input, const LineIndex& index, Collector& out) {
+  std::size_t total = 0;
+  const auto hits =
+      find_invisible_characters(input.source, kMaxScriptFindingsPerRulePerScript, total);
+  for (const InvisibleChar& h : hits) {
+    const SourceLocation at = index.locate(h.offset);
+    std::string evidence = codepoint_label(h.codepoint) + " " +
+                           std::string(unicode_name(h.codepoint)) + " at line " +
+                           std::to_string(at.line) + ", column " + std::to_string(at.column) +
+                           ": " + printable_excerpt(index.line_at(h.offset), 200);
+    out.add(kUniRule.id, Severity::Critical, Confidence::High, 1.0, at, std::move(evidence),
+            kUniRule.rationale, kUniRule.remediation);
+  }
+}
+
+std::string describe_problem(const bash::ParseProblem& p, const LineIndex& index) {
+  const SourceLocation at = index.locate(p.offset);
+  return "shell syntax could not be analysed reliably (" + std::string(bash::to_string(p.kind)) +
+         " at line " + std::to_string(at.line) + ", column " + std::to_string(at.column) +
+         "): " + p.detail;
+}
+
+std::string clip_detail(std::string s) {
+  if (s.size() > kMaxCoverageDetailBytes) {
+    s.resize(kMaxCoverageDetailBytes - 3);
+    s += "...";
+  }
+  return s;
+}
+
+}  // namespace
+
+// --- CompiledRulePack ------------------------------------------------------------------
+
+Result<CompiledRulePack> CompiledRulePack::compile(const rules::RulePack& pack) {
+  if (auto r = rules::validate_rule_pack(pack); !r) {
+    return fail(std::move(r).error());
+  }
+  CompiledRulePack out;
+  out.rules_.reserve(pack.rules.size());
+  for (const rules::ScriptRule& rule : pack.rules) {
+    Rule r;
+    r.rule = rule;
+    for (const auto& [pattern, slot] :
+         {std::pair{&rule.args_regex, &r.args_regex}, std::pair{&rule.line_regex, &r.line_regex},
+          std::pair{&rule.path_regex, &r.path_regex},
+          std::pair{&rule.content_regex, &r.content_regex}, std::pair{&rule.regex, &r.regex}}) {
+      if (pattern->empty()) {
+        continue;
+      }
+      auto compiled = rules::BoundedRegex::compile(*pattern);
+      if (!compiled) {
+        return fail(ErrorCode::PolicyInvalidValue,
+                    "rule '" + rule.id + "': " + compiled.error().message);
+      }
+      slot->emplace(std::move(*compiled));
+    }
+    out.rules_.push_back(std::move(r));
+  }
+  return out;
+}
+
+// --- Entry points ------------------------------------------------------------------------
+
+std::optional<shell::ScriptKind> script_kind_of(const ingestion::ManifestEntry& e) {
+  if (e.type != ingestion::EntryType::Regular || !e.has_blob || !e.sha256.has_value()) {
+    return std::nullopt;
+  }
+  switch (e.stream) {
+    case ingestion::EntryStream::DebControl:
+      return ScriptKind::DebianMaintainer;
+    case ingestion::EntryStream::ArchPackage:
+      return ScriptKind::ArchInstall;
+    case ingestion::EntryStream::BuildDirectory:
+      return ingestion::normalize_member_path(e.path).path == "PKGBUILD" ? ScriptKind::ArchPkgbuild
+                                                                         : ScriptKind::ArchInstall;
+    case ingestion::EntryStream::DebData:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+std::set<std::string> shipped_paths(const ingestion::PackageManifest& manifest) {
+  std::set<std::string> out;
+  for (const ingestion::ManifestEntry& e : manifest.entries) {
+    if (e.stream != ingestion::EntryStream::DebData &&
+        e.stream != ingestion::EntryStream::ArchPackage) {
+      continue;
+    }
+    const ingestion::NormalizedPath np = ingestion::normalize_member_path(e.path);
+    if (!np.escapes && !np.path.empty()) {
+      out.insert("/" + np.path);
+    }
+  }
+  return out;
+}
+
+ScriptResult analyze_script_text(const ScriptInput& input, const CompiledRulePack& rules,
+                                 const ScriptAnalysisOptions& options, bash::BashParser* parser) {
+  ScriptResult result;
+  Collector out(input);
+  const LineIndex index(input.source);
+  scan_unicode(input, index, out);
+  if (parser == nullptr) {
+    result.detail = "the Bash grammar is unavailable in this build";
+    result.findings = out.take();
+    return result;
+  }
+  auto parsed = parser->parse(input.source, options.parse_limits);
+  if (!parsed) {
+    result.detail = clip_detail(describe_problem(parsed.error(), index));
+    result.findings = out.take();
+    return result;
+  }
+  auto model = shell::build_model(*parsed, input.kind, *parser, options.model_limits);
+  if (!model) {
+    result.detail = clip_detail(model.error().message);
+    result.findings = out.take();
+    return result;
+  }
+  Checker checker(input, *model, index, rules, options, out);
+  checker.run();
+  result.findings = out.take();
+  if (checker.failure().has_value()) {
+    result.detail = clip_detail(*checker.failure());
+    return result;
+  }
+  result.status = CoverageStatus::Analyzed;
+  return result;
+}
+
+Result<ScriptAnalysis> analyze_scripts(const ingestion::PackageManifest& manifest,
+                                       BlobSource& blobs, const CompiledRulePack& rules,
+                                       const ScriptAnalysisOptions& options) {
+  ScriptAnalysis out;
+  auto parser = bash::BashParser::create();
+  const std::optional<std::string> grammar_problem =
+      parser ? std::nullopt : std::optional<std::string>(parser.error().message);
+
+  std::map<std::string, std::size_t> per_rule;
+  std::map<std::string, std::size_t> omitted;
+  std::map<std::string, std::size_t> last_index;
+  const auto accept = [&](std::vector<Finding>&& findings) {
+    for (Finding& f : findings) {
+      std::size_t& n = per_rule[f.rule_id];
+      if (n >= kMaxFindingsPerRule || out.findings.size() >= kMaxScriptFindings) {
+        ++omitted[f.rule_id];
+        continue;
+      }
+      ++n;
+      last_index[f.rule_id] = out.findings.size();
+      out.findings.push_back(std::move(f));
+    }
+  };
+
+  for (const std::uint32_t index : manifest.script_entries) {
+    const ingestion::ManifestEntry& e = manifest.entries[index];
+    ScriptCoverage coverage;
+    coverage.entry_index = index;
+    const auto kind = script_kind_of(e);
+    if (!kind.has_value()) {
+      coverage.detail = "install-time script is a " + std::string(ingestion::to_string(e.type)) +
+                        ", not a regular file; it cannot be analysed";
+      out.coverage.push_back(std::move(coverage));
+      continue;
+    }
+    if (e.size > options.parse_limits.max_bytes) {
+      coverage.detail = "script of " + std::to_string(e.size) +
+                        " bytes exceeds the analyzer limit of " +
+                        std::to_string(options.parse_limits.max_bytes) + " bytes";
+      out.coverage.push_back(std::move(coverage));
+      continue;
+    }
+    auto size = blobs.size(index);
+    if (!size) {
+      return fail(std::move(size).error());
+    }
+    if (*size != e.size) {
+      return fail(ErrorCode::InternalProtocol,
+                  "workspace does not match the package manifest: script blob size differs");
+    }
+    auto content = blobs.read(index, 0, static_cast<std::size_t>(e.size));
+    if (!content) {
+      return fail(std::move(content).error());
+    }
+    if (content->size() != e.size) {
+      return fail(ErrorCode::InternalProtocol,
+                  "workspace does not match the package manifest: short script blob");
+    }
+    auto digest = sha256_buffer(std::string_view(*content));
+    if (!digest) {
+      return fail(std::move(digest).error());
+    }
+    if (*digest != *e.sha256) {
+      return fail(ErrorCode::InternalProtocol,
+                  "workspace does not match the package manifest: script digest differs");
+    }
+    ScriptInput input;
+    input.source = *content;
+    input.kind = *kind;
+    input.artifact_path = ingestion::display_path(e).substr(0, kMaxArtifactPathLength);
+    input.digest = *e.sha256;
+
+    std::optional<std::string> unsupported;
+    if (e.content == ingestion::ContentKind::Elf) {
+      unsupported = "the install-time script is an ELF executable, not a shell script";
+    } else if (*kind == ScriptKind::DebianMaintainer) {
+      const Interpreter interp = detect_interpreter(*content);
+      if (interp.kind == InterpreterKind::Other) {
+        unsupported = "interpreter '" + printable_excerpt(interp.name, 64) +
+                      "' is not supported by the shell analyzer";
+      }
+    }
+    if (!unsupported.has_value() && grammar_problem.has_value()) {
+      unsupported = *grammar_problem;
+    }
+    if (unsupported.has_value()) {
+      // Still report invisible Unicode: the raw scan needs no parser.
+      Collector raw(input);
+      const LineIndex li(input.source);
+      scan_unicode(input, li, raw);
+      accept(raw.take());
+      coverage.detail = clip_detail(*unsupported);
+      out.coverage.push_back(std::move(coverage));
+      continue;
+    }
+    ScriptResult r = analyze_script_text(input, rules, options, &*parser);
+    accept(std::move(r.findings));
+    coverage.status = r.status;
+    coverage.detail = std::move(r.detail);
+    out.coverage.push_back(std::move(coverage));
+  }
+  for (const auto& [rule, count] : omitted) {
+    if (const auto it = last_index.find(rule); it != last_index.end()) {
+      Collector::append_omitted(out.findings[it->second], count);
+    }
+  }
+  return out;
+}
+
+}  // namespace packguard::analyzers

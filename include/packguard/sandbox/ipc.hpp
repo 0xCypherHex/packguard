@@ -31,6 +31,7 @@
 #include <string_view>
 #include <vector>
 
+#include <packguard/analyzers/coverage.hpp>
 #include <packguard/core/artifact.hpp>
 #include <packguard/core/finding.hpp>
 #include <packguard/core/result.hpp>
@@ -38,6 +39,7 @@
 #include <packguard/core/unique_fd.hpp>
 #include <packguard/ingestion/manifest.hpp>
 #include <packguard/rules/policy.hpp>
+#include <packguard/rules/rule_pack.hpp>
 
 namespace packguard::sandbox::ipc {
 
@@ -55,6 +57,14 @@ inline constexpr std::size_t kMaxErrorMessageBytes = 8192;
 inline constexpr std::size_t kMaxDegradations = 32;
 inline constexpr std::size_t kMaxDegradationBytes = 1024;
 inline constexpr std::uint32_t kManifestWireVersion = 1;
+// Findings travel in WorkerFindings frames of at most this many bytes.
+inline constexpr std::size_t kFindingsBatchBytes = std::size_t{4} * 1024U * 1024U;
+// Upper bound on findings from one static-analysis worker: 5 container rules
+// and every script rule are capped at analyzers::kMaxFindingsPerRule each,
+// script findings at analyzers::kMaxScriptFindings in total.
+inline constexpr std::size_t kMaxWorkerFindings = 8192;
+inline constexpr std::uint32_t kRulePackWireVersion = 1;
+inline constexpr std::size_t kMaxRulePackWireBytes = std::size_t{8} * 1024U * 1024U;
 
 enum class FrameType : std::uint8_t {
   WorkerRequest = 1,    // parent -> worker
@@ -62,6 +72,8 @@ enum class FrameType : std::uint8_t {
   ManifestEntries = 3,  // worker A -> parent, parent -> worker B
   SandboxReport = 4,    // worker -> parent (first frame, before untrusted input)
   WorkerResponse = 5,   // worker -> parent (last frame)
+  WorkerFindings = 6,   // worker B -> parent: a batch of findings (before WorkerResponse)
+  RulePack = 7,         // parent -> worker B: validated script rules (after WorkerRequest)
 };
 
 [[nodiscard]] std::string_view to_string(FrameType type) noexcept;
@@ -148,16 +160,32 @@ struct SandboxReport {
 
 struct WorkerResponse {
   std::optional<Error> error;
-  std::vector<Finding> findings;  // static-analysis worker only
+  std::vector<Finding> findings;  // inline findings (tests, small responses)
+  // Static-analysis worker: findings already sent in WorkerFindings frames
+  // (the supervisor checks the count), and one coverage record per
+  // manifest.script_entries item.
+  std::uint32_t batched_findings{0};
+  std::vector<analyzers::ScriptCoverage> script_coverage;
 };
 
 [[nodiscard]] std::vector<std::byte> encode(const WorkerRequest& message);
 [[nodiscard]] std::vector<std::byte> encode(const SandboxReport& message);
 [[nodiscard]] std::vector<std::byte> encode(const WorkerResponse& message);
+[[nodiscard]] std::vector<std::byte> encode(const rules::RulePack& pack);
 
 [[nodiscard]] Result<WorkerRequest> decode_worker_request(std::span<const std::byte> payload);
 [[nodiscard]] Result<SandboxReport> decode_sandbox_report(std::span<const std::byte> payload);
 [[nodiscard]] Result<WorkerResponse> decode_worker_response(std::span<const std::byte> payload);
+// Decodes and validates (rules::validate_rule_pack) a rule pack. Any
+// violation is an InternalProtocol error.
+[[nodiscard]] Result<rules::RulePack> decode_rule_pack(std::span<const std::byte> payload);
+
+// Findings are split into WorkerFindings frames of at most
+// kFindingsBatchBytes each (a single finding always fits).
+[[nodiscard]] std::vector<Frame> encode_findings(const std::vector<Finding>& findings);
+// One WorkerFindings frame; at most `max_findings` findings are accepted.
+[[nodiscard]] Result<std::vector<Finding>> decode_findings_batch(std::span<const std::byte> payload,
+                                                                 std::size_t max_findings);
 
 // A manifest travels as one ManifestHeader frame followed by as many
 // ManifestEntries frames as needed (each at most kManifestBatchBytes).

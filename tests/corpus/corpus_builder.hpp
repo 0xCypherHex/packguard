@@ -76,6 +76,24 @@ struct Fixture {
   std::string bytes;
 };
 
+// Phase 3 install-time scripts, exact bytes (tests hash them, e.g. for
+// member-digest allowlist entries). See tests/corpus/README.md.
+namespace scripts {
+[[nodiscard]] std::string benign_postinst();  // debhelper-style: ldconfig, deb-systemd-helper, ...
+[[nodiscard]] std::string varsplit_postinst();    // c=cu; r=rl; $c$r ... | b""a""s""h
+[[nodiscard]] std::string ansic_postinst();       // $'\x63\x75\x72\x6c' download, then executed
+[[nodiscard]] std::string base64_postinst();      // echo <b64> | base64 -d | sh
+[[nodiscard]] std::string bidi_postinst();        // Trojan Source: U+202E / U+2066 / U+2069
+[[nodiscard]] std::string preload_postinst();     // >> /etc/ld.so.preload
+[[nodiscard]] std::string sshkey_postinst();      // >> ~/.ssh/authorized_keys
+[[nodiscard]] std::string perl_postinst();        // #!/usr/bin/perl (not a shell script)
+[[nodiscard]] std::string benign_install();       // .INSTALL: systemd-sysusers, caches
+[[nodiscard]] std::string cron_install();         // .INSTALL: writes /etc/cron.d
+[[nodiscard]] std::string benign_pkgbuild();      // sha256sums/b2sums, build()/package()
+[[nodiscard]] std::string curl_pkgbuild();        // hidden curl inside build()
+[[nodiscard]] std::string unparsable_pkgbuild();  // unterminated if: coverage gate
+}  // namespace scripts
+
 // The standard adversarial corpus (see tests/corpus/README.md).
 [[nodiscard]] std::vector<Fixture> standard_corpus();
 

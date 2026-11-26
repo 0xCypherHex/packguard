@@ -24,6 +24,7 @@
 #include <packguard/reporting/sarif_reporter.hpp>
 #include <packguard/reporting/terminal_reporter.hpp>
 #include <packguard/rules/policy_loader.hpp>
+#include <packguard/rules/toml_rule_loader.hpp>
 #include <packguard/sandbox/backend.hpp>
 #include <packguard/sandbox/cancellation.hpp>
 #include <packguard/sandbox/privdrop.hpp>
@@ -50,6 +51,7 @@ constexpr std::string_view kExitCodeFooter =
 struct PolicyOptions {
   std::string policy_path;
   std::string profile;
+  std::string rules_dir;
 };
 
 struct OutputOptions {
@@ -63,6 +65,9 @@ void add_policy_options(CLI::App* cmd, PolicyOptions& opts) {
                   "Policy file (default: " + std::string(kDefaultPolicyPath) + ")");
   cmd->add_option("--profile", opts.profile, "Override the policy profile")
       ->check(CLI::IsMember({"permissive", "balanced", "strict"}));
+  cmd->add_option("--rules-dir", opts.rules_dir,
+                  "Directory of additional TOML script rule packs (default: " +
+                      std::string(kDefaultRulesDir) + ")");
 }
 
 void add_output_options(CLI::App* cmd, OutputOptions& opts) {
@@ -97,6 +102,22 @@ Result<rules::Policy> resolve_policy(const PolicyOptions& opts) {
     policy->profile = *profile;
   }
   return policy;
+}
+
+// Default rule pack plus the administrator rules directory (--rules-dir, or
+// the default directory when it exists). Loaded and validated here, in the
+// supervisor, because the analysis worker cannot read configuration.
+Result<std::shared_ptr<const rules::RulePack>> resolve_rules(const PolicyOptions& opts) {
+  std::optional<fs::path> explicit_dir;
+  if (!opts.rules_dir.empty()) {
+    explicit_dir = fs::path(opts.rules_dir);
+  }
+  auto pack =
+      rules::load_effective_rule_pack(explicit_dir, fs::path(std::string(kDefaultRulesDir)));
+  if (!pack) {
+    return fail(std::move(pack).error());
+  }
+  return std::make_shared<const rules::RulePack>(std::move(*pack));
 }
 
 Result<void> write_output(const OutputOptions& opts, std::string_view content) {
@@ -166,10 +187,11 @@ bool interactive_session(bool non_interactive) {
 // Every artifact is analysed by unprivileged, sandboxed workers (see
 // packguard/sandbox/backend.hpp). Sandbox degradations that the profile
 // tolerates are reported as explicit warnings on stderr.
-Pipeline make_pipeline(rules::Policy policy) {
+Pipeline make_pipeline(rules::Policy policy, std::shared_ptr<const rules::RulePack> rule_pack) {
   sandbox::BackendConfig config;
   config.profile = policy.profile;
   config.sandbox = policy.sandbox;
+  config.rules = std::move(rule_pack);
   auto backend = std::make_unique<sandbox::SandboxedAnalysisBackend>(
       std::move(config), [](std::string_view warning) {
         std::cerr << "packguard: warning: sandbox degraded: "
@@ -224,6 +246,46 @@ int cmd_verify_policy(const std::string& path) {
   return to_int(ExitCode::Clean);
 }
 
+// --- verify-rules -----------------------------------------------------------
+
+int cmd_verify_rules(const std::string& rules_dir) {
+  PolicyOptions opts;
+  opts.rules_dir = rules_dir;
+  auto pack = resolve_rules(opts);
+  if (!pack) {
+    print_error(pack.error());
+    return to_int(exit_code_for(pack.error()));
+  }
+  const rules::RulePack& p = **pack;
+  std::ostringstream os;
+  os << "packguard: rules OK: " << p.rules.size() << " declarative rule(s) from "
+     << p.sources.size() << " pack(s)\n"
+     << "  schema_version   " << rules::kRuleSchemaVersion << '\n';
+  for (const std::string& source : p.sources) {
+    os << "  pack             " << reporting::sanitize_for_terminal(source, 1024) << '\n';
+  }
+  os << "  built-in rules  ";
+  for (const std::string_view id : rules::builtin_script_rule_ids()) {
+    os << ' ' << id;
+  }
+  os << '\n';
+  for (const rules::ScriptRule& rule : p.rules) {
+    os << "    " << rule.id << "  " << to_string(rule.severity) << "/" << to_string(rule.confidence)
+       << "  " << rules::to_string(rule.on);
+    if (!rule.title.empty()) {
+      os << "  " << reporting::sanitize_for_terminal(rule.title, 160);
+    }
+    os << '\n';
+  }
+  std::cout << os.str();
+  std::cout.flush();
+  if (!std::cout) {
+    print_error(Error{ErrorCode::IoWriteFailed, "failed to write to standard output"});
+    return to_int(ExitCode::OperationalError);
+  }
+  return to_int(ExitCode::Clean);
+}
+
 // --- scan / scan-pkgbuild / diff -------------------------------------------
 
 template <typename ScanFn>
@@ -235,7 +297,11 @@ int run_scan(const PolicyOptions& popts, const OutputOptions& oopts, ScanFn&& sc
         oopts, std::move(policy).error(),
         popts.policy_path.empty() ? std::string(kDefaultPolicyPath) : popts.policy_path);
   }
-  Pipeline pipeline = make_pipeline(std::move(*policy));
+  auto rule_pack = resolve_rules(popts);
+  if (!rule_pack) {
+    return emit_setup_error(oopts, std::move(rule_pack).error(), policy->source);
+  }
+  Pipeline pipeline = make_pipeline(std::move(*policy), std::move(*rule_pack));
   orchestrator::ScanOptions sopts;
   sopts.interactive = interactive_session(oopts.non_interactive);
   return emit(oopts, scan(pipeline, sopts));
@@ -267,6 +333,11 @@ int cmd_scan_hook(const PolicyOptions& popts, const HookOptions& hopts) {
     print_error(policy.error());
     return to_int(exit_code_for(policy.error()));
   }
+  auto rule_pack = resolve_rules(popts);
+  if (!rule_pack) {
+    print_error(rule_pack.error());
+    return to_int(exit_code_for(rule_pack.error()));
+  }
 
   auto input = read_fd_bounded(STDIN_FILENO, orchestrator::kMaxHookInputBytes, "standard input");
   if (!input) {
@@ -285,7 +356,7 @@ int cmd_scan_hook(const PolicyOptions& popts, const HookOptions& hopts) {
                  "target is treated as third-party\n";
   }
 
-  Pipeline pipeline = make_pipeline(std::move(*policy));
+  Pipeline pipeline = make_pipeline(std::move(*policy), std::move(*rule_pack));
   orchestrator::ScanOptions sopts;
   sopts.interactive = false;  // hooks never prompt: 'prompt' resolves to 'block'
 
@@ -388,6 +459,14 @@ int run(int argc, const char* const* argv) {
                                         "Validate a policy file and print its effective settings");
   verify->add_option("file", verify_path, "Policy file to validate")->required();
 
+  // verify-rules
+  std::string verify_rules_dir;
+  CLI::App* verify_rules = app.add_subcommand(
+      "verify-rules", "Validate the default and administrator script rule packs");
+  verify_rules->add_option(
+      "--rules-dir", verify_rules_dir,
+      "Directory of TOML rule packs (default: " + std::string(kDefaultRulesDir) + ")");
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& e) {
@@ -397,6 +476,9 @@ int run(int argc, const char* const* argv) {
 
   if (*verify) {
     return cmd_verify_policy(verify_path);
+  }
+  if (*verify_rules) {
+    return cmd_verify_rules(verify_rules_dir);
   }
   if (*scan) {
     return run_scan(scan_popts, scan_oopts, [&](Pipeline& p, const orchestrator::ScanOptions& o) {

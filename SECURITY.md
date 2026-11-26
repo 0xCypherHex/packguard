@@ -30,20 +30,23 @@ Treat the following as security vulnerabilities:
 * policy-loading flaws that let an unprivileged user weaken a policy that root uses;
 * temporary files left behind, or files written outside their intended location;
 * a worker that escapes its namespaces, Landlock domain or seccomp filter, or outlives its supervisor;
-* a decompression bomb or oversized input that exhausts memory, disk or time instead of failing closed.
+* a decompression bomb or oversized input that exhausts memory, disk or time instead of failing closed;
+* a script construct that bash executes differently from how PackGuard models it (a parser differential) without the script being reported as unanalysable, or a static evasion of a documented detector (quote splitting, ANSI-C strings, variables, wrappers, nested `eval`/`sh -c`/here-documents);
+* rule-pack loading flaws: a malformed or unbounded rule that is accepted, a rule pack an unprivileged user can plant for root, or a regular expression whose cost is not bounded.
 
 Out of scope: findings that need an attacker who already has root, and misconfigurations the documentation explicitly warns against (for example `allow_nobody_fallback = true`).
 
 ## Security invariants (by design)
 
-1. **Fail closed.** Worker crashes, signals, timeouts, decompression bombs, malformed archives, IPC/protocol errors, an unavailable analysis backend and install-time content that the build cannot analyse (the coverage gate) all exit with `1` or `2`, never `0`.
+1. **Fail closed.** Worker crashes, signals, timeouts, decompression bombs, malformed archives, IPC/protocol errors, an unavailable analysis backend and install-time content that the build cannot analyse (the coverage gate) all exit with `1` or `2`, never `0`. For scripts this includes non-shell interpreters, parse trees that disagree with bash, exceeded parse or model limits and regular expressions that exhaust their match budget.
 2. **No untrusted parsing as root or in the parent process.** The parent only classifies targets by name, hashes them and passes descriptors to workers. Workers drop privileges with `drop_privileges_if_root()` before they read anything. That function verifies the drop and aborts the process if root can be regained. Workers then enter user, network, IPC and UTS namespaces, drop all capabilities, apply rlimits, Landlock and a seccomp allowlist. The `strict` profile refuses to run when namespaces or Landlock are unavailable.
 3. **Validated boundary.** Everything an analyzer returns is checked again before scoring: rule ids, enum ranges, weights, lengths and package names.
-4. **Strict policy.** Unknown keys, wrong types and out-of-range values are errors. As root, the policy file must be owned by root and must not be group- or world-writable.
+4. **Strict policy and rules.** Unknown keys, wrong types and out-of-range values are errors. As root, the policy file and every rule-pack file (and its directory) must be owned by root and must not be group- or world-writable; symlinked rule files are refused. Rule packs are validated by the supervisor and validated again by the analysis worker after they cross the IPC boundary. Patterns run in PCRE2 byte mode without JIT, under match, depth and heap limits.
 5. **Safe output.** Untrusted text is sanitised before it reaches a terminal. JSON output replaces invalid UTF-8 instead of aborting the report.
 6. **No shell.** PackGuard never calls `system()` or `popen()`. Subprocesses use `fork()`/`execve()` with explicit argument vectors.
 7. **Member names never touch the filesystem.** The ingestion worker stores regular-file payloads as flat blobs named by entry index, and only records links and special files. Traversal attempts are reported, never followed. Workspaces are private (0700), worker-owned, and removed without following symlinks.
-8. **Findings are bound to bytes.** Workers hash exactly the bytes they parse. A mismatch with the supervisor's digest (a file swapped between hashing and analysis) fails closed. Findings may only reference the artifact's digest or one of its members' digests.
+8. **Findings are bound to bytes.** Workers hash exactly the bytes they parse. A mismatch with the supervisor's digest (a file swapped between hashing and analysis) fails closed. Container findings reference the artifact's digest. Script findings reference the digest of the script member they were found in; the analysis worker re-hashes every script blob before parsing it, and the supervisor rejects a script finding whose digest is not that of the script entry it names.
+9. **Bounded output.** Worker B caps findings per rule and per script, the supervisor enforces its own per-rule (256) and total (8192) caps, and findings cross IPC in frames of at most 4 MiB, so hostile input cannot turn volume into a protocol failure or memory exhaustion.
 
 ## Supported versions
 

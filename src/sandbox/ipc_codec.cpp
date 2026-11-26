@@ -89,6 +89,13 @@ class ByteReader {
     }
     return *v == 1;
   }
+  Result<std::uint16_t> u16() {
+    auto v = little_endian(2);
+    if (!v) {
+      return fail(std::move(v).error());
+    }
+    return static_cast<std::uint16_t>(*v);
+  }
   Result<std::uint32_t> u32() {
     auto v = little_endian(4);
     if (!v) {
@@ -462,6 +469,13 @@ std::vector<std::byte> encode(const WorkerResponse& m) {
   for (const Finding& f : m.findings) {
     write_finding(w, f);
   }
+  w.u32(m.batched_findings);
+  w.u32(static_cast<std::uint32_t>(m.script_coverage.size()));
+  for (const analyzers::ScriptCoverage& c : m.script_coverage) {
+    w.u32(c.entry_index);
+    w.u8(static_cast<std::uint8_t>(c.status));
+    w.str(std::string_view(c.detail).substr(0, analyzers::kMaxCoverageDetailBytes));
+  }
   return w.take();
 }
 
@@ -486,10 +500,197 @@ Result<WorkerResponse> decode_worker_response(std::span<const std::byte> payload
     PG_TRY_ASSIGN(f, read_finding(r));
     m.findings.push_back(std::move(f));
   }
+  PG_TRY_ASSIGN(m.batched_findings, r.count(kMaxWorkerFindings, "batched finding"));
+  std::uint32_t coverage = 0;
+  PG_TRY_ASSIGN(coverage, r.count(ingestion::kMaxManifestEntries, "script coverage"));
+  for (std::uint32_t i = 0; i < coverage; ++i) {
+    analyzers::ScriptCoverage c;
+    PG_TRY_ASSIGN(c.entry_index, r.u32());
+    PG_TRY_ASSIGN(c.status, r.enumeration<analyzers::CoverageStatus>(1, 2, "coverage status"));
+    PG_TRY_ASSIGN(c.detail, r.str(analyzers::kMaxCoverageDetailBytes));
+    m.script_coverage.push_back(std::move(c));
+  }
+  if (has_error && (m.batched_findings != 0 || !m.script_coverage.empty())) {
+    return r.bad("an error response must not carry findings or coverage");
+  }
   if (auto e = r.expect_end(); !e) {
     return fail(std::move(e).error());
   }
   return m;
+}
+
+// --- RulePack ------------------------------------------------------------------------
+
+namespace {
+
+void write_list(ByteWriter& w, const std::vector<std::string>& list) {
+  w.u32(static_cast<std::uint32_t>(list.size()));
+  for (const std::string& s : list) {
+    w.str(s);
+  }
+}
+
+Result<std::vector<std::string>> read_list(ByteReader& r, std::string_view name) {
+  std::uint32_t n = 0;
+  PG_TRY_ASSIGN(n, r.count(rules::kMaxRuleListItems, name));
+  std::vector<std::string> out;
+  out.reserve(n);
+  for (std::uint32_t i = 0; i < n; ++i) {
+    std::string s;
+    PG_TRY_ASSIGN(s, r.str(rules::kMaxRuleListItemBytes));
+    out.push_back(std::move(s));
+  }
+  return out;
+}
+
+}  // namespace
+
+std::vector<std::byte> encode(const rules::RulePack& pack) {
+  ByteWriter w;
+  w.u32(kRulePackWireVersion);
+  write_list(w, pack.sources);
+  w.u32(static_cast<std::uint32_t>(pack.rules.size()));
+  for (const rules::ScriptRule& rule : pack.rules) {
+    w.str(rule.id);
+    w.str(rule.title);
+    w.u8(static_cast<std::uint8_t>(rule.severity));
+    w.u8(static_cast<std::uint8_t>(rule.confidence));
+    w.f64(rule.score_weight);
+    w.u8(rule.scopes);
+    w.u16(rule.contexts);
+    w.str(rule.rationale);
+    w.str(rule.remediation);
+    w.u8(static_cast<std::uint8_t>(rule.on));
+    write_list(w, rule.commands);
+    write_list(w, rule.args_any);
+    write_list(w, rule.args_prefix);
+    write_list(w, rule.args_contains);
+    w.str(rule.args_regex);
+    w.str(rule.line_regex);
+    write_list(w, rule.piped_to);
+    w.u8(rule.operations);
+    write_list(w, rule.path_exact);
+    write_list(w, rule.path_prefix);
+    w.str(rule.path_regex);
+    w.str(rule.content_regex);
+    w.boolean(rule.include_staged);
+    w.str(rule.regex);
+    write_list(w, rule.contains);
+    w.boolean(rule.skip_own_package);
+    w.str(rule.source);
+  }
+  return w.take();
+}
+
+Result<rules::RulePack> decode_rule_pack(std::span<const std::byte> payload) {
+  ByteReader r(payload, "rule pack");
+  if (payload.size() > kMaxRulePackWireBytes) {
+    return r.bad("larger than " + std::to_string(kMaxRulePackWireBytes) + " bytes");
+  }
+  std::uint32_t version = 0;
+  PG_TRY_ASSIGN(version, r.u32());
+  if (version != kRulePackWireVersion) {
+    return r.bad("unsupported rule pack version");
+  }
+  rules::RulePack pack;
+  {
+    std::uint32_t n = 0;
+    PG_TRY_ASSIGN(n, r.count(rules::kMaxRulePackFiles + 1, "rule pack source"));
+    for (std::uint32_t i = 0; i < n; ++i) {
+      std::string s;
+      PG_TRY_ASSIGN(s, r.str(rules::kMaxRuleSourceBytes));
+      pack.sources.push_back(std::move(s));
+    }
+  }
+  std::uint32_t count = 0;
+  PG_TRY_ASSIGN(count, r.count(rules::kMaxScriptRules, "rule"));
+  pack.rules.reserve(count);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    rules::ScriptRule rule;
+    PG_TRY_ASSIGN(rule.id, r.str(kMaxRuleIdLength));
+    PG_TRY_ASSIGN(rule.title, r.str(rules::kMaxRuleTitleBytes));
+    PG_TRY_ASSIGN(
+        rule.severity,
+        r.enumeration<Severity>(0, static_cast<std::uint8_t>(Severity::Critical), "rule severity"));
+    PG_TRY_ASSIGN(rule.confidence,
+                  r.enumeration<Confidence>(0, static_cast<std::uint8_t>(Confidence::High),
+                                            "rule confidence"));
+    PG_TRY_ASSIGN(rule.score_weight, r.f64());
+    PG_TRY_ASSIGN(rule.scopes, r.u8());
+    PG_TRY_ASSIGN(rule.contexts, r.u16());
+    PG_TRY_ASSIGN(rule.rationale, r.str(rules::kMaxRuleTextBytes));
+    PG_TRY_ASSIGN(rule.remediation, r.str(rules::kMaxRuleTextBytes));
+    PG_TRY_ASSIGN(rule.on, r.enumeration<rules::MatchOn>(1, 3, "rule matcher"));
+    PG_TRY_ASSIGN(rule.commands, read_list(r, "rule commands"));
+    PG_TRY_ASSIGN(rule.args_any, read_list(r, "rule args_any"));
+    PG_TRY_ASSIGN(rule.args_prefix, read_list(r, "rule args_prefix"));
+    PG_TRY_ASSIGN(rule.args_contains, read_list(r, "rule args_contains"));
+    PG_TRY_ASSIGN(rule.args_regex, r.str(rules::kMaxRulePatternBytes));
+    PG_TRY_ASSIGN(rule.line_regex, r.str(rules::kMaxRulePatternBytes));
+    PG_TRY_ASSIGN(rule.piped_to, read_list(r, "rule piped_to"));
+    PG_TRY_ASSIGN(rule.operations, r.u8());
+    PG_TRY_ASSIGN(rule.path_exact, read_list(r, "rule path_exact"));
+    PG_TRY_ASSIGN(rule.path_prefix, read_list(r, "rule path_prefix"));
+    PG_TRY_ASSIGN(rule.path_regex, r.str(rules::kMaxRulePatternBytes));
+    PG_TRY_ASSIGN(rule.content_regex, r.str(rules::kMaxRulePatternBytes));
+    PG_TRY_ASSIGN(rule.include_staged, r.boolean());
+    PG_TRY_ASSIGN(rule.regex, r.str(rules::kMaxRulePatternBytes));
+    PG_TRY_ASSIGN(rule.contains, read_list(r, "rule contains"));
+    PG_TRY_ASSIGN(rule.skip_own_package, r.boolean());
+    PG_TRY_ASSIGN(rule.source, r.str(rules::kMaxRuleSourceBytes));
+    pack.rules.push_back(std::move(rule));
+  }
+  if (auto e = r.expect_end(); !e) {
+    return fail(std::move(e).error());
+  }
+  if (auto v = rules::validate_rule_pack(pack); !v) {
+    return r.bad(v.error().message);
+  }
+  return pack;
+}
+
+// --- Findings batches ------------------------------------------------------------------
+
+std::vector<Frame> encode_findings(const std::vector<Finding>& findings) {
+  std::vector<Frame> frames;
+  std::size_t i = 0;
+  while (i < findings.size()) {
+    ByteWriter body;
+    std::uint32_t count = 0;
+    while (i < findings.size() && (count == 0 || body.size() < kFindingsBatchBytes)) {
+      write_finding(body, findings[i]);
+      ++count;
+      ++i;
+    }
+    ByteWriter head;
+    head.u32(count);
+    auto out = head.take();
+    auto bytes = body.take();
+    out.insert(out.end(), bytes.begin(), bytes.end());
+    frames.push_back(Frame{FrameType::WorkerFindings, std::move(out)});
+  }
+  return frames;
+}
+
+Result<std::vector<Finding>> decode_findings_batch(std::span<const std::byte> payload,
+                                                   std::size_t max_findings) {
+  ByteReader r(payload, "findings batch");
+  std::uint32_t n = 0;
+  PG_TRY_ASSIGN(n, r.count(max_findings, "batched finding"));
+  if (n == 0) {
+    return r.bad("empty findings batch");
+  }
+  std::vector<Finding> out;
+  out.reserve(std::min<std::size_t>(n, 4096));
+  for (std::uint32_t i = 0; i < n; ++i) {
+    Finding f;
+    PG_TRY_ASSIGN(f, read_finding(r));
+    out.push_back(std::move(f));
+  }
+  if (auto e = r.expect_end(); !e) {
+    return fail(std::move(e).error());
+  }
+  return out;
 }
 
 // --- Manifest ---------------------------------------------------------------------------

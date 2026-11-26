@@ -39,7 +39,7 @@ std::uint32_t get_u32(std::span<const std::byte> b, std::size_t at) noexcept {
 
 bool valid_type(std::uint8_t t) noexcept {
   return t >= static_cast<std::uint8_t>(FrameType::WorkerRequest) &&
-         t <= static_cast<std::uint8_t>(FrameType::WorkerResponse);
+         t <= static_cast<std::uint8_t>(FrameType::RulePack);
 }
 
 // Waits until `fd` is ready for `events` or the deadline passes.
@@ -90,6 +90,10 @@ std::string_view to_string(FrameType type) noexcept {
       return "sandbox-report";
     case FrameType::WorkerResponse:
       return "worker-response";
+    case FrameType::WorkerFindings:
+      return "worker-findings";
+    case FrameType::RulePack:
+      return "rule-pack";
   }
   return "invalid";
 }

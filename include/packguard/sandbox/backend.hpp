@@ -8,31 +8,37 @@
 //     |-- Worker A (ingestion)        RW workspace, RO artifact descriptor
 //     |      magic bytes, libarchive, bomb guard, blobs, PackageManifest
 //     |-- parent validates the manifest
-//     `-- Worker B (static analysis)  RO workspace
-//            container integrity analyzer -> findings
+//     `-- Worker B (static analysis)  RO workspace + validated rule pack (IPC)
+//            container integrity analyzer + AST script analyzer -> findings
+//            (batched WorkerFindings frames) + per-script coverage
 //
 // Coverage gate: findings are only reported as a completed scan when every
 // kind of install-time executable content in the artifact was analysed by
-// this build. Phase 2 analyses containers but not script content, so an
-// artifact that carries maintainer scripts, an .INSTALL scriptlet or a
-// PKGBUILD - and every `diff` - fails closed with InternalAnalyzerUnavailable
-// (exit code 2) after the full container analysis has run; the error lists
-// what was not analysed and summarises the container findings. It never
-// reports such an artifact as clean.
+// this build. Phase 3 analyses Debian maintainer scripts, Arch .INSTALL and
+// *.install scriptlets and PKGBUILDs. A script that is not a regular file,
+// or whose content the analyzer could not fully judge (an interpreter other
+// than a Bourne-family shell, unparsable or parser-inconsistent syntax,
+// size/nesting limits), remains a gap, and so does every `diff`: the scan
+// then fails closed with InternalAnalyzerUnavailable (exit code 2) after the
+// full sandboxed analysis has run; the error lists what was not analysed and
+// summarises the findings. Such an artifact is never reported as clean.
 #pragma once
 
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <packguard/analyzers/coverage.hpp>
 #include <packguard/core/finding.hpp>
 #include <packguard/core/result.hpp>
 #include <packguard/ingestion/manifest.hpp>
 #include <packguard/orchestrator/pipeline.hpp>
 #include <packguard/rules/policy.hpp>
+#include <packguard/rules/rule_pack.hpp>
 #include <packguard/sandbox/ipc.hpp>
 #include <packguard/sandbox/worker_manager.hpp>
 
@@ -43,6 +49,9 @@ struct BackendConfig {
   rules::SandboxSettings sandbox;
   // Parent directory for per-artifact workspaces (default_workspace_base()).
   std::optional<std::filesystem::path> workspace_base;
+  // Validated script rules sent to every static-analysis worker. When null,
+  // the compiled-in default pack is used.
+  std::shared_ptr<const rules::RulePack> rules;
 };
 
 // Receives human-readable warnings (sandbox degradations, cleanup problems).
@@ -50,8 +59,10 @@ using DiagnosticSink = std::function<void(std::string_view)>;
 
 struct ContainerRun {
   ingestion::PackageManifest manifest;
-  std::vector<Finding> findings;
+  std::vector<Finding> findings;  // container and script findings
   std::vector<std::string> warnings;
+  // One record per manifest.script_entries item, in the same order.
+  std::vector<analyzers::ScriptCoverage> script_coverage;
 };
 
 class SandboxedAnalysisBackend final : public orchestrator::AnalysisBackend {
@@ -62,7 +73,8 @@ class SandboxedAnalysisBackend final : public orchestrator::AnalysisBackend {
       const orchestrator::ArtifactDescriptor& artifact, const rules::Limits& limits) override;
 
   // Runs one artifact through Worker A and Worker B, without the coverage
-  // gate. `kind` is DebPackage, ArchPackage or Pkgbuild.
+  // gate. `kind` is DebPackage, ArchPackage or Pkgbuild. Fails when the
+  // rule pack is invalid (PolicyInvalidValue) or the workers misbehave.
   [[nodiscard]] Result<ContainerRun> run_container_analysis(ArtifactKind kind,
                                                             const std::filesystem::path& path,
                                                             const Sha256Digest& expected_sha256,
@@ -70,15 +82,38 @@ class SandboxedAnalysisBackend final : public orchestrator::AnalysisBackend {
 
  private:
   void emit(const std::vector<std::string>& warnings) const;
+  [[nodiscard]] Result<std::shared_ptr<const rules::RulePack>> rule_pack();
 
   BackendConfig config_;
   DiagnosticSink sink_;
 };
 
-// Install-time executable content this build cannot analyse yet, as display
-// paths with a short description (Phase 2: every maintainer script, .INSTALL,
-// PKGBUILD and *.install file).
+// Install-time executable content that this build cannot analyse by
+// construction, decided from the manifest alone (display path plus a short
+// description). Phase 3 covers maintainer scripts, .INSTALL, *.install and
+// PKGBUILD content; what remains are script entries that are not regular
+// files with a stored payload (symlinks, hardlinks, devices, directories).
+// The gate itself stays: future content classes are added here.
 [[nodiscard]] std::vector<std::string> coverage_gaps(const ingestion::PackageManifest& manifest);
+
+// Scripts the static-analysis worker reported as not fully analysed.
+[[nodiscard]] std::vector<std::string> script_coverage_gaps(
+    const ingestion::PackageManifest& manifest,
+    const std::vector<analyzers::ScriptCoverage>& coverage);
+
+// Supervisor-side check of the worker's coverage report: exactly one record
+// per manifest.script_entries item, in order. InternalProtocol otherwise.
+[[nodiscard]] Result<void> validate_script_coverage(
+    const ingestion::PackageManifest& manifest,
+    const std::vector<analyzers::ScriptCoverage>& coverage);
+
+// Supervisor-side check of worker findings: field bounds (validate_finding),
+// at most analyzers::kMaxFindingsPerRule per rule and ipc::kMaxWorkerFindings
+// in total, and digest binding (container findings to the artifact or a
+// member, script findings to the digest of the script entry they name).
+[[nodiscard]] Result<void> validate_worker_findings(const std::vector<Finding>& findings,
+                                                    const ingestion::PackageManifest& manifest,
+                                                    const Sha256Digest& artifact);
 
 // Worker entry points (run inside the sandboxed children).
 [[nodiscard]] int ingestion_worker_main(WorkerContext& ctx);

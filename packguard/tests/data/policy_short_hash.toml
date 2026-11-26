@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+[[allowlist]]
+rule_id = "PG-SCRIPT-001"
+sha256 = "9f86d081884c7d65"
+reason = "prefix matches are not allowed"

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# Test rule pack (CTest cli.rules_dir_*): flags any maintainer script that
+# calls `exit`, which the corpus fixture postinst.deb does.
+
+schema_version = 1
+
+[[rule]]
+id = "ORG-EXIT-001"
+title = "Maintainer script calls exit (test rule)"
+severity = "high"
+confidence = "high"
+score_weight = 1.5
+scope = "debian_maintainer"
+context = "top_level"
+rationale = "Organisation-specific test rule loaded with --rules-dir."
+remediation = "None; this rule exists for the test suite."
+[rule.match]
+on = "command"
+commands = ["exit"]

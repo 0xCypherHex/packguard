@@ -7,6 +7,7 @@
 #include <string>
 #include <utility>
 
+#include <packguard/analyzers/ast_analyzer.hpp>
 #include <packguard/analyzers/container_analyzer.hpp>
 #include <packguard/ingestion/ingest.hpp>
 #include <packguard/sandbox/backend.hpp>
@@ -91,6 +92,25 @@ int static_analysis_worker_main(WorkerContext& ctx) {
     send_error(ctx.ipc_fd, Error{ErrorCode::InternalInvariant, "analysis worker fd layout"});
     return kWorkerExitInternal;
   }
+  // The supervisor loaded and validated the rule packs (this worker cannot
+  // read any configuration directory); they arrive right after the request.
+  auto pack_frame = ipc::recv_frame(ctx.ipc_fd);
+  if (!pack_frame) {
+    send_error(ctx.ipc_fd, std::move(pack_frame).error());
+    return kWorkerExitProtocol;
+  }
+  if (pack_frame->type != ipc::FrameType::RulePack) {
+    send_error(ctx.ipc_fd, Error{ErrorCode::InternalProtocol,
+                                 "IPC protocol violation: expected the rule pack"});
+    return kWorkerExitProtocol;
+  }
+  auto pack = ipc::decode_rule_pack(pack_frame->payload);
+  if (!pack) {
+    send_error(ctx.ipc_fd, std::move(pack).error());
+    return kWorkerExitProtocol;
+  }
+  pack_frame->payload.clear();
+  pack_frame->payload.shrink_to_fit();
   ipc::ManifestDecoder decoder;
   while (!decoder.complete()) {
     auto frame = ipc::recv_frame(ctx.ipc_fd);
@@ -121,8 +141,38 @@ int static_analysis_worker_main(WorkerContext& ctx) {
     send_error(ctx.ipc_fd, std::move(findings).error());
     return kWorkerExitOk;
   }
+
+  // Script analysis: every install-time script, bound to its member digest.
+  auto rules = analyzers::CompiledRulePack::compile(*pack);
+  if (!rules) {
+    Error e = std::move(rules).error();
+    send_error(ctx.ipc_fd,
+               Error{ErrorCode::InternalProtocol,
+                     "IPC protocol violation: rule pack does not compile: " + e.message});
+    return kWorkerExitProtocol;
+  }
+  analyzers::ScriptAnalysisOptions script_options;
+  script_options.package_name = manifest->metadata.name;
+  script_options.shipped_paths = analyzers::shipped_paths(*manifest);
+  auto scripts = analyzers::analyze_scripts(*manifest, blobs, *rules, script_options);
+  if (!scripts) {
+    send_error(ctx.ipc_fd, std::move(scripts).error());
+    return kWorkerExitOk;
+  }
+  for (Finding& f : scripts->findings) {
+    findings->push_back(std::move(f));
+  }
+
+  // Findings travel in bounded batches, then the response carries the count
+  // and the per-script coverage.
+  for (const ipc::Frame& frame : ipc::encode_findings(*findings)) {
+    if (!ipc::send_frame(ctx.ipc_fd, frame.type, frame.payload)) {
+      return kWorkerExitProtocol;
+    }
+  }
   ipc::WorkerResponse response;
-  response.findings = std::move(*findings);
+  response.batched_findings = static_cast<std::uint32_t>(findings->size());
+  response.script_coverage = std::move(scripts->coverage);
   if (!ipc::send_frame(ctx.ipc_fd, ipc::FrameType::WorkerResponse, ipc::encode(response))) {
     return kWorkerExitProtocol;
   }

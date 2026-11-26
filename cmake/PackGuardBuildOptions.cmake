@@ -12,6 +12,22 @@ if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   message(FATAL_ERROR "PackGuard supports GCC and Clang only (found ${CMAKE_CXX_COMPILER_ID})")
 endif()
 
+# --- Release optimisation level ---------------------------------------------
+# CMake's built-in Release flags are "-O3 -DNDEBUG". PackGuard defaults to -O2,
+# the level distributions build with and the one _FORTIFY_SOURCE=3 is tuned
+# for. An explicit -DCMAKE_<LANG>_FLAGS_RELEASE (or a value from a previous
+# configure) is left untouched; the code is also kept warning-free at -O3.
+macro(packguard_default_release_flags lang)
+  if(NOT _pg_user_release_flags_${lang} AND DEFINED CMAKE_${lang}_FLAGS_RELEASE)
+    string(REGEX REPLACE "(^| )-O3( |$)" "\\1-O2\\2" _pg_release_flags "${CMAKE_${lang}_FLAGS_RELEASE}")
+    set(CMAKE_${lang}_FLAGS_RELEASE
+        "${_pg_release_flags}"
+        CACHE STRING "Flags used by the ${lang} compiler during Release builds." FORCE)
+    set(_pg_user_release_flags_${lang} ON)
+  endif()
+endmacro()
+packguard_default_release_flags(CXX)
+
 add_library(packguard_build_options INTERFACE)
 
 # --- Warnings ---------------------------------------------------------------

@@ -122,7 +122,9 @@ TEST_CASE("A worker runs fully sandboxed and reports what was applied", "[worker
       CHECK(report->privileges_dropped);
       CHECK(report->uid == h.identity()->uid);
     }
-    CHECK(report->namespaces_isolated == test::host_supports_userns());
+    const auto probe = test::probe_userns();
+    INFO("host probe: " << probe.detail);
+    CHECK(report->namespaces_isolated == probe.supported);
     CHECK((report->landlock_abi > 0) == test::host_supports_landlock());
     CHECK(report->address_space_limited == !kAddressSanitizerBuild);
   }

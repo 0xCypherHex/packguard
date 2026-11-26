@@ -96,12 +96,19 @@ allow_nobody_fallback = false
 # Suppressed findings are never deleted. Reports still list them, marked
 # "suppressed" together with the reason given here, so audits stay complete.
 #
+# Which digest to pin: container findings (CONT-*) carry the SHA-256 of the
+# package file; script findings (AST-* and rules from rules.d) carry the
+# SHA-256 of the script member they were found in (the postinst, .INSTALL or
+# PKGBUILD itself). Every report prints the digest of each finding. A script
+# pin survives a rebuild that leaves the script byte-identical and stops
+# applying after any change to the script.
+#
 # Required keys: rule_id, sha256, reason. Optional: package_name.
 #
 # Example (disabled):
 #
 # [[allowlist]]
-# rule_id      = "PG-SCRIPT-001"
+# rule_id      = "AST-NET-001"
 # sha256       = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 # package_name = "example-vendor-agent"
 # reason       = "Vendor postinst fetches its licence file over HTTPS; reviewed by secops (TICKET-1234)."

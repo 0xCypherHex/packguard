@@ -14,6 +14,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <packguard/analyzers/container_analyzer.hpp>
 #include <packguard/sandbox/backend.hpp>
 #include <packguard/sandbox/landlock.hpp>
 #include <packguard/sandbox/namespaces.hpp>
@@ -158,28 +159,108 @@ TEST_CASE("Sandbox reports are verified by the supervisor", "[sandbox][failclose
                   .has_value());
 }
 
+// Phase 2 test, kept under its original name. Phase 3 changed the contract
+// (phase3-design-notes.md, "Coverage gate"): regular script members are
+// analysed by the AST script analyzer, so coverage_gaps() lists only the
+// install-time script entries no analyzer can read (non-regular files);
+// script content the analyzer rejects is reported by script_coverage_gaps().
 TEST_CASE("Coverage gaps list every install-time script", "[sandbox][coverage]") {
   ingestion::PackageManifest m;
   m.format = ingestion::PackageFormat::Deb;
   ingestion::ManifestEntry postinst;
   postinst.stream = ingestion::EntryStream::DebControl;
   postinst.path = "./postinst";
+  postinst.size = 5;
+  postinst.sha256 = test::digest_of("true\n");
+  postinst.has_blob = true;
   ingestion::ManifestEntry payload;
   payload.stream = ingestion::EntryStream::DebData;
   payload.path = "./usr/bin/x";
-  m.entries = {postinst, payload};
+  ingestion::ManifestEntry link;
+  link.stream = ingestion::EntryStream::DebControl;
+  link.type = ingestion::EntryType::Symlink;
+  link.path = "./prerm";
+  link.link_target = "/tmp/x";
+  m.entries = {postinst, payload, link};
   CHECK(coverage_gaps(m).empty());
   m.script_entries = {0};
-  CHECK(coverage_gaps(m) == std::vector<std::string>{"control/postinst (maintainer script)"});
+  CHECK(coverage_gaps(m).empty());
+  m.script_entries = {0, 2};
+  const auto gaps = coverage_gaps(m);
+  REQUIRE(gaps.size() == 1);
+  CHECK(gaps[0].starts_with("control/prerm (maintainer script: a symlink"));
 
   ingestion::PackageManifest p;
   p.format = ingestion::PackageFormat::Pkgbuild;
   ingestion::ManifestEntry pkgbuild;
   pkgbuild.stream = ingestion::EntryStream::BuildDirectory;
   pkgbuild.path = "PKGBUILD";
+  pkgbuild.size = 5;
+  pkgbuild.sha256 = test::digest_of("true\n");
+  pkgbuild.has_blob = true;
   p.entries = {pkgbuild};
   p.script_entries = {0};
-  CHECK(coverage_gaps(p) == std::vector<std::string>{"PKGBUILD (PKGBUILD build script)"});
+  CHECK(coverage_gaps(p).empty());
+
+  SECTION("worker coverage reports are validated and turned into gaps") {
+    using analyzers::CoverageStatus;
+    using analyzers::ScriptCoverage;
+    const std::vector<ScriptCoverage> good = {
+        {0, CoverageStatus::Analyzed, ""},
+        {2, CoverageStatus::Unanalyzable, "install-time script is a symlink"}};
+    CHECK(validate_script_coverage(m, good).has_value());
+    CHECK(script_coverage_gaps(m, good).empty());  // the symlink is a structural gap already
+
+    const std::vector<ScriptCoverage> failed = {
+        {0, CoverageStatus::Unanalyzable, "unterminated here-document at line 3"},
+        {2, CoverageStatus::Unanalyzable, "symlink"}};
+    REQUIRE(validate_script_coverage(m, failed).has_value());
+    CHECK(script_coverage_gaps(m, failed) ==
+          std::vector<std::string>{
+              "control/postinst (maintainer script: unterminated here-document at line 3)"});
+
+    const auto rejects = [&](std::vector<ScriptCoverage> c) {
+      auto r = validate_script_coverage(m, c);
+      return !r.has_value() && r.error().code == ErrorCode::InternalProtocol;
+    };
+    CHECK(rejects({good[0]}));                                         // missing record
+    CHECK(rejects({good[1], good[0]}));                                // wrong order
+    CHECK(rejects({good[0], good[1], good[1]}));                       // extra record
+    CHECK(rejects({{0, CoverageStatus::Analyzed, "x"}, good[1]}));     // detail on success
+    CHECK(rejects({{0, CoverageStatus::Unanalyzable, ""}, good[1]}));  // no reason
+    CHECK(rejects({good[0], {2, CoverageStatus::Analyzed, ""}}));      // "analysed" a symlink
+    CHECK(rejects({{0, CoverageStatus::Unanalyzable,
+                    std::string(analyzers::kMaxCoverageDetailBytes + 1, 'x')},
+                   good[1]}));
+  }
+
+  SECTION("script findings must carry the digest of the script they name") {
+    const Sha256Digest artifact = test::digest_of("artifact");
+    Finding f = test::make_finding("AST-NET-001", Severity::Critical);
+    f.artifact_path = "control/postinst";
+    f.artifact_sha256 = *m.entries[0].sha256;
+    CHECK(validate_worker_findings({f}, m, artifact).has_value());
+
+    Finding wrong_digest = f;
+    wrong_digest.artifact_sha256 = artifact;  // the artifact digest is not enough
+    CHECK(validate_worker_findings({wrong_digest}, m, artifact).error().code ==
+          ErrorCode::InternalProtocol);
+    Finding wrong_path = f;
+    wrong_path.artifact_path = "control/prerm";  // not a regular script entry
+    CHECK_FALSE(validate_worker_findings({wrong_path}, m, artifact).has_value());
+
+    std::vector<Finding> flood(analyzers::kMaxFindingsPerRule + 1, f);
+    CHECK_FALSE(validate_worker_findings(flood, m, artifact).has_value());
+    flood.pop_back();
+    CHECK(validate_worker_findings(flood, m, artifact).has_value());
+
+    Finding container = test::make_finding("CONT-DEV-001", Severity::High);
+    container.category = Category::Container;
+    container.artifact_sha256 = artifact;
+    CHECK(validate_worker_findings({container}, m, artifact).has_value());
+    container.artifact_sha256 = test::digest_of("elsewhere");
+    CHECK_FALSE(validate_worker_findings({container}, m, artifact).has_value());
+  }
 }
 
 TEST_CASE("Workspaces are private and removed without following symlinks", "[sandbox][workspace]") {

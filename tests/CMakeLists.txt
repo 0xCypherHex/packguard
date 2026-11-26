@@ -11,7 +11,9 @@ target_include_directories(packguard_corpus PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(packguard_corpus PRIVATE LibArchive::LibArchive packguard_build_options)
 
 add_executable(packguard_corpus_gen corpus/generate_corpus.cpp)
-target_link_libraries(packguard_corpus_gen PRIVATE packguard_corpus packguard_build_options)
+# packguard_lib: SHA-256 of script members for the generated allowlist policy.
+target_link_libraries(packguard_corpus_gen PRIVATE packguard_corpus packguard_lib
+                                                   packguard_build_options)
 
 set(PG_CORPUS "${CMAKE_CURRENT_BINARY_DIR}/corpus-fixtures")
 add_custom_command(
@@ -42,7 +44,13 @@ add_executable(
   unit/test_ingestion.cpp
   unit/test_container_analyzer.cpp
   unit/test_ipc.cpp
-  unit/test_sandbox_primitives.cpp)
+  unit/test_sandbox_primitives.cpp
+  # Phase 3: AST script analyzer and declarative rules
+  unit/test_bash_ast.cpp
+  unit/test_text_scan.cpp
+  unit/test_shell_model.cpp
+  unit/test_ast_analyzer.cpp
+  unit/test_rule_pack.cpp)
 
 target_compile_definitions(packguard_unit_tests
                            PRIVATE PACKGUARD_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -53,7 +61,15 @@ catch_discover_tests(
   packguard_unit_tests
   TEST_PREFIX "unit."
   DISCOVERY_MODE PRE_TEST
-  PROPERTIES ENVIRONMENT "NO_COLOR=1")
+  # Catch2 exits with 4 when a test SKIPs (e.g. root-only privilege-drop tests
+  # run unprivileged). Catch2 >= 3.5 adds this itself; older releases do not.
+  PROPERTIES ENVIRONMENT "NO_COLOR=1" SKIP_RETURN_CODE 4)
+
+# Developer tool (never installed): runs the script analyzer WITHOUT the
+# sandbox over script files; used for false-positive sweeps (see
+# tests/corpus/README.md).
+add_executable(packguard_script_probe tools/script_probe.cpp)
+target_link_libraries(packguard_script_probe PRIVATE packguard_lib packguard_build_options)
 
 # ---------------------------------------------------------------------------
 # Integration tests: real sandboxed workers (fork, namespaces, Landlock,
@@ -96,7 +112,10 @@ file(WRITE "${PG_FIXTURES}/demo_1.0_amd64.deb" "!<arch>\n")
 file(WRITE "${PG_FIXTURES}/demo_1.1_amd64.deb" "!<arch>\nnew\n")
 file(WRITE "${PG_FIXTURES}/demo-1.0-1-x86_64.pkg.tar.zst" "")
 file(WRITE "${PG_FIXTURES}/notes.txt" "not a package\n")
-file(WRITE "${PG_FIXTURES}/pkgbuild/PKGBUILD" "pkgname=demo\npkgver=1.0\npkgrel=1\n")
+# Phase 3 analyses PKGBUILDs; an unterminated `if` keeps this one
+# unanalysable, so scan-pkgbuild still fails closed through the coverage gate.
+file(WRITE "${PG_FIXTURES}/pkgbuild/PKGBUILD"
+     "pkgname=demo\npkgver=1.0\npkgrel=1\nbuild() {\n  if true; then\n    make\n}\n")
 file(WRITE "${PG_FIXTURES}/apt_v1.txt" "${PG_FIXTURES}/demo_1.0_amd64.deb\n")
 file(WRITE "${PG_FIXTURES}/apt_empty.txt" "")
 file(WRITE "${PG_FIXTURES}/apt_bad.txt" "relative.deb\n")
@@ -208,8 +227,14 @@ packguard_corpus_test(mislabeled_arch 20 mislabeled.pkg.tar.zst STDOUT_REGEX "CO
 packguard_corpus_test(bomb_deb 2 bomb.deb STDERR_REGEX "CONT-BOMB-001")
 packguard_corpus_test(bomb_arch 2 bomb.pkg.tar.zst STDERR_REGEX "container_decompression_bomb")
 packguard_corpus_test(elf_named_deb 2 elf-named.deb STDERR_REGEX "CONT-MAGIC-001")
-packguard_corpus_test(postinst_gate 2 postinst.deb STDERR_REGEX "control/postinst")
-packguard_corpus_test(install_gate 2 install.pkg.tar.zst STDERR_REGEX "internal_analyzer_unavailable")
+# Phase 3: postinst.deb and install.pkg.tar.zst carry trivial scripts that the
+# AST analyzer now covers (clean). The gate is exercised with content that
+# stays unanalysable: a Perl maintainer script and a symlinked .INSTALL.
+packguard_corpus_test(postinst_analyzed 0 postinst.deb STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(install_analyzed 0 install.pkg.tar.zst STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(postinst_gate 2 postinst-perl.deb STDERR_REGEX "control/postinst.*perl")
+packguard_corpus_test(install_gate 2 install-symlink.pkg.tar.zst
+                      STDERR_REGEX "internal_analyzer_unavailable")
 packguard_corpus_test(json_findings 30 zipslip.deb EXTRA --format json
                       STDOUT_REGEX "\"rule_id\": \"CONT-ZIPSLIP-001\"")
 packguard_corpus_test(sarif_findings 20 disguised-elf.deb EXTRA --format sarif
@@ -217,14 +242,74 @@ packguard_corpus_test(sarif_findings 20 disguised-elf.deb EXTRA --format sarif
 packguard_corpus_test(json_bomb 2 bomb.pkg.tar.zst EXTRA --format json
                       STDOUT_REGEX "\"code\": \"container_decompression_bomb\"")
 packguard_corpus_test(strict_profile 30 device.deb EXTRA --profile strict STDOUT_REGEX "VERDICT: BLOCK")
-packguard_corpus_test(pkgbuild_dir_gate 2 pkgbuild-clean CMD scan-pkgbuild
+packguard_corpus_test(pkgbuild_clean 0 pkgbuild-clean CMD scan-pkgbuild
+                      STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(pkgbuild_dir_gate 2 pkgbuild-unparsable CMD scan-pkgbuild
                       STDERR_REGEX "PKGBUILD build script")
-packguard_corpus_test(pkgbuild_file_gate 2 pkgbuild-clean/PKGBUILD CMD scan-pkgbuild
+packguard_corpus_test(pkgbuild_file_gate 2 pkgbuild-unparsable/PKGBUILD CMD scan-pkgbuild
                       STDERR_REGEX "internal_analyzer_unavailable")
-packguard_corpus_test(pkgbuild_escape 2 pkgbuild-escape CMD scan-pkgbuild
-                      STDERR_REGEX "CONT-ZIPSLIP-001")
+# Phase 3: the PKGBUILD is analysed, so the symlinked source file is reported
+# as a finding (exit 30) instead of being summarised by the coverage gate.
+packguard_corpus_test(pkgbuild_escape 30 pkgbuild-escape CMD scan-pkgbuild
+                      STDOUT_REGEX "CONT-ZIPSLIP-001")
 packguard_corpus_test(pkgbuild_symlinked 2 pkgbuild-symlinked CMD scan-pkgbuild
                       STDERR_REGEX "container_malformed")
 packguard_cli_test(corpus.diff_gate 2 STDERR_REGEX "package diff analysis is not available"
                    ARGS diff --policy "${PG_SANDBOX_POLICY}" "${PG_CORPUS}/clean.deb"
                         "${PG_CORPUS}/clean-zstd.deb")
+
+# --- Phase 3: AST script analysis through the sandbox ----------------------
+packguard_corpus_test(script_benign_postinst 0 postinst-benign.deb STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(script_benign_install 0 install-benign.pkg.tar.zst
+                      STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(script_benign_pkgbuild 0 pkgbuild-benign CMD scan-pkgbuild
+                      STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(script_varsplit 30 postinst-varsplit.deb STDOUT_REGEX "AST-NET-001")
+packguard_corpus_test(script_ansic 30 postinst-ansic.deb STDOUT_REGEX "AST-NET-001")
+packguard_corpus_test(script_base64 30 postinst-base64.deb STDOUT_REGEX "AST-OBF-001")
+packguard_corpus_test(script_bidi 30 postinst-bidi.deb STDOUT_REGEX "AST-UNI-001")
+packguard_corpus_test(script_bidi_location 30 postinst-bidi.deb EXTRA --format json
+                      STDOUT_REGEX "\"column\": 30,[ \n]*\"line\": 3")
+packguard_corpus_test(script_preload 30 postinst-preload.deb STDOUT_REGEX "AST-PERSIST-001")
+packguard_corpus_test(script_sshkey 30 postinst-sshkey.deb STDOUT_REGEX "AST-PERSIST-009")
+packguard_corpus_test(script_cron_install 20 install-cron.pkg.tar.zst STDOUT_REGEX "AST-PERSIST-003")
+packguard_corpus_test(script_pkgbuild_curl 20 pkgbuild-curl CMD scan-pkgbuild
+                      STDOUT_REGEX "AST-NET-001")
+packguard_corpus_test(script_sarif 30 postinst-base64.deb EXTRA --format sarif
+                      STDOUT_REGEX "\"ruleId\": \"AST-OBF-001\"")
+# Allowlisting is bound to the SHA-256 of the postinst member, not the .deb.
+packguard_cli_test(corpus.script_allowlisted_member 0 STDOUT_REGEX "AST-PERSIST-001"
+                   ARGS scan --non-interactive --policy "${PG_CORPUS}/policy-allow-preload.toml"
+                        "${PG_CORPUS}/postinst-preload.deb")
+set_tests_properties("cli.corpus.script_allowlisted_member" PROPERTIES REQUIRED_FILES
+                                                                   "${PG_CORPUS}/.stamp")
+
+# --- Phase 3: rule packs ------------------------------------------------------
+# Copied into the build tree with fixed modes: the loader refuses group- or
+# world-writable rule packs when it runs as root.
+file(COPY "${PG_DATA}/rules" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}"
+     FILE_PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ
+     DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
+                           WORLD_READ WORLD_EXECUTE)
+set(PG_RULES "${CMAKE_CURRENT_BINARY_DIR}/rules")
+packguard_cli_test(verify_rules_default 0 STDOUT_REGEX "AST-PERSIST-001" ARGS verify-rules)
+packguard_cli_test(verify_rules_dir 0 STDOUT_REGEX "ORG-EXIT-001"
+                   ARGS verify-rules --rules-dir "${PG_RULES}/valid")
+packguard_cli_test(verify_rules_invalid 1 STDERR_REGEX "policy_invalid_value"
+                   ARGS verify-rules --rules-dir "${PG_RULES}/invalid")
+packguard_cli_test(verify_rules_unknown_key 1 STDERR_REGEX "policy_unknown_key"
+                   ARGS verify-rules --rules-dir "${PG_RULES}/unknown_key")
+packguard_cli_test(verify_rules_builtin_id 1 STDERR_REGEX "AST-NET-001"
+                   ARGS verify-rules --rules-dir "${PG_RULES}/builtin_id")
+packguard_cli_test(verify_rules_missing_dir 1 ARGS verify-rules --rules-dir "${PG_RULES}/absent")
+packguard_corpus_test(rules_dir_custom_rule 20 postinst.deb
+                      EXTRA --rules-dir "${PG_RULES}/valid" STDOUT_REGEX "ORG-EXIT-001")
+packguard_corpus_test(rules_dir_invalid 1 postinst.deb
+                      EXTRA --rules-dir "${PG_RULES}/invalid" STDERR_REGEX "policy_invalid_value")
+packguard_corpus_test(rules_dir_pkgbuild_invalid 1 pkgbuild-benign CMD scan-pkgbuild
+                      EXTRA --rules-dir "${PG_RULES}/unknown_key" STDERR_REGEX "policy_unknown_key")
+
+# --- Phase 3: the vendored grammar must stay byte-identical to upstream -----
+add_test(NAME cli.vendored_grammar_integrity
+         COMMAND ${CMAKE_COMMAND} "-DGRAMMAR_DIR=${PROJECT_SOURCE_DIR}/third_party/tree-sitter-bash"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cli/vendored_grammar.cmake")

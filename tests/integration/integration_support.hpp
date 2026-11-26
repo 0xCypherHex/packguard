@@ -61,29 +61,65 @@ inline rules::SandboxSettings test_sandbox_settings() {
   return s;
 }
 
-// Whether this host lets an unprivileged process create user namespaces
-// (probed in a throwaway child running as nobody when we are root).
-inline bool host_supports_userns() {
+// Independent probe (deliberately not the production code) of whether this
+// host lets an unprivileged process create the namespaces a worker uses. It
+// mirrors the worker's sequence exactly: drop root if needed, then
+// unshare(CLONE_NEWUSER), setgroups "deny", uid_map/gid_map, then
+// unshare(NET|IPC|UTS). The IDs are read *before* unshare: inside a new,
+// still unmapped user namespace geteuid() returns the overflow UID (65534),
+// and mapping that instead of the real UID is refused with EPERM.
+struct UsernsProbe {
+  bool supported{false};
+  std::string detail;  // the step that failed, for SKIP/INFO messages
+};
+
+inline UsernsProbe probe_userns() {
+  // Child exit codes: 0 supported, 10+step failed.
+  static constexpr const char* kSteps[] = {"drop privileges", "unshare(CLONE_NEWUSER)",
+                                           "write setgroups", "write uid_map",
+                                           "write gid_map",   "unshare(NET|IPC|UTS)"};
   const int status = run_in_child([] {
     auto drop = sandbox::drop_privileges_if_root("nobody", sandbox::FallbackPolicy::AllowNobody);
     if (!drop) {
-      return 2;
+      return 10;
     }
-    ::prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);  // /proc/self/uid_map must stay writable
+    ::prctl(PR_SET_DUMPABLE, 1UL, 0UL, 0UL, 0UL);  // keep /proc/self/*_map writable
+    const uid_t uid = ::geteuid();
+    const gid_t gid = ::getegid();
     if (::unshare(CLONE_NEWUSER) != 0) {
-      return 1;
+      return 11;
     }
-    const int fd = ::open("/proc/self/uid_map", O_WRONLY | O_CLOEXEC);
-    const std::string map =
-        std::to_string(::geteuid()) + " " + std::to_string(::geteuid()) + " 1\n";
-    if (fd < 0) {
-      return 3;
+    const auto put = [](const char* path, const std::string& text) {
+      const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+      if (fd < 0) {
+        return false;
+      }
+      const bool written =
+          ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+      return ::close(fd) == 0 && written;
+    };
+    if (!put("/proc/self/setgroups", "deny")) {
+      return 12;
     }
-    const bool ok = ::write(fd, map.data(), map.size()) == static_cast<ssize_t>(map.size());
-    ::close(fd);
-    return ok && ::unshare(CLONE_NEWNET) == 0 ? 0 : 1;
+    if (!put("/proc/self/uid_map", std::to_string(uid) + " " + std::to_string(uid) + " 1\n")) {
+      return 13;
+    }
+    if (!put("/proc/self/gid_map", std::to_string(gid) + " " + std::to_string(gid) + " 1\n")) {
+      return 14;
+    }
+    return ::unshare(CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS) == 0 ? 0 : 15;
   });
-  return exited_with(status, 0);
+  if (exited_with(status, 0)) {
+    return {true, "unprivileged user/net/ipc/uts namespaces available"};
+  }
+  if (WIFEXITED(status) && WEXITSTATUS(status) >= 10 && WEXITSTATUS(status) <= 15) {
+    return {false, std::string("probe failed at: ") + kSteps[WEXITSTATUS(status) - 10]};
+  }
+  return {false, "probe child terminated abnormally (wait status " + std::to_string(status) + ")"};
+}
+
+inline bool host_supports_userns() {
+  return probe_userns().supported;
 }
 
 inline bool host_supports_landlock() {

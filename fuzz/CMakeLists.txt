@@ -18,3 +18,14 @@ endforeach()
 add_executable(fuzz_archive_ingestion "${PROJECT_SOURCE_DIR}/tests/fuzz/fuzz_archive_ingestion.cpp")
 target_link_libraries(fuzz_archive_ingestion PRIVATE packguard_lib packguard_build_options)
 target_link_options(fuzz_archive_ingestion PRIVATE -fsanitize=fuzzer)
+
+# Phase 3: the script analyzer (tree-sitter parse, repair pass, script
+# model, detectors) and the declarative rule-pack loader + IPC frame. Seed
+# fuzz_bash_ast with real maintainer scripts prefixed by a kind byte
+# (0 = Debian maintainer, 1 = .install, 2 = PKGBUILD), fuzz_toml_rules with
+# rules/default/ast_rules.toml and tests/data/rules/*/*.toml.
+foreach(target fuzz_bash_ast fuzz_toml_rules)
+  add_executable(${target} ${target}.cpp)
+  target_link_libraries(${target} PRIVATE packguard_lib packguard_build_options)
+  target_link_options(${target} PRIVATE -fsanitize=fuzzer)
+endforeach()

@@ -3,15 +3,19 @@
 //
 // libFuzzer harness for the supervisor's side of the IPC trust boundary:
 // everything a (possibly compromised) worker can send. The first byte picks
-// the decoder; the rest is fed to it as packets / payloads.
+// the decoder; the rest is fed to it as packets / payloads. Phase 3 adds
+// WorkerFindings batches and, for the analysis worker's side, the RulePack
+// frame.
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 
+#include <packguard/core/finding.hpp>
 #include <packguard/ingestion/manifest.hpp>
 #include <packguard/rules/policy.hpp>
+#include <packguard/rules/rule_pack.hpp>
 #include <packguard/sandbox/ipc.hpp>
 
 using namespace packguard;
@@ -22,7 +26,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     return 0;
   }
   const auto payload = std::as_bytes(std::span<const std::uint8_t>(data + 1, size - 1));
-  switch (data[0] % 5) {
+  switch (data[0] % 7) {
     case 0: {
       // A sequence of packets; each is prefixed by a one-byte length.
       FrameAssembler assembler;
@@ -74,6 +78,30 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
       }
       break;
     }
+    case 5: {
+      // WorkerFindings: never more findings than the receiver allows. Field
+      // validation happens afterwards in validate_worker_findings(); run it
+      // too, so a decoded finding can never crash the validator.
+      const std::size_t max =
+          std::to_integer<std::size_t>(payload.empty() ? std::byte{0} : payload[0]) + 1;
+      if (auto batch = decode_findings_batch(payload, max); batch) {
+        if (batch->empty() || batch->size() > max) {
+          __builtin_trap();
+        }
+        for (const Finding& f : *batch) {
+          static_cast<void>(validate_finding(f));
+        }
+      }
+      break;
+    }
+    case 6:
+      // RulePack: anything accepted is a valid pack.
+      if (auto pack = decode_rule_pack(payload); pack) {
+        if (!rules::validate_rule_pack(*pack).has_value()) {
+          __builtin_trap();
+        }
+      }
+      break;
     default:
       break;
   }

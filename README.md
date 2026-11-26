@@ -7,7 +7,7 @@ PackGuard (`packguard`) audits packages for security problems **before they are 
 
 It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. When it is unsure, it fails closed: if an artifact could not be fully analysed, PackGuard never reports it as clean.
 
-## Status: Phase 2 (sandbox and safe archive ingestion)
+## Status: Phase 3 (AST script analyzer and declarative rule engine)
 
 | Component | State |
 |---|---|
@@ -20,16 +20,19 @@ It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. 
 | Kernel isolation: privilege drop, user/net/IPC/UTS namespaces, Landlock, seccomp-BPF, rlimits | ✅ Phase 2 |
 | Magic-byte format detection and libarchive ingestion (`.deb`, `.pkg.tar.*`, PKGBUILD) | ✅ Phase 2 |
 | Decompression-bomb guard, container integrity analyzer (zip-slip, shadowing, devices, polyglots, disguised files) | ✅ Phase 2 |
-| Script (maintainer scripts, `.INSTALL`, PKGBUILD), ELF, supply-chain and diff analyzers | Phase 3+ |
+| tree-sitter Bash AST analyzer for maintainer scripts, `.INSTALL`, top-level `*.install` and PKGBUILD (static deobfuscation, Trojan Source, obfuscation, network, persistence, sabotage) | ✅ Phase 3 |
+| Declarative TOML script rule packs (`rules/default/ast_rules.toml`, `/etc/packguard/rules.d`, `--rules-dir`) | ✅ Phase 3 |
+| ELF, filesystem-payload, supply-chain and diff analyzers | Phase 4 |
 
-Every scan now runs end to end: two sandboxed workers ingest and analyse the artifact. A package that ships no install-time scripts gets a full verdict (exit 0/10/20/30).
+Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, and the result is a full verdict (exit 0/10/20/30).
 
-**Coverage gate.** Phase 2 analyses containers but not script *content*. An artifact that carries maintainer scripts, an `.INSTALL` scriptlet or a PKGBUILD, and every `diff`, still goes through the complete sandboxed container analysis. It then fails closed with **exit code 2** (`internal_analyzer_unavailable`). The error message lists exactly what was not analysed and summarises the container findings. PackGuard never reports an artifact as clean without analysing it. The gate lifts per content class as Phase 3 adds the corresponding analyzers.
+**Coverage gate.** PackGuard never reports an artifact as clean without analysing it. Install-time content that this build cannot verify still goes through the complete sandboxed analysis and then fails closed with **exit code 2** (`internal_analyzer_unavailable`); the error lists exactly what was not analysed and summarises the findings. In Phase 3 that is: script members that are not regular files (a symlinked `.INSTALL`), scripts for other interpreters (`#!/usr/bin/perl`, `#!/usr/bin/python3`, zsh), scripts that tree-sitter-bash cannot parse the way bash would (see "Parser differentials" below) or that exceed the analysis limits, and every `diff` (until the Phase 4 diff analyzer).
 
 ## Sandbox architecture
 
 ```text
 packguard (supervisor; may run as root; never parses artifact content)
+ │  loads and validates the TOML script rule packs (built-in + rules.d / --rules-dir)
  │  hashes the artifact, opens it, creates a private workspace (0700)
  │
  ├─ Worker A: ingestion                 fd 4: artifact (read-only)   fd 5: workspace (read-write)
@@ -39,7 +42,11 @@ packguard (supervisor; may run as root; never parses artifact content)
  ├─ supervisor validates the manifest (bounds, invariants, digest binding)
  │
  └─ Worker B: static analysis           fd 4: workspace (read-only)
-      container integrity analyzer → findings → supervisor re-validates → scorer
+      ← RulePack frame (validated rules; re-validated by the worker)
+      container integrity analyzer
+      AST script analyzer over manifest.script_entries (blobs re-hashed first)
+      → WorkerFindings batches (≤ 4 MiB each) + per-script coverage records
+      → supervisor re-validates (caps, digest binding, coverage) → coverage gate → scorer
 ```
 
 Each worker is a `fork()` of the single-threaded supervisor. Before it reads any untrusted byte, it:
@@ -71,6 +78,64 @@ IPC uses an `AF_UNIX` `SOCK_SEQPACKET` socketpair. Messages are length-prefixed 
 
 All container findings are bound to the SHA-256 of the scanned artifact, so `[[allowlist]]` entries pin them to exact bytes.
 
+## Script analysis
+
+Worker B analyses every entry of `manifest.script_entries`: Debian `preinst`, `postinst`, `prerm`, `postrm` and `config`; Arch `.INSTALL`; the `PKGBUILD` and top-level `*.install` files of a build directory. Scripts are parsed with [tree-sitter-bash](https://github.com/tree-sitter/tree-sitter-bash) under hard limits (4 MiB, 2 000 000 nodes, depth 256, 10 s, NUL bytes rejected). Every traversal is iterative, so adversarial nesting cannot overflow the stack. Detection runs on a normalised script model, not on text:
+
+* **Static deobfuscation.** Quote splitting (`b""a""s""h`, `'c''u''r''l'`), ANSI-C strings (`$'\x63\x75\x72\x6c'`), backslash-escaped names (`\c\u\r\l`), variables and concatenation (`a=cu; b=rl; $a$b`, `+=`, `local`, subshell scoping), `${x:offset:length}`, `${x/a/b}`, `${x#…}`, `${x,,}`, defaults for names the script never assigns (`${Z:-curl}`), brace expansion, and static evaluation of `echo`, `printf`, `base64`/`base32`/`openssl base64` decoding, `xxd -r -p`, `rev` and `tr` inside `$(…)`.
+* **Wrappers and nested code.** `sudo`, `env -S`, `nohup`, `timeout`, `nice`, `busybox`, `xargs`, `exec`, `command`, `setsid`, `chroot` and similar wrappers are unwrapped. Static code given to `eval`, `sh -c`, `su -c`, a here-document or a static or decoded pipeline into a shell is parsed and analysed as nested code (depth 3, 64 scripts, 1 MiB). Nested code that cannot be analysed is itself reported.
+* **Contexts.** PKGBUILD commands are attributed to top level, `prepare()`, `build()`, `check()`, `package()`, `pkgver()` or other functions; `.install` commands to the `pre_/post_install/upgrade/remove` hooks. Writes under `$pkgdir`/`$srcdir` are staging, not host changes; `$DPKG_ROOT` is the host root.
+
+### Built-in detectors
+
+| Rule | Severity | Detects |
+|---|---|---|
+| `AST-UNI-001` | critical | Bidi controls (U+202A–U+202E, U+2066–U+2069) and zero-width characters (U+200B–U+200D, U+FEFF after offset 0), with exact 1-based line and column (code points). Runs on every script, even one that cannot be parsed. |
+| `AST-OBF-001` | high/critical | Decode-to-exec: `base64 -d \| sh`, `xxd -r \| bash`, `rev \| sh`, `openssl enc -d \| sh`, `gzip -dc \| sh`, decoded `eval`, decoded files that are executed |
+| `AST-OBF-002` | high | Dynamic evaluation: `eval` of computed text, `source <(…)`, `sh -c "$x"`, a shell executing computed standard input, static code that cannot be analysed |
+| `AST-OBF-003` | low/medium/high | Inline interpreter code (`python3 -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`, interpreters fed by here-documents, `awk` with `system()`/`getline`/`/inet/`); high when the code is computed or uses process, socket or eval primitives |
+| `AST-OBF-004` | medium | String literals ≥ 48 bytes from an encoding alphabet with Shannon entropy > 4.8 bits/char; hex and PKGBUILD checksum/key arrays (`sha256sums`, `b2sums`, `validpgpkeys`, …) are excluded |
+| `AST-NET-001` | high, critical | `curl`, `wget`, `fetch`, `nc`/`ncat`/`socat`, `scp`/`sftp`/`aria2c` and similar fetchers, `rsync` to remote hosts, text browsers given a URL, `/dev/tcp`/`/dev/udp`, `dig`/`nslookup`/`host`/`drill` with computed names. Critical when the data reaches a shell or interpreter (pipe, `$(…)`, download-then-execute) or a socket gets a shell. In PKGBUILDs, network access anywhere outside `source=()` is reported. |
+| `AST-PERSIST-007` | low…high | systemd: units and generators written or linked by the script, `systemctl link`/`set-default`, enabling units the package does not ship. `deb-systemd-helper`, `daemon-reload` and enabling units shipped in the payload stay silent. |
+
+### Declarative rules
+
+The supervisor loads the default pack (`rules/default/ast_rules.toml`, compiled into the binary and installed to `share/packguard/rules/` for reference), then every `*.toml` file in `/etc/packguard/rules.d/` in byte order, or in the `--rules-dir DIR` given instead. It validates them strictly (unknown keys, wrong types, out-of-range weights, malformed or unbounded regexes, duplicate or built-in identifiers: exit 1) and sends the validated pack to Worker B over IPC; Worker B validates it again. Rule files obey the same ownership rules as the policy when PackGuard runs as root, and symlinked rule files are refused.
+
+The default pack has 40 rules: `AST-PERSIST-*` (ld.so preload and search path, cron, udev, PAM, package-manager hooks and keys, SSH keys, shell startup files, boot/login hooks, kernel modules, `LD_PRELOAD`), `AST-SEC-*` (sudoers, account databases, UID 0, privileged groups, passwords, sshd, firewalls, AppArmor/SELinux, security services, setuid/capabilities, log and history tampering, audit, sysctl, `/etc/hosts`, resolver), `AST-NET-002/003` and `AST-PKG-001` (PKGBUILD writes to the host). `packguard verify-rules` lists the effective pack.
+
+```toml
+schema_version = 1
+
+[[rule]]
+id = "ORG-NET-001"                    # [A-Z][A-Z0-9._-]*, at most 64 bytes, unique; the
+                                      # built-in detector ids above are reserved
+title = "Talks to the old artifact server"
+severity = "high"                     # info | low | medium | high | critical
+confidence = "medium"                 # low | medium | high
+score_weight = 2.0                    # [0, 10]
+scope = ["debian_maintainer", "arch_install"]   # or arch_pkgbuild, any_script (default)
+context = ["top_level", "install_hook"]  # default: every context. Also pkgbuild_prepare,
+                                      # pkgbuild_build, pkgbuild_check, pkgbuild_package,
+                                      # pkgbuild_pkgver, other_function, function (= any function)
+rationale = "Why this matters."
+remediation = "What to do."
+[rule.match]
+on = "command"                        # command | file_operation | string
+commands = ["curl", "wget"]           # after deobfuscation and unwrapping
+args_regex = '(^|//)artifacts\.example\.org(/|$)'
+```
+
+`file_operation` rules match normalised targets of redirects, `tee`, `cp`/`mv`/`install`, `ln`, `sed -i`, `dd of=`, `truncate`, `rm`, `chmod`/`chown`/`setcap`, `mkdir`, downloads and `crontab` (`operations`, `path_exact`, `path_prefix`, `path_regex`, `content_regex`, `include_staged`). `string` rules match string literals (`contains`, `regex`). Patterns use PCRE2 in byte mode, interpreted (no JIT), with match, depth and heap limits; a pattern that exhausts its budget fails the scan closed instead of silently not matching.
+
+### Output bounds and digest binding
+
+Each script yields at most 64 findings per rule (a final note counts the omitted ones), each artifact at most 4096 script findings, and the supervisor enforces 256 findings per rule and 8192 in total. Findings travel in `WorkerFindings` frames of at most 4 MiB, so a noisy script never trips the 16 MiB frame limit. Every script finding carries the SHA-256 of its **script member** (`entry.sha256`), not of the package file: a hash-pinned allowlist entry survives a rebuild that leaves the script untouched and stops applying after any one-byte change to it.
+
+### Parser differentials
+
+tree-sitter-bash does not parse every construct the way bash does. PackGuard verifies each tree before trusting it: missing or error nodes, line continuations, here-document delimiters and bodies, brace groups, variable names and command boundaries are checked against the source. A small set of repairs that bash treats identically (a space or `;` inserted where bash ends a command, `""` for a line continuation inside a word) is applied to a private copy and mapped back, so reported locations always refer to the original bytes. Anything the verifier cannot reconcile makes the script unanalysable, which trips the coverage gate (exit 2).
+
 ## Building
 
 Every dependency is an ordinary distribution package; nothing is downloaded at build time.
@@ -79,12 +144,13 @@ Every dependency is an ordinary distribution package; nothing is downloaded at b
 # Debian 12/13
 sudo apt install build-essential cmake ninja-build pkg-config \
     libssl-dev nlohmann-json3-dev libtomlplusplus-dev libcli11-dev catch2 \
-    libarchive-dev libseccomp-dev linux-libc-dev
+    libarchive-dev libseccomp-dev linux-libc-dev libtree-sitter-dev libpcre2-dev
 
 # Arch Linux
 sudo pacman -S --needed base-devel cmake ninja pkgconf \
     openssl nlohmann-json tomlplusplus cli11 catch2 \
-    libarchive libseccomp linux-api-headers
+    libarchive libseccomp linux-api-headers tree-sitter pcre2 \
+    tree-sitter-bash        # optional: otherwise the vendored grammar is built
 ```
 
 ```sh
@@ -107,6 +173,10 @@ ctest --test-dir build-asan --output-on-failure
 | `PACKGUARD_BUILD_FUZZERS` | `OFF` | libFuzzer harnesses in `fuzz/` (requires Clang) |
 | `PACKGUARD_WARNINGS_AS_ERRORS` | `ON` | `-Werror` |
 | `PACKGUARD_DEFAULT_POLICY_PATH` | `/etc/packguard/policy.toml` | Policy file read when `--policy` is not given |
+| `PACKGUARD_DEFAULT_RULES_DIR` | `/etc/packguard/rules.d` | Rule-pack directory read when `--rules-dir` is not given |
+| `PACKGUARD_TREE_SITTER_BASH` | `AUTO` | `SYSTEM` (a system `libtree-sitter-bash`, required), `VENDORED` (build `third_party/tree-sitter-bash`, MIT, v0.23.3), or `AUTO` (system if found, else vendored) |
+
+Release builds default to `-O2` (the level `_FORTIFY_SOURCE=3` is designed for); flags passed explicitly with `-DCMAKE_CXX_FLAGS_RELEASE=…` are respected. tree-sitter runtimes from 0.20 (Debian 12) to 0.27 are supported; the vendored grammar (ABI 14) is compiled as a separate C target with third-party warnings silenced, so first-party code stays `-Werror`. CTest `cli.vendored_grammar_integrity` checks that the vendored sources are byte-identical to upstream.
 
 When PackGuard runs as root it hands the analysis to the dedicated worker account. Create it before you install or run the test suite as root:
 
@@ -134,6 +204,9 @@ cmake --build build-fuzz
 ./build-fuzz/fuzz/fuzz_ipc_decoder        -max_total_time=300
 # archive ingestion: seed with the synthetic corpus (first byte selects .deb / .pkg.tar.*)
 ./build-fuzz/fuzz/fuzz_archive_ingestion  -max_total_time=600 seeds/
+# script analyzer: first byte selects the kind (0 maintainer script, 1 .install, 2 PKGBUILD)
+./build-fuzz/fuzz/fuzz_bash_ast           -max_total_time=600 -max_len=65536 script-seeds/
+./build-fuzz/fuzz/fuzz_toml_rules         -max_total_time=300 rules/default/
 ```
 
 ## Usage
@@ -141,11 +214,13 @@ cmake --build build-fuzz
 ```text
 packguard scan <path>            [--format terminal|json|sarif] [--policy FILE]
                                  [--profile permissive|balanced|strict]
-                                 [--non-interactive] [--output FILE]
+                                 [--rules-dir DIR] [--non-interactive] [--output FILE]
 packguard scan-pkgbuild <dir|PKGBUILD>  (same options)
 packguard diff <old> <new>       (same options)
 packguard scan-hook --apt|--pacman [--only-third-party] [--policy FILE] [--profile P]
+                                 [--rules-dir DIR]
 packguard verify-policy <file>
+packguard verify-rules           [--rules-dir DIR]
 ```
 
 ### Exit codes
@@ -156,7 +231,7 @@ packguard verify-policy <file>
 | `10` | At least one MEDIUM finding |
 | `20` | At least one HIGH finding |
 | `30` | At least one CRITICAL finding |
-| `1` | Operational error (bad CLI usage, I/O failure, invalid or insecure policy) |
+| `1` | Operational error (bad CLI usage, I/O failure, invalid or insecure policy or rule pack) |
 | `2` | Security fail-closed abort (malformed archive, decompression bomb, worker crash, timeout, sandbox failure, IPC protocol violation, content this build cannot analyse) |
 
 Only the most severe finding that is *not* suppressed by the allowlist sets the exit code. When `scan-hook` checks several targets, the worst result wins. Errors rank above findings, so one unanalysable package cannot hide behind another package's clean result.
@@ -177,6 +252,16 @@ reason       = "Reviewed by secops (TICKET-1234)."
 
 An entry suppresses a finding only if **both** `rule_id` and the full `sha256` match. Rebuilding or tampering with the artifact changes its hash, so the exception stops applying automatically. Suppressed findings are never deleted: every report lists them with their reason.
 
+Script findings (`AST-*` and custom rules) are bound to the SHA-256 of the script member they were found in, which every report prints (`sha256` in the terminal report, `artifact_sha256` in JSON). Pin that digest, not the package's:
+
+```toml
+[[allowlist]]
+rule_id      = "AST-SEC-012"
+sha256       = "<SHA-256 of the postinst itself, as printed in the report>"
+package_name = "vendor-agent"
+reason       = "postinst restarts the vendor's own firewall helper (TICKET-5678)."
+```
+
 ## Report formats
 
 * **terminal**: colours are on only when stdout is a TTY, `NO_COLOR` is unset, and `TERM` is not `dumb`. All text that comes from packages goes through a sanitiser first, which neutralises ANSI/OSC escape sequences, C1 controls, Unicode bidi overrides and malformed UTF-8.
@@ -187,22 +272,27 @@ An entry suppresses a finding only if **both** `rule_id` and the full `sha256` m
 
 ```text
 include/packguard/core/          Result, Finding, exit codes, SHA-256, fd/file helpers
-include/packguard/rules/         Policy model, TOML loader, allowlist, scorer
+include/packguard/rules/         Policy model, TOML loaders (policy, script rule packs),
+                                 bounded PCRE2 regex, allowlist, scorer
 include/packguard/sandbox/       Privilege drop, IPC, rlimits, namespaces, Landlock, seccomp,
                                  worker manager, sandboxed analysis backend
 include/packguard/ingestion/     Magic bytes, PackageManifest, libarchive readers, bomb guard
-include/packguard/analyzers/     Container integrity analyzer
+include/packguard/analyzers/     Container integrity analyzer; Bash AST wrapper, script model,
+                                 text scanning, AST script analyzer
 include/packguard/reporting/     Terminal / JSON / SARIF reporters, sanitiser
 include/packguard/orchestrator/  Scan pipeline, hook input parsing
 src/                             Implementations, CLI (src/cli), main
 config/policy.toml               Documented default policy
+rules/default/ast_rules.toml     Default script rule pack (embedded at build time)
+third_party/tree-sitter-bash/    Vendored grammar fallback (MIT, byte-identical upstream v0.23.3)
 schema/                          JSON report schema
 tests/unit, tests/cli            Catch2 unit tests and exact-exit-code CLI tests
 tests/integration                Real sandboxed workers, backend over the corpus, pipeline
 tests/corpus                     Reproducible synthetic adversarial corpus (libarchive writer)
+tests/tools/script_probe.cpp     Unsandboxed developer tool for false-positive sweeps (not installed)
 fuzz/, tests/fuzz/               libFuzzer harnesses
 ```
 
 ## License
 
-PackGuard is free software, licensed under the GNU General Public License, version 3 or (at your option) any later version. See [`COPYING`](COPYING). Its dependencies are OpenSSL 3 (Apache-2.0), nlohmann/json (MIT), toml++ (MIT), CLI11 (BSD-3-Clause), libarchive (BSD-2-Clause), libseccomp (LGPL-2.1-or-later) and Catch2 (BSL-1.0, tests only), all GPL-3.0-compatible.
+PackGuard is free software, licensed under the GNU General Public License, version 3 or (at your option) any later version. See [`COPYING`](COPYING). Its dependencies are OpenSSL 3 (Apache-2.0), nlohmann/json (MIT), toml++ (MIT), CLI11 (BSD-3-Clause), libarchive (BSD-2-Clause), libseccomp (LGPL-2.1-or-later), tree-sitter and tree-sitter-bash (MIT), PCRE2 (BSD-3-Clause) and Catch2 (BSL-1.0, tests only), all GPL-3.0-compatible.

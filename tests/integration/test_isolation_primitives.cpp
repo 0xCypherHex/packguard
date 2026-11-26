@@ -61,8 +61,8 @@ bool capabilities_empty() {
 }  // namespace
 
 TEST_CASE("Namespaces: new user, network, IPC and UTS namespaces", "[isolation][namespaces]") {
-  if (!test::host_supports_userns()) {
-    SKIP("this host does not allow unprivileged user namespaces");
+  if (const auto probe = test::probe_userns(); !probe.supported) {
+    SKIP("this host does not allow unprivileged user namespaces (" << probe.detail << ")");
   }
   const std::string net_before = ns_link("net");
   const std::string ipc_before = ns_link("ipc");

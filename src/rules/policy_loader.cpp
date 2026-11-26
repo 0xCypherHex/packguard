@@ -423,7 +423,13 @@ Result<Policy> load_effective_policy(const std::optional<fs::path>& explicit_pat
   struct stat st {};
   if (::stat(default_path.c_str(), &st) != 0) {
     if (errno == ENOENT) {
-      return Policy{};  // built-in defaults
+      // Built-in defaults, value-initialised directly inside the Result's
+      // storage. Returning a temporary or named Policy moved its heap-backed
+      // std::string members through std::variant, which GCC 16 at -O3
+      // reports as -Wmaybe-uninitialized / -Wfree-nonheap-object false
+      // positives under -Werror. In-place construction has no moved-from
+      // object for the optimiser to reason about.
+      return Result<Policy>(std::in_place);
     }
     return fail(Error::from_errno(ErrorCode::IoOpenFailed, "stat " + default_path.string(), errno));
   }

@@ -8,13 +8,16 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <packguard/analyzers/ast_analyzer.hpp>
 #include <packguard/orchestrator/pipeline.hpp>
+#include <packguard/rules/toml_rule_loader.hpp>
 #include <packguard/sandbox/backend.hpp>
 
 #include "integration_support.hpp"
@@ -41,7 +44,13 @@ const fs::path& corpus_dir() {
     fs::create_directory(linked);
     test::write_file(linked / "real", "pkgname=x\n");
     fs::create_symlink("real", linked / "PKGBUILD");
-    for (const auto& d : {dir.path(), clean, escape, linked}) {
+    const fs::path unparsable = dir / "pkgbuild-unparsable";
+    fs::create_directory(unparsable);
+    test::write_file(unparsable / "PKGBUILD", corpus::scripts::unparsable_pkgbuild());
+    const fs::path curl = dir / "pkgbuild-curl";
+    fs::create_directory(curl);
+    test::write_file(curl / "PKGBUILD", corpus::scripts::curl_pkgbuild());
+    for (const auto& d : {dir.path(), clean, escape, linked, unparsable, curl}) {
       fs::permissions(d, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
                              fs::perms::others_read | fs::perms::others_exec);
     }
@@ -52,9 +61,11 @@ const fs::path& corpus_dir() {
 }
 
 struct Backend {
-  explicit Backend(rules::Profile profile = rules::Profile::Balanced) {
+  explicit Backend(rules::Profile profile = rules::Profile::Balanced,
+                   std::shared_ptr<const rules::RulePack> rule_pack = nullptr) {
     BackendConfig config;
     config.profile = profile;
+    config.rules = std::move(rule_pack);
     config.sandbox = test::test_sandbox_settings();
     config.workspace_base = workspaces.path();
     backend = std::make_unique<SandboxedAnalysisBackend>(
@@ -184,10 +195,21 @@ TEST_CASE("The coverage gate never reports unanalysed scripts as clean",
   CHECK(clean->findings.empty());
   CHECK(clean->package_name == "packguard-fixture");
 
+  // Phase 3: install-time scripts the AST analyzer covers are no longer gaps.
+  for (const auto& [name, kind] : {std::tuple{"postinst.deb", ArtifactKind::DebPackage},
+                                   std::tuple{"install.pkg.tar.zst", ArtifactKind::ArchPackage},
+                                   std::tuple{"pkgbuild-clean", ArtifactKind::Pkgbuild}}) {
+    INFO(name);
+    auto r = analyze(name, kind);
+    REQUIRE(r.has_value());
+    CHECK(r->findings.empty());
+  }
+  // Content the analyzer cannot verify still trips the gate: a Perl
+  // maintainer script, a symlinked .INSTALL, a PKGBUILD that does not parse.
   for (const auto& [name, kind, gap] :
-       {std::tuple{"postinst.deb", ArtifactKind::DebPackage, "control/postinst"},
-        std::tuple{"install.pkg.tar.zst", ArtifactKind::ArchPackage, ".INSTALL"},
-        std::tuple{"pkgbuild-clean", ArtifactKind::Pkgbuild, "PKGBUILD"}}) {
+       {std::tuple{"postinst-perl.deb", ArtifactKind::DebPackage, "control/postinst"},
+        std::tuple{"install-symlink.pkg.tar.zst", ArtifactKind::ArchPackage, ".INSTALL"},
+        std::tuple{"pkgbuild-unparsable", ArtifactKind::Pkgbuild, "PKGBUILD"}}) {
     INFO(name);
     auto r = analyze(name, kind);
     REQUIRE_FALSE(r.has_value());
@@ -228,8 +250,18 @@ TEST_CASE("The pipeline runs end-to-end with exact exit codes", "[backend][pipel
       {"disguised-elf.deb", ExitCode::High},
       {"polyglot.deb", ExitCode::High},
       {"bomb.deb", ExitCode::SecurityAbort},
-      {"postinst.deb", ExitCode::SecurityAbort},
       {"elf-named.deb", ExitCode::SecurityAbort},
+      // Phase 3: scripts are analysed; unanalysable ones still fail closed.
+      {"postinst.deb", ExitCode::Clean},
+      {"install.pkg.tar.zst", ExitCode::Clean},
+      {"postinst-benign.deb", ExitCode::Clean},
+      {"install-benign.pkg.tar.zst", ExitCode::Clean},
+      {"postinst-varsplit.deb", ExitCode::Critical},
+      {"postinst-base64.deb", ExitCode::Critical},
+      {"postinst-bidi.deb", ExitCode::Critical},
+      {"install-cron.pkg.tar.zst", ExitCode::High},
+      {"postinst-perl.deb", ExitCode::SecurityAbort},
+      {"install-symlink.pkg.tar.zst", ExitCode::SecurityAbort},
   };
   for (const auto& [name, code] : expected) {
     INFO(name);
@@ -242,7 +274,9 @@ TEST_CASE("The pipeline runs end-to-end with exact exit codes", "[backend][pipel
   rules::Policy strict;
   strict.profile = rules::Profile::Strict;
   auto s = scan("zipslip.deb", strict);
-  if (test::host_supports_userns() && test::host_supports_landlock()) {
+  const auto probe = test::probe_userns();
+  INFO("host probe: " << probe.detail << "; Landlock ABI " << landlock_abi_version());
+  if (probe.supported && test::host_supports_landlock()) {
     REQUIRE(s.has_value());
     CHECK(s->assessment.verdict == rules::Verdict::Block);
   } else {
@@ -260,4 +294,146 @@ TEST_CASE("The pipeline runs end-to-end with exact exit codes", "[backend][pipel
   CHECK(suppressed->assessment.exit_code == ExitCode::Clean);
   CHECK(suppressed->assessment.counts.suppressed == 1);
   CHECK(suppressed->target.package_name == "packguard-fixture");
+}
+
+TEST_CASE("Script threats are detected inside Worker B and bound to the member digest",
+          "[backend][scripts]") {
+  Backend b;
+  const std::vector<std::tuple<std::string, std::string, Severity>> cases = {
+      {"postinst-varsplit.deb", "AST-NET-001", Severity::Critical},
+      {"postinst-ansic.deb", "AST-NET-001", Severity::Critical},
+      {"postinst-base64.deb", "AST-OBF-001", Severity::Critical},
+      {"postinst-bidi.deb", "AST-UNI-001", Severity::Critical},
+      {"postinst-preload.deb", "AST-PERSIST-001", Severity::Critical},
+      {"postinst-sshkey.deb", "AST-PERSIST-009", Severity::Critical},
+      {"install-cron.pkg.tar.zst", "AST-PERSIST-003", Severity::High},
+  };
+  for (const auto& [name, rule, severity] : cases) {
+    INFO(name);
+    auto run = b.run(name, kind_of(name));
+    REQUIRE(run.has_value());
+    REQUIRE_FALSE(run->manifest.script_entries.empty());
+    REQUIRE(run->script_coverage.size() == run->manifest.script_entries.size());
+    CHECK(run->script_coverage.front().status == analyzers::CoverageStatus::Analyzed);
+    const auto& entry = run->manifest.entries[run->manifest.script_entries.front()];
+    std::optional<Severity> worst;
+    for (const Finding& f : run->findings) {
+      if (f.category != Category::Script) {
+        continue;
+      }
+      // Bound to the script member, not to the package file.
+      CHECK(f.artifact_sha256 == *entry.sha256);
+      CHECK(f.artifact_sha256 != sha256_file(corpus_dir() / name).value());
+      CHECK(f.location.has_value());
+      if (f.rule_id == rule && (!worst.has_value() || f.severity > *worst)) {
+        worst = f.severity;
+      }
+    }
+    CHECK(worst == std::optional<Severity>(severity));
+  }
+  // PKGBUILD analysis distinguishes function scope.
+  auto pkgbuild = b.run("pkgbuild-curl", ArtifactKind::Pkgbuild);
+  REQUIRE(pkgbuild.has_value());
+  REQUIRE(rule_counts(pkgbuild->findings).count("AST-NET-001") == 1);
+  CHECK(b.workspaces_empty());
+}
+
+TEST_CASE("Member-digest allowlist entries survive repackaging but not script edits",
+          "[backend][scripts][allowlist]") {
+  const auto scan = [](const std::string& name, rules::Policy policy) {
+    policy.sandbox = test::test_sandbox_settings();
+    BackendConfig config;
+    config.profile = policy.profile;
+    config.sandbox = policy.sandbox;
+    orchestrator::Pipeline pipeline{policy, std::make_unique<SandboxedAnalysisBackend>(config)};
+    return pipeline.scan_package(corpus_dir() / name, orchestrator::ScanOptions{});
+  };
+  const Sha256Digest member = test::digest_of(corpus::scripts::preload_postinst());
+  rules::Policy pinned;
+  pinned.allowlist.push_back(rules::AllowlistEntry{"AST-PERSIST-001", member,
+                                                   std::string("packguard-fixture"), "reviewed"});
+  auto ok = scan("postinst-preload.deb", pinned);
+  REQUIRE(ok.has_value());
+  CHECK(ok->assessment.counts.suppressed >= 1);
+  CHECK(ok->assessment.exit_code == ExitCode::Clean);
+
+  // Pinning the .deb digest does not suppress a script finding.
+  rules::Policy wrong;
+  wrong.allowlist.push_back(rules::AllowlistEntry{
+      "AST-PERSIST-001", sha256_file(corpus_dir() / "postinst-preload.deb").value(),
+      std::string("packguard-fixture"), "reviewed"});
+  auto blocked = scan("postinst-preload.deb", wrong);
+  REQUIRE(blocked.has_value());
+  CHECK(blocked->assessment.exit_code == ExitCode::Critical);
+
+  // A single changed byte in the script invalidates the pin.
+  rules::Policy edited;
+  std::string changed = corpus::scripts::preload_postinst();
+  changed.back() = changed.back() == '\n' ? ' ' : '\n';
+  edited.allowlist.push_back(rules::AllowlistEntry{"AST-PERSIST-001", test::digest_of(changed),
+                                                   std::string("packguard-fixture"), "reviewed"});
+  auto stale = scan("postinst-preload.deb", edited);
+  REQUIRE(stale.has_value());
+  CHECK(stale->assessment.exit_code == ExitCode::Critical);
+}
+
+TEST_CASE("Rule packs cross the sandbox boundary over IPC", "[backend][scripts][rules]") {
+  auto pack = rules::load_default_rule_pack();
+  REQUIRE(pack.has_value());
+  auto extra = rules::parse_rule_pack(R"(
+schema_version = 1
+[[rule]]
+id = "ORG-EXIT-001"
+title = "Maintainer script calls exit"
+severity = "medium"
+confidence = "high"
+rationale = "test rule"
+[rule.match]
+on = "command"
+commands = "exit"
+)",
+                                      "org.toml");
+  REQUIRE(extra.has_value());
+  pack->rules.insert(pack->rules.end(), extra->begin(), extra->end());
+  pack->sources.emplace_back("org.toml");
+  Backend custom(rules::Profile::Balanced,
+                 std::make_shared<const rules::RulePack>(std::move(*pack)));
+  auto run = custom.run("postinst.deb", ArtifactKind::DebPackage);
+  REQUIRE(run.has_value());
+  CHECK(rule_counts(run->findings) == std::map<std::string, std::size_t>{{"ORG-EXIT-001", 1}});
+
+  // An invalid pack is refused by the parent before any worker starts.
+  rules::RulePack invalid = *rules::load_default_rule_pack();
+  invalid.rules.front().score_weight = 42.0;
+  Backend bad(rules::Profile::Balanced, std::make_shared<const rules::RulePack>(invalid));
+  auto refused = bad.run("postinst.deb", ArtifactKind::DebPackage);
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::PolicyInvalidValue);
+  CHECK(exit_code_for(refused.error()) == ExitCode::OperationalError);
+  CHECK(bad.workspaces_empty());
+}
+
+TEST_CASE("Noisy scripts stay within the finding caps without protocol errors",
+          "[backend][scripts][caps]") {
+  // 20000 network commands: per-rule and total caps bound the IPC traffic.
+  std::string script = "#!/bin/sh\n";
+  for (int i = 0; i < 20000; ++i) {
+    script += "curl -s http://192.0.2.1/" + std::to_string(i) + "\n";
+  }
+  test::TempDir dir;
+  const fs::path deb = dir / "noisy.deb";
+  corpus::DebSpec spec;
+  spec.control = {corpus::file("./control", corpus::control_file("packguard-fixture")),
+                  corpus::file("./postinst", script, 0755)};
+  spec.data = {corpus::dir("./usr/", 0755)};
+  test::write_file(deb, corpus::build_deb(spec));
+  fs::permissions(dir.path(), fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                                  fs::perms::others_read | fs::perms::others_exec);
+  Backend b;
+  auto run = b.backend->run_container_analysis(ArtifactKind::DebPackage, deb,
+                                               sha256_file(deb).value(), rules::Limits{});
+  REQUIRE(run.has_value());
+  const auto counts = rule_counts(run->findings);
+  CHECK(counts.at("AST-NET-001") <= analyzers::kMaxScriptFindingsPerRulePerScript);
+  CHECK(run->findings.size() <= sandbox::ipc::kMaxWorkerFindings);
 }

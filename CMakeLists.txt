@@ -3,6 +3,15 @@
 
 cmake_minimum_required(VERSION 3.22)
 
+# Remember whether the caller chose Release optimisation flags explicitly
+# (-DCMAKE_<LANG>_FLAGS_RELEASE=... or a previous configure); see
+# packguard_default_release_flags() in cmake/PackGuardBuildOptions.cmake.
+foreach(_pg_lang C CXX)
+  if(DEFINED CMAKE_${_pg_lang}_FLAGS_RELEASE)
+    set(_pg_user_release_flags_${_pg_lang} ON)
+  endif()
+endforeach()
+
 project(
   packguard
   VERSION 0.1.0
@@ -55,8 +64,24 @@ set(PACKGUARD_GENERATED_INCLUDE_DIR "${PROJECT_BINARY_DIR}/generated/include")
 set(PACKGUARD_DEFAULT_POLICY_PATH
     "/etc/packguard/policy.toml"
     CACHE STRING "Default policy file consulted when --policy is not given")
+# Administrator rule packs (*.toml) read when --rules-dir is not given.
+set(PACKGUARD_DEFAULT_RULES_DIR
+    "/etc/packguard/rules.d"
+    CACHE STRING "Directory of administrator TOML rule packs consulted when --rules-dir is not given")
 configure_file("${PROJECT_SOURCE_DIR}/include/packguard/version.hpp.in"
                "${PACKGUARD_GENERATED_INCLUDE_DIR}/packguard/version.hpp" @ONLY)
+
+# The default rule pack is compiled into the binary, so script analysis can
+# never silently lose its rules because a data file is missing or replaced.
+set(PACKGUARD_DEFAULT_RULES_FILE "${PROJECT_SOURCE_DIR}/rules/default/ast_rules.toml")
+set(PACKGUARD_EMBEDDED_RULES_SOURCE "${PROJECT_BINARY_DIR}/generated/src/default_rules.cpp")
+add_custom_command(
+  OUTPUT "${PACKGUARD_EMBEDDED_RULES_SOURCE}"
+  COMMAND ${CMAKE_COMMAND} "-DINPUT=${PACKGUARD_DEFAULT_RULES_FILE}"
+          "-DOUTPUT=${PACKGUARD_EMBEDDED_RULES_SOURCE}" -P "${PROJECT_SOURCE_DIR}/cmake/EmbedRules.cmake"
+  DEPENDS "${PACKGUARD_DEFAULT_RULES_FILE}" "${PROJECT_SOURCE_DIR}/cmake/EmbedRules.cmake"
+  COMMENT "Embedding the default script rule pack"
+  VERBATIM)
 
 # ---------------------------------------------------------------------------
 # Core library (everything except main) — shared by the CLI, tests and fuzzers
@@ -74,6 +99,10 @@ add_library(
   src/rules/policy_loader.cpp
   src/rules/allowlist.cpp
   src/rules/scorer.cpp
+  src/rules/rule_pack.cpp
+  src/rules/bounded_regex.cpp
+  src/rules/toml_rule_loader.cpp
+  "${PACKGUARD_EMBEDDED_RULES_SOURCE}"
   src/sandbox/privdrop.cpp
   src/ingestion/manifest.cpp
   src/ingestion/magic_bytes.cpp
@@ -85,6 +114,10 @@ add_library(
   src/ingestion/metadata_parsers.cpp
   src/ingestion/blob_store.cpp
   src/analyzers/container_analyzer.cpp
+  src/analyzers/bash_ast.cpp
+  src/analyzers/text_scan.cpp
+  src/analyzers/shell_model.cpp
+  src/analyzers/ast_analyzer.cpp
   src/sandbox/cancellation.cpp
   src/sandbox/ipc_frames.cpp
   src/sandbox/ipc_codec.cpp
@@ -113,8 +146,14 @@ target_include_directories(
 
 target_link_libraries(
   packguard_lib
-  PUBLIC OpenSSL::Crypto nlohmann_json::nlohmann_json packguard::tomlplusplus
-  PRIVATE packguard::cli11 LibArchive::LibArchive packguard::seccomp packguard_build_options)
+  PUBLIC OpenSSL::Crypto nlohmann_json::nlohmann_json packguard::tomlplusplus packguard::tree_sitter
+  PRIVATE packguard::cli11 LibArchive::LibArchive packguard::seccomp packguard::tree_sitter_bash
+          packguard::pcre2 packguard_build_options)
+if(PACKGUARD_TS_HAVE_PARSE_WITH_OPTIONS)
+  target_compile_definitions(packguard_lib PRIVATE PACKGUARD_TS_HAVE_PARSE_WITH_OPTIONS=1)
+endif()
+target_compile_definitions(
+  packguard_lib PRIVATE "PACKGUARD_TREE_SITTER_BASH_SOURCE=\"${PACKGUARD_TREE_SITTER_BASH_SOURCE}\"")
 
 add_executable(packguard src/main.cpp)
 target_include_directories(packguard PRIVATE "${PROJECT_SOURCE_DIR}/src")
@@ -129,6 +168,12 @@ install(
   DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/packguard
   PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
 install(FILES schema/report-1.0.schema.json DESTINATION ${CMAKE_INSTALL_DATADIR}/packguard/schema)
+# Reference copy of the compiled-in default rule pack, and the (empty)
+# administrator rule directory.
+install(FILES rules/default/ast_rules.toml DESTINATION ${CMAKE_INSTALL_DATADIR}/packguard/rules)
+install(DIRECTORY DESTINATION "${PACKGUARD_DEFAULT_RULES_DIR}"
+        DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
+                              WORLD_READ WORLD_EXECUTE)
 install(FILES COPYING README.md SECURITY.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 # ---------------------------------------------------------------------------
@@ -145,4 +190,6 @@ endif()
 
 message(STATUS "PackGuard ${PROJECT_VERSION}: build type=${CMAKE_BUILD_TYPE}, "
                "sanitizers=${PACKGUARD_ENABLE_SANITIZERS}, hardening=${PACKGUARD_ENABLE_HARDENING}, "
-               "tests=${PACKGUARD_BUILD_TESTS}, fuzzers=${PACKGUARD_BUILD_FUZZERS}")
+               "tests=${PACKGUARD_BUILD_TESTS}, fuzzers=${PACKGUARD_BUILD_FUZZERS}, "
+               "tree-sitter-bash=${PACKGUARD_TREE_SITTER_BASH_SOURCE}, "
+               "release flags=${CMAKE_CXX_FLAGS_RELEASE}")
