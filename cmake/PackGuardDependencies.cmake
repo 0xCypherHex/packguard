@@ -16,6 +16,8 @@
 #   tree-sitter    MIT          libtree-sitter-dev      tree-sitter      (>= 0.20)
 #   tree-sitter-bash MIT        (vendored fallback)     tree-sitter-bash
 #   PCRE2 (8-bit)  BSD-3-Clause libpcre2-dev            pcre2
+#   libelf (elfutils) GPL-2.0+ OR LGPL-3.0+
+#                               libelf-dev              libelf   (>= 0.176)
 #   Catch2 3       BSL-1.0      catch2                  catch2   (tests only)
 #
 # All of the above are compatible with GPL-3.0-or-later. The only vendored
@@ -203,6 +205,13 @@ endif()
 pkg_check_modules(PG_PCRE2 REQUIRED IMPORTED_TARGET libpcre2-8>=10.34)
 add_library(packguard::pcre2 ALIAS PkgConfig::PG_PCRE2)
 message(STATUS "Found PCRE2: ${PG_PCRE2_VERSION}")
+
+# --- libelf from elfutils (ELF parsing inside the analysis worker only) -------
+# >= 0.176 for ELF_T_NHDR8 (8-byte aligned notes); elf_getdata_rawchunk is
+# elfutils API, so other libelf implementations are not accepted.
+pkg_check_modules(PG_LIBELF REQUIRED IMPORTED_TARGET libelf>=0.176)
+add_library(packguard::libelf ALIAS PkgConfig::PG_LIBELF)
+message(STATUS "Found libelf (elfutils): ${PG_LIBELF_VERSION}")
 
 # --- Catch2 v3 (tests only) -------------------------------------------------
 if(PACKGUARD_BUILD_TESTS)

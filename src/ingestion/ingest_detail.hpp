@@ -169,6 +169,13 @@ struct IngestState {
   void add_role(std::uint32_t index, EntryRole role);
 };
 
+// Upper bound on extended attributes per tar member (pax records).
+inline constexpr std::size_t kMaxXattrsPerMember = 1024;
+
+// Decodes a security.capability xattr of a libarchive header into `e`.
+[[nodiscard]] Result<void> record_capability(struct archive_entry* entry, ManifestEntry& e,
+                                             std::string_view where);
+
 // Builds the manifest entry for a libarchive header (no payload yet).
 [[nodiscard]] Result<ManifestEntry> describe_entry(struct archive_entry* entry, EntryStream stream,
                                                    std::string_view label);

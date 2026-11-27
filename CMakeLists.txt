@@ -113,11 +113,15 @@ add_library(
   src/ingestion/pkgbuild_reader.cpp
   src/ingestion/metadata_parsers.cpp
   src/ingestion/blob_store.cpp
+  src/ingestion/file_capability.cpp
   src/analyzers/container_analyzer.cpp
   src/analyzers/bash_ast.cpp
   src/analyzers/text_scan.cpp
   src/analyzers/shell_model.cpp
   src/analyzers/ast_analyzer.cpp
+  src/analyzers/finding_budget.cpp
+  src/analyzers/elf_analyzer.cpp
+  src/analyzers/fs_analyzer.cpp
   src/sandbox/cancellation.cpp
   src/sandbox/ipc_frames.cpp
   src/sandbox/ipc_codec.cpp
@@ -148,7 +152,7 @@ target_link_libraries(
   packguard_lib
   PUBLIC OpenSSL::Crypto nlohmann_json::nlohmann_json packguard::tomlplusplus packguard::tree_sitter
   PRIVATE packguard::cli11 LibArchive::LibArchive packguard::seccomp packguard::tree_sitter_bash
-          packguard::pcre2 packguard_build_options)
+          packguard::pcre2 packguard::libelf packguard_build_options)
 if(PACKGUARD_TS_HAVE_PARSE_WITH_OPTIONS)
   target_compile_definitions(packguard_lib PRIVATE PACKGUARD_TS_HAVE_PARSE_WITH_OPTIONS=1)
 endif()

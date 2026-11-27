@@ -123,11 +123,18 @@ struct Literal {
 
 struct Assignment {
   std::string name;
-  Word value;
+  Word value;  // arrays: the element values joined by single spaces
   bool array{false};
   Context context{Context::TopLevel};
   std::uint32_t offset{0};
   std::uint32_t origin{kNone};
+  // Phase 4A (supply-chain metadata): one word per array element, after
+  // brace expansion of unquoted braces ("x.tar.gz{,.sig}" is two elements);
+  // `append` for NAME+=(...) / NAME+=value; the outermost enclosing
+  // function ("" at top level, "package_foo" in a split PKGBUILD).
+  std::vector<Word> elements;
+  bool append{false};
+  std::string function;
 };
 
 struct FileOp {

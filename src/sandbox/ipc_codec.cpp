@@ -319,6 +319,20 @@ void write_entry(ByteWriter& w, const ManifestEntry& e) {
     w.digest(*e.sha256);
   }
   w.boolean(e.has_blob);
+  w.boolean(e.capability.has_value());
+  if (e.capability.has_value()) {
+    const ingestion::FileCapability& c = *e.capability;
+    w.boolean(c.well_formed);
+    w.u32(c.magic_etc);
+    w.u32(c.raw_size);
+    w.boolean(c.effective);
+    w.u64(c.permitted);
+    w.u64(c.inheritable);
+    w.boolean(c.rootid.has_value());
+    if (c.rootid.has_value()) {
+      w.u32(*c.rootid);
+    }
+  }
 }
 
 Result<ManifestEntry> read_entry(ByteReader& r) {
@@ -348,6 +362,25 @@ Result<ManifestEntry> read_entry(ByteReader& r) {
     e.sha256 = d;
   }
   PG_TRY_ASSIGN(e.has_blob, r.boolean());
+  bool has_capability = false;
+  PG_TRY_ASSIGN(has_capability, r.boolean());
+  if (has_capability) {
+    FileCapability c;
+    PG_TRY_ASSIGN(c.well_formed, r.boolean());
+    PG_TRY_ASSIGN(c.magic_etc, r.u32());
+    PG_TRY_ASSIGN(c.raw_size, r.u32());
+    PG_TRY_ASSIGN(c.effective, r.boolean());
+    PG_TRY_ASSIGN(c.permitted, r.u64());
+    PG_TRY_ASSIGN(c.inheritable, r.u64());
+    bool has_rootid = false;
+    PG_TRY_ASSIGN(has_rootid, r.boolean());
+    if (has_rootid) {
+      std::uint32_t rootid = 0;
+      PG_TRY_ASSIGN(rootid, r.u32());
+      c.rootid = rootid;
+    }
+    e.capability = c;
+  }
   return e;
 }
 

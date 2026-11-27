@@ -388,6 +388,42 @@ void IngestState::add_role(std::uint32_t index, EntryRole role) {
 
 // --- Tar streams ------------------------------------------------------------------
 
+// Extended attributes arrive as pax records (SCHILY.xattr.* / LIBARCHIVE.xattr.*),
+// which libarchive exposes on the entry. Only security.capability matters
+// for installation: extractors that restore xattrs make it a file capability.
+// It is decoded here, inside the sandbox, and recorded for Worker B.
+Result<void> record_capability(struct archive_entry* ae, ManifestEntry& e, std::string_view where) {
+  const int count = archive_entry_xattr_reset(ae);
+  if (count <= 0) {
+    return ok();
+  }
+  if (count > static_cast<int>(kMaxXattrsPerMember)) {
+    return malformed(where, "member carries more than " + std::to_string(kMaxXattrsPerMember) +
+                                " extended attributes");
+  }
+  for (;;) {
+    const char* name = nullptr;
+    const void* value = nullptr;
+    size_t size = 0;
+    if (archive_entry_xattr_next(ae, &name, &value, &size) != ARCHIVE_OK) {
+      break;
+    }
+    if (name == nullptr || std::string_view(name) != kCapabilityXattrName) {
+      continue;
+    }
+    if (e.type != EntryType::Regular && e.type != EntryType::Hardlink) {
+      continue;  // the kernel honours file capabilities on regular files only
+    }
+    const std::span<const std::byte> bytes =
+        value == nullptr ? std::span<const std::byte>{}
+                         : std::span<const std::byte>(static_cast<const std::byte*>(value), size);
+    const FileCapability decoded = decode_file_capability(bytes);
+    e.capability =
+        e.capability.has_value() ? merge_file_capabilities(*e.capability, decoded) : decoded;
+  }
+  return ok();
+}
+
 Result<ManifestEntry> describe_entry(struct archive_entry* ae, EntryStream stream,
                                      std::string_view label) {
   ManifestEntry e;
@@ -472,6 +508,9 @@ Result<ManifestEntry> describe_entry(struct archive_entry* ae, EntryStream strea
       return malformed(where, "negative member size");
     }
     e.size = static_cast<std::uint64_t>(size);
+  }
+  if (auto r = record_capability(ae, e, where); !r) {
+    return fail(std::move(r).error());
   }
   return e;
 }

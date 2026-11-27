@@ -285,6 +285,14 @@ Result<void> validate_entry(const ManifestEntry& e, PackageFormat format, std::s
   } else if (!e.link_target.empty()) {
     return invalid(where + "link target set on a non-link entry");
   }
+  if (e.capability.has_value()) {
+    if (e.type != EntryType::Regular && e.type != EntryType::Hardlink) {
+      return invalid(where + "file capability recorded on a non-file entry");
+    }
+    if (!file_capability_consistent(*e.capability)) {
+      return invalid(where + "inconsistent file capability record");
+    }
+  }
   const bool is_device = e.type == EntryType::CharDevice || e.type == EntryType::BlockDevice;
   if (!is_device && (e.device_major != 0 || e.device_minor != 0)) {
     return invalid(where + "device numbers set on a non-device entry");

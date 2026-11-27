@@ -269,6 +269,11 @@ int cmd_verify_rules(const std::string& rules_dir) {
     os << ' ' << id;
   }
   os << '\n';
+  os << "  analyzer rules  ";
+  for (const std::string_view id : rules::builtin_analyzer_rule_ids()) {
+    os << ' ' << id;
+  }
+  os << '\n';
   for (const rules::ScriptRule& rule : p.rules) {
     os << "    " << rule.id << "  " << to_string(rule.severity) << "/" << to_string(rule.confidence)
        << "  " << rules::to_string(rule.on);

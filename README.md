@@ -7,7 +7,7 @@ PackGuard (`packguard`) audits packages for security problems **before they are 
 
 It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. When it is unsure, it fails closed: if an artifact could not be fully analysed, PackGuard never reports it as clean.
 
-## Status: Phase 3 (AST script analyzer and declarative rule engine)
+## Status: Phase 4A (ELF hardening, filesystem, capability and supply-chain analyzers)
 
 | Component | State |
 |---|---|
@@ -22,11 +22,14 @@ It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. 
 | Decompression-bomb guard, container integrity analyzer (zip-slip, shadowing, devices, polyglots, disguised files) | ✅ Phase 2 |
 | tree-sitter Bash AST analyzer for maintainer scripts, `.INSTALL`, top-level `*.install` and PKGBUILD (static deobfuscation, Trojan Source, obfuscation, network, persistence, sabotage) | ✅ Phase 3 |
 | Declarative TOML script rule packs (`rules/default/ast_rules.toml`, `/etc/packguard/rules.d`, `--rules-dir`) | ✅ Phase 3 |
-| ELF, filesystem-payload, supply-chain and diff analyzers | Phase 4 |
+| ELF hardening analyzer (libelf over bounded in-memory images; exec stack, W+X, RPATH/RUNPATH, PIE/RELRO, packers, malformation) | ✅ Phase 4A |
+| Filesystem and capability analyzer (setuid/setgid, world-writable, ownership, sensitive paths, `security.capability` xattrs decoded in Worker A) | ✅ Phase 4A |
+| Supply-chain analyzer (PKGBUILD `source=()` integrity, `Replaces`/`Provides`/`Conflicts` over core packages) | ✅ Phase 4A |
+| Perl maintainer scripts and the `diff` analyzer | Phase 4B |
 
-Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, and the result is a full verdict (exit 0/10/20/30).
+Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, every ELF binary, file modes, owners and capabilities, and package metadata, and the result is a full verdict (exit 0/10/20/30).
 
-**Coverage gate.** PackGuard never reports an artifact as clean without analysing it. Install-time content that this build cannot verify still goes through the complete sandboxed analysis and then fails closed with **exit code 2** (`internal_analyzer_unavailable`); the error lists exactly what was not analysed and summarises the findings. In Phase 3 that is: script members that are not regular files (a symlinked `.INSTALL`), scripts for other interpreters (`#!/usr/bin/perl`, `#!/usr/bin/python3`, zsh), scripts that tree-sitter-bash cannot parse the way bash would (see "Parser differentials" below) or that exceed the analysis limits, and every `diff` (until the Phase 4 diff analyzer).
+**Coverage gate.** PackGuard never reports an artifact as clean without analysing it. Install-time content that this build cannot verify still goes through the complete sandboxed analysis and then fails closed with **exit code 2** (`internal_analyzer_unavailable`); the error lists exactly what was not analysed and summarises the findings. Today that is: script members that are not regular files (a symlinked `.INSTALL`), scripts for other interpreters (`#!/usr/bin/perl`, `#!/usr/bin/python3`, zsh), scripts that tree-sitter-bash cannot parse the way bash would (see "Parser differentials" below) or that exceed the analysis limits, and every `diff` (until the Phase 4B diff analyzer).
 
 ## Sandbox architecture
 
@@ -38,6 +41,7 @@ packguard (supervisor; may run as root; never parses artifact content)
  ├─ Worker A: ingestion                 fd 4: artifact (read-only)   fd 5: workspace (read-write)
  │    magic bytes → libarchive (ar/tar, in-process decompressors only)
  │    → real-time bomb guard → flat payload blobs + SHA-256 → PackageManifest
+ │    (modes, owners, decoded security.capability xattrs)
  │
  ├─ supervisor validates the manifest (bounds, invariants, digest binding)
  │
@@ -45,6 +49,8 @@ packguard (supervisor; may run as root; never parses artifact content)
       ← RulePack frame (validated rules; re-validated by the worker)
       container integrity analyzer
       AST script analyzer over manifest.script_entries (blobs re-hashed first)
+      ELF hardening analyzer over manifest.elf_candidates (blobs re-hashed first)
+      filesystem / capability / supply-chain analyzer over the manifest
       → WorkerFindings batches (≤ 4 MiB each) + per-script coverage records
       → supervisor re-validates (caps, digest binding, coverage) → coverage gate → scorer
 ```
@@ -136,6 +142,40 @@ Each script yields at most 64 findings per rule (a final note counts the omitted
 
 tree-sitter-bash does not parse every construct the way bash does. PackGuard verifies each tree before trusting it: missing or error nodes, line continuations, here-document delimiters and bodies, brace groups, variable names and command boundaries are checked against the source. A small set of repairs that bash treats identically (a space or `;` inserted where bash ends a command, `""` for a line continuation inside a word) is applied to a private copy and mapped back, so reported locations always refer to the original bytes. Anything the verifier cannot reconcile makes the script unanalysable, which trips the coverage gate (exit 2).
 
+## ELF analysis
+
+Worker B analyses every entry of `manifest.elf_candidates` after re-checking the blob's size and SHA-256. libelf (elfutils) parses each object with `elf_memory()` over a bounded buffer owned by an RAII handle: no file descriptors and no `mmap`. The analyzer's own bounded parser validates the ELF header, the program header table and the section header table geometry first, and libelf must agree with it on every field the rules use; any disagreement is reported as malformation (a parser differential), the same defence the script analyzer applies to tree-sitter. Objects larger than a quarter of the worker's `RLIMIT_AS` (at most 512 MiB) are analysed from a *condensed image*: the ELF header, program headers and the `PT_DYNAMIC`/`PT_NOTE` segments copied into a small buffer, so the program-header checks are identical and memory stays bounded.
+
+| Rule | Severity | Detects |
+|---|---|---|
+| `ELF-HARD-001` | medium (high if privileged) | executable stack (`PT_GNU_STACK` with `PF_X`, or no `PT_GNU_STACK` in a dynamic object, which glibc treats as executable), writable+executable `PT_LOAD` segments |
+| `ELF-HARD-002` | high (critical if privileged) | `DT_RPATH`/`DT_RUNPATH` entries that are empty (the working directory), relative, in `/tmp`, `/var/tmp`, `/dev/shm`, `/run/lock`, `/run/user`, `/home`, or `$ORIGIN/..` paths resolving there; a `PT_INTERP` loader in such a place |
+| `ELF-HARD-003` | low (medium if privileged) | no PIE (`ET_EXEC` userland executable), no `PT_GNU_RELRO` in a dynamic object, and, for privileged executables only, no `BIND_NOW` |
+| `ELF-PACK-001` | high | UPX markers (`UPX!` l_info after the program headers, the trailing PackHeader, `UPX0`/`UPX1` sections), a writable+executable segment with Shannon entropy > 7.4 bits/byte, or a high-entropy executable segment in a packer layout (`ET_DYN` without `PT_DYNAMIC`, or a decompression arena) |
+| `ELF-MALFORM-001` | high | truncated files, tables or segments beyond the end of the file, inconsistent headers (`e_phentsize`, `p_filesz > p_memsz`, unterminated `PT_INTERP`), duplicated `PT_DYNAMIC`/`PT_INTERP`, dynamic strings outside every segment, libelf/analyzer disagreement, and for Linux userland objects layouts the kernel rejects (page-incongruent `PT_LOAD`, odd alignment, more than 64 KiB of program headers) |
+
+*Privileged* means a setuid/setgid bit or a file capability on the member. The rules are calibrated so that distribution content stays quiet: hardening rules and the Linux loader's layout rules apply only to Linux userland objects (an interpreter, `DT_NEEDED`/`DT_SONAME`, a GNU ABI-tag or Go note; or `ELFOSABI_GNU` / GNU stack headers on the package's own architecture when the layout is one the kernel would load); kernel modules and object files, firmware and boot images (QEMU's OpenBIOS and SeaBIOS-hppa, OpenSBI, grub's `kernel.img`), separate debug info under `/usr/lib/debug` and objects for a foreign architecture are only checked for malformation; Go binaries are exempt from `ELF-HARD-003` (non-PIE static linking is the toolchain default); missing `BIND_NOW` (the Debian default) is only reported for privileged executables; unprivileged `ELF-HARD-003` findings carry `score_weight` 0.2, so they are listed but never move the verdict by count. A sweep over 4063 ELF objects of an Ubuntu 24.04 system (Rust and Go programs included) produced no medium or higher finding except one true positive (an empty `DT_RUNPATH` entry in `clang-query`), and 57 low `ELF-HARD-003` notes for genuinely non-PIE programs (Python, GCC drivers, Valgrind tools); 50 real Ubuntu packages, firmware packages included, raised no ELF finding above low.
+
+ELF findings are bound to the SHA-256 of the **binary member**, like script findings.
+
+## Filesystem, capabilities and supply chain
+
+| Rule | Severity | Detects |
+|---|---|---|
+| `FS-PERM-001` | high / critical | setuid/setgid regular files; critical when the ELF is weakly hardened, the file is group/world-writable, or it lives outside `bin`/`sbin`/`lib*`/`libexec`/`opt` trees or under a hidden directory |
+| `FS-PERM-002` | high | world-writable files; world-writable directories without the sticky bit |
+| `FS-PERM-003` | medium / high | executables and `/etc` entries owned by a non-root user (high for UIDs ≥ 1000) or by a group that is not a static system group (high when group-writable) |
+| `FS-PATH-001` | high / critical | files dropped into `/etc/ld.so.preload`, `/etc/sudoers*`, `/etc/apt/apt.conf.d/` (command hooks), `/etc/pacman.d/hooks/`, `/etc/cron*`, `/var/spool/cron`, `/etc/pam.d/`, `/root/.ssh/`, `/home/` |
+| `FS-CAP-001` | high / critical | file capabilities from `security.capability` pax records; critical for root-equivalent ones (`cap_sys_admin`, `cap_setuid`, `cap_setgid`, `cap_dac_override`, `cap_sys_ptrace`, `cap_sys_module`, `cap_chown`, `cap_fowner`, `cap_dac_read_search`, `cap_setpcap`, `cap_sys_rawio`, `cap_setfcap`, `cap_bpf`) |
+| `SUP-SRC-001` | medium / high | PKGBUILD `source=()` entries over plaintext http/ftp, from raw IP addresses or URL shorteners, or remote non-VCS files whose checksum is `SKIP` without a PGP signature (`.sig` + `validpgpkeys`) |
+| `SUP-META-001` | high | a package outside the family of `libc6`, `glibc`, `sudo`, `openssh-server`, `systemd`, `apt`, `pacman`, `dpkg` or `bash` that declares `Replaces`, `Provides` or `Conflicts` on it without an upper version bound (Debian `control`, `.PKGINFO`, PKGBUILD arrays including split `package_*()` functions) |
+
+The filesystem rules look at what is installed (a `.deb`'s `data.tar`, a `.pkg.tar.*` payload without its top-level metadata files), never at `.deb` control files or PKGBUILD build directories. Packages' own service files are expected: a cron job or APT hook whose name relates to the package, whose content runs a program the package ships, or that links into the package is not reported unless it downloads or pipes code into a shell; a PAM file is reported when it replaces a core stack (`common-*`, `system-auth`, `login`, `su`, `sudo`, `sshd`, …) from outside the owning packages or uses `pam_exec`, modules outside the system library directories or `auth sufficient pam_permit.so`; the owning families (`sudo*` for `/etc/sudoers`, cron implementations for `/etc/crontab`, the PAM and login packages for core PAM stacks) are exempt; static system groups (gid ≤ 100, e.g. `shadow` or `tty` on setgid helpers) are normal. Findings about regular files carry the member's SHA-256; findings about directories, links and package metadata carry the artifact's.
+
+### Output bounds
+
+Every analyzer has a fixed share of the worker's finding budget, checked at compile time against the IPC cap of 8192: container 5 × 256, scripts 4096, ELF 1024 (200 per rule), filesystem and supply chain 1024 (140 per rule). When a rule overflows, a more severe newcomer replaces the least severe kept finding, so the findings that decide the exit code are never dropped, and the last kept finding counts the omitted ones. The supervisor re-checks the per-category totals and the digest binding of every category: script and ELF findings must name their member and carry its digest, filesystem findings must name an installed entry, container findings must carry the artifact digest.
+
 ## Building
 
 Every dependency is an ordinary distribution package; nothing is downloaded at build time.
@@ -144,12 +184,12 @@ Every dependency is an ordinary distribution package; nothing is downloaded at b
 # Debian 12/13
 sudo apt install build-essential cmake ninja-build pkg-config \
     libssl-dev nlohmann-json3-dev libtomlplusplus-dev libcli11-dev catch2 \
-    libarchive-dev libseccomp-dev linux-libc-dev libtree-sitter-dev libpcre2-dev
+    libarchive-dev libseccomp-dev linux-libc-dev libtree-sitter-dev libpcre2-dev libelf-dev
 
 # Arch Linux
 sudo pacman -S --needed base-devel cmake ninja pkgconf \
     openssl nlohmann-json tomlplusplus cli11 catch2 \
-    libarchive libseccomp linux-api-headers tree-sitter pcre2 \
+    libarchive libseccomp linux-api-headers tree-sitter pcre2 libelf \
     tree-sitter-bash        # optional: otherwise the vendored grammar is built
 ```
 
@@ -207,6 +247,8 @@ cmake --build build-fuzz
 # script analyzer: first byte selects the kind (0 maintainer script, 1 .install, 2 PKGBUILD)
 ./build-fuzz/fuzz/fuzz_bash_ast           -max_total_time=600 -max_len=65536 script-seeds/
 ./build-fuzz/fuzz/fuzz_toml_rules         -max_total_time=300 rules/default/
+# ELF analyzer: first byte selects condensed mode, privilege, architecture, install path
+./build-fuzz/fuzz/fuzz_elf_analyzer       -max_total_time=600 -max_len=262144 elf-seeds/
 ```
 
 ## Usage
@@ -252,7 +294,7 @@ reason       = "Reviewed by secops (TICKET-1234)."
 
 An entry suppresses a finding only if **both** `rule_id` and the full `sha256` match. Rebuilding or tampering with the artifact changes its hash, so the exception stops applying automatically. Suppressed findings are never deleted: every report lists them with their reason.
 
-Script findings (`AST-*` and custom rules) are bound to the SHA-256 of the script member they were found in, which every report prints (`sha256` in the terminal report, `artifact_sha256` in JSON). Pin that digest, not the package's:
+Script findings (`AST-*` and custom rules), ELF findings (`ELF-*`) and filesystem findings about regular files (`FS-*`) are bound to the SHA-256 of the member they were found in, which every report prints (`sha256` in the terminal report, `artifact_sha256` in JSON). Pin that digest, not the package's:
 
 ```toml
 [[allowlist]]
@@ -276,9 +318,11 @@ include/packguard/rules/         Policy model, TOML loaders (policy, script rule
                                  bounded PCRE2 regex, allowlist, scorer
 include/packguard/sandbox/       Privilege drop, IPC, rlimits, namespaces, Landlock, seccomp,
                                  worker manager, sandboxed analysis backend
-include/packguard/ingestion/     Magic bytes, PackageManifest, libarchive readers, bomb guard
+include/packguard/ingestion/     Magic bytes, PackageManifest, libarchive readers, bomb guard,
+                                 file capability decoding
 include/packguard/analyzers/     Container integrity analyzer; Bash AST wrapper, script model,
-                                 text scanning, AST script analyzer
+                                 text scanning, AST script analyzer; ELF hardening analyzer;
+                                 filesystem/capability/supply-chain analyzer; finding budget
 include/packguard/reporting/     Terminal / JSON / SARIF reporters, sanitiser
 include/packguard/orchestrator/  Scan pipeline, hook input parsing
 src/                             Implementations, CLI (src/cli), main
@@ -289,10 +333,11 @@ schema/                          JSON report schema
 tests/unit, tests/cli            Catch2 unit tests and exact-exit-code CLI tests
 tests/integration                Real sandboxed workers, backend over the corpus, pipeline
 tests/corpus                     Reproducible synthetic adversarial corpus (libarchive writer)
-tests/tools/script_probe.cpp     Unsandboxed developer tool for false-positive sweeps (not installed)
+tests/tools/script_probe.cpp     Unsandboxed developer tools for false-positive sweeps (not installed)
+tests/tools/elf_probe.cpp
 fuzz/, tests/fuzz/               libFuzzer harnesses
 ```
 
 ## License
 
-PackGuard is free software, licensed under the GNU General Public License, version 3 or (at your option) any later version. See [`COPYING`](COPYING). Its dependencies are OpenSSL 3 (Apache-2.0), nlohmann/json (MIT), toml++ (MIT), CLI11 (BSD-3-Clause), libarchive (BSD-2-Clause), libseccomp (LGPL-2.1-or-later), tree-sitter and tree-sitter-bash (MIT), PCRE2 (BSD-3-Clause) and Catch2 (BSL-1.0, tests only), all GPL-3.0-compatible.
+PackGuard is free software, licensed under the GNU General Public License, version 3 or (at your option) any later version. See [`COPYING`](COPYING). Its dependencies are OpenSSL 3 (Apache-2.0), nlohmann/json (MIT), toml++ (MIT), CLI11 (BSD-3-Clause), libarchive (BSD-2-Clause), libseccomp (LGPL-2.1-or-later), tree-sitter and tree-sitter-bash (MIT), PCRE2 (BSD-3-Clause), libelf from elfutils (GPL-2.0-or-later or LGPL-3.0-or-later) and Catch2 (BSL-1.0, tests only), all GPL-3.0-compatible.

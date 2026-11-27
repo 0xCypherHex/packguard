@@ -30,6 +30,9 @@ constexpr std::size_t kMaxLiterals = 500'000;
 constexpr std::size_t kMaxAssignedNames = 500'000;
 constexpr std::string_view kAnyName = "*";
 constexpr std::size_t kMaxBraceWords = 64;
+// Elements recorded per array assignment (the joined value is unbounded by
+// count, only by the word size limit).
+constexpr std::size_t kMaxArrayElements = 4096;
 constexpr std::size_t kMaxFileOps = 200'000;
 
 using Env = std::map<std::string, std::optional<std::string>>;
@@ -1561,6 +1564,8 @@ class Builder {
     a.context = ctx_;
     a.offset = start(node);
     a.origin = origin_;
+    a.append = append;
+    a.function = function_;
     const std::string saved_target = assign_target_;
     assign_target_ = a.name;
     if (value.has_value() && kind(*value) == NodeKind::Array) {
@@ -1575,6 +1580,22 @@ class Builder {
             joined.push_back(' ');
           }
           joined += w.text;
+          if (a.elements.size() >= kMaxArrayElements) {
+            continue;
+          }
+          std::optional<std::vector<std::string>> expanded;
+          if (has_unquoted_brace(text(c.node))) {
+            expanded = brace_expand(w.text, kMaxBraceWords);
+          }
+          if (expanded.has_value() && !expanded->empty()) {
+            for (std::string& e : *expanded) {
+              Word x = w;
+              x.text = std::move(e);
+              a.elements.push_back(std::move(x));
+            }
+          } else {
+            a.elements.push_back(w);
+          }
         }
       }
       a.value.text = joined;
@@ -1894,6 +1915,37 @@ class Builder {
   }
 
   // An unquoted word whose source has a brace group bash would expand.
+  // True when the raw text has a brace group outside quotes and escapes
+  // ("$url/x.tar.gz"{,.sig}), which bash expands inside array assignments.
+  static bool has_unquoted_brace(std::string_view raw) noexcept {
+    bool single = false;
+    bool dbl = false;
+    bool open = false;
+    bool sep = false;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+      const char c = raw[i];
+      if (c == '\\' && !single) {
+        ++i;
+        continue;
+      }
+      if (c == '\'' && !dbl) {
+        single = !single;
+      } else if (c == '"' && !single) {
+        dbl = !dbl;
+      } else if (!single && !dbl) {
+        if (c == '{' && (i == 0 || raw[i - 1] != '$')) {
+          open = true;
+          sep = false;
+        } else if (open && (c == ',' || (c == '.' && i + 1 < raw.size() && raw[i + 1] == '.'))) {
+          sep = true;
+        } else if (open && c == '}' && sep) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   bool brace_candidate(TSNode node) const {
     const NodeKind k = kind(node);
     if (k != NodeKind::Word && k != NodeKind::Concatenation && k != NodeKind::BraceExpression) {

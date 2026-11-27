@@ -24,6 +24,7 @@
 
 #include <packguard/core/result.hpp>
 #include <packguard/core/sha256.hpp>
+#include <packguard/ingestion/file_capability.hpp>
 
 namespace packguard::ingestion {
 
@@ -97,6 +98,9 @@ struct ManifestEntry {
   ContentKind content{ContentKind::NotApplicable};
   std::optional<Sha256Digest> sha256;  // Regular only
   bool has_blob{false};                // Regular only: payload stored as blob_name(index)
+  // Regular and Hardlink only: decoded "security.capability" extended
+  // attribute from the member's pax header (Phase 4A, see file_capability.hpp).
+  std::optional<FileCapability> capability;
 
   friend bool operator==(const ManifestEntry&, const ManifestEntry&) = default;
 };

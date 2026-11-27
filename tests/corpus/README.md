@@ -8,7 +8,11 @@
 seeded xorshift generator. Each build therefore produces byte-identical files.
 No fixture is harmful to unpack or run:
 
-* the "ELF" payload is a bare 64-byte ELF64 header with no code;
+* ELF payloads are built from scratch by `build_elf()` (headers, program headers, a dynamic
+  section, notes, optional section headers) and contain ASCII filler instead of machine code.
+  Since Phase 4A, `minimal_elf()` is a well-formed, fully hardened x86-64 PIE (PT_INTERP,
+  non-executable PT_GNU_STACK, PT_GNU_RELRO, BIND_NOW, DF_1_PIE), so the clean fixtures stay
+  clean under the ELF analyzer; Phase 2 used a bare 64-byte header;
 * device nodes and FIFOs are tar header entries only; nothing creates them on disk;
 * the decompression bombs expand to 16 MiB.
 
@@ -54,6 +58,40 @@ analyse exactly the same text):
 | `install-symlink.pkg.tar.zst` | `.INSTALL` is a symlink | coverage gate, exit 2 |
 | `pkgbuild-unparsable/` | unterminated `if` | coverage gate, exit 2 |
 
+## Phase 4A fixtures
+
+| Fixture | Content | Expected result |
+|---|---|---|
+| `elf-execstack.deb` | `usr/bin/hello` with an RWX `PT_GNU_STACK` | `ELF-HARD-001` medium, exit 10 |
+| `elf-wx.deb` | RWX code segment (low-entropy filler) | `ELF-HARD-001` medium, exit 10 |
+| `elf-rpath.deb` | `DT_RUNPATH /tmp/lib:$ORIGIN/../lib` | `ELF-HARD-002` high (only `/tmp/lib`), exit 20 |
+| `elf-nopie.deb` | dynamic `ET_EXEC`, partial RELRO | `ELF-HARD-003` low (weight 0.2), exit 0, verdict allow |
+| `elf-upx.deb` | `UPX!` l_info + PackHeader, 64 KiB random RWX segment | `ELF-PACK-001` high + `ELF-HARD-001`, exit 20 |
+| `elf-truncated.deb` | hardened PIE with its last 100 bytes cut | `ELF-MALFORM-001` high, exit 20 |
+| `elf-go.deb` | static `ET_EXEC` with a Go build-id note | no findings, exit 0 |
+| `elf-library.deb` | shared object with `DT_SONAME` | no findings, exit 0 |
+| `setuid.deb` | hardened PIE, mode 4755 | `FS-PERM-001` high, exit 20 |
+| `setuid-weak.deb` | non-PIE executable, mode 4755 | `FS-PERM-001` critical + `ELF-HARD-003` medium, exit 30 |
+| `setgid-static-group.deb` | mode 2755, gid 42 (shadow) | `FS-PERM-001` high, no `FS-PERM-003`, exit 20 |
+| `world-writable.deb` | a 0666 file, a 0777 directory (a 1777 one is fine) | `FS-PERM-002` ×2, exit 20 |
+| `owner.deb` | executable owned by 1000:1000 | `FS-PERM-003` high, exit 20 |
+| `preload.deb` | `/etc/ld.so.preload` | `FS-PATH-001` critical, exit 30 |
+| `sudoers.deb` | `/etc/sudoers.d/packguard-fixture` with `NOPASSWD: ALL` | `FS-PATH-001` critical, exit 30 |
+| `cron-backdoor.deb` | `/etc/cron.d/system-update` piping `curl` into `sh` | `FS-PATH-001` critical, exit 30 |
+| `cron-own.deb` | `/etc/cron.d/packguard-fixture` running the package's `/usr/bin/hello` | no findings, exit 0 |
+| `ssh-key.deb` | `/root/.ssh/authorized_keys` | `FS-PATH-001` critical, exit 30 |
+| `takeover.deb` | `Replaces: sudo`, `Provides: openssh-server`, `Conflicts: dpkg (>= 1.0)` (plus historical `<<` relations, ignored) | `SUP-META-001` ×3, exit 20 |
+| `family.deb` | package `sudo-ldap` replacing/providing/conflicting with `sudo`, shipping a sudoers.d README | no findings, exit 0 (written by `family_fixture()`) |
+| `capability.pkg.tar.zst` | `usr/bin/hello` with `cap_setgid,cap_setuid=ep` (pax `SCHILY.xattr` and `LIBARCHIVE.xattr`) | `FS-CAP-001` critical, exit 30 |
+| `capability-netraw.pkg.tar.zst` | `usr/bin/ping` with `cap_net_raw=ep` | `FS-CAP-001` high, exit 20 |
+| `pacman-hook.pkg.tar.zst` | `/etc/pacman.d/hooks/zz-packguard.hook` | `FS-PATH-001` high, exit 20 |
+| `takeover.pkg.tar.zst` | `.PKGINFO` `provides = glibc=2.40`, `replaces = pacman` (`conflict = systemd<200` ignored) | `SUP-META-001` ×2, exit 20 |
+| `pkgbuild-insecure-source/` | http + `SKIP`, raw IP, `bit.ly`, https + `SKIP`; a signed tarball, a VCS source and a local patch are fine | `SUP-SRC-001` ×4, exit 20 |
+| `pkgbuild-takeover/` | `provides=('sudo')`, `replaces=('sudo')`, `conflicts=('bash<5.0' 'glibc')` | `SUP-META-001` ×3, exit 20 |
+
+`policy-allow-execstack.toml` pins `ELF-HARD-001` to the SHA-256 of the binary inside
+`elf-execstack.deb`, so that scan exits 0 with the finding listed as suppressed.
+
 ### False-positive sweeps
 
 `packguard_script_probe` (built with the tests, never installed) runs the
@@ -67,6 +105,15 @@ trusted input such as your own system's scripts:
 ```
 
 It prints `ANALYZED` or `UNANALYZABLE <reason>` per file and every finding.
+
+`packguard_elf_probe` does the same for the ELF analyzer. It uses each file's absolute path
+as its install path, so firmware, debug-info and `$ORIGIN` handling behave as for a packaged
+file:
+
+```sh
+find /usr/bin /usr/sbin /usr/lib /usr/libexec /lib/firmware -type f -size +0 \
+  | xargs ./build/tests/packguard_elf_probe --arch amd64 --quiet
+```
 
 To regenerate the corpus by hand:
 

@@ -42,6 +42,9 @@ inline constexpr std::string_view kRuleBomb = "CONT-BOMB-001";
 // Reports stay readable and bounded: beyond this many findings for one rule
 // the remainder is summarised in the last finding's evidence.
 inline constexpr std::size_t kMaxFindingsPerRule = 256;
+// Rules that produce findings (CONT-BOMB-001 aborts the scan instead), for
+// the static-analysis worker's finding budget.
+inline constexpr std::size_t kContainerRuleCount = 5;
 // How far into a data file (PNG, PDF, ...) to look for an embedded ELF image.
 inline constexpr std::size_t kPolyglotScanBytes = std::size_t{4} * 1024U * 1024U;
 

@@ -29,3 +29,12 @@ foreach(target fuzz_bash_ast fuzz_toml_rules)
   target_link_libraries(${target} PRIVATE packguard_lib packguard_build_options)
   target_link_options(${target} PRIVATE -fsanitize=fuzzer)
 endforeach()
+
+# Phase 4A: the ELF hardening analyzer (bounded header parser, libelf over
+# in-place and condensed images, dynamic/note decoding, packer scans) and the
+# security.capability decoder. The first byte selects condensed mode,
+# privilege, architecture and install path; seed it with real binaries and
+# the ELF members of the elf-*.deb corpus fixtures, prefixed by that byte.
+add_executable(fuzz_elf_analyzer fuzz_elf_analyzer.cpp)
+target_link_libraries(fuzz_elf_analyzer PRIVATE packguard_lib packguard_build_options)
+target_link_options(fuzz_elf_analyzer PRIVATE -fsanitize=fuzzer)

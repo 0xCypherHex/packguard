@@ -141,6 +141,9 @@ inline constexpr std::size_t kMaxRuleSourceBytes = 1024;
 // Rule identifiers implemented in C++ by the AST analyzer. Declarative rules
 // may not reuse them, so an allowlist entry always names one rule.
 [[nodiscard]] std::span<const std::string_view> builtin_script_rule_ids() noexcept;
+// Rule identifiers of the container, ELF, filesystem and supply-chain
+// analyzers; reserved in the same way.
+[[nodiscard]] std::span<const std::string_view> builtin_analyzer_rule_ids() noexcept;
 
 // Structural validation of one rule: identifier grammar, enumerations,
 // bounds, a complete matcher, and regular expressions that compile within
@@ -148,7 +151,8 @@ inline constexpr std::size_t kMaxRuleSourceBytes = 1024;
 [[nodiscard]] Result<void> validate_rule(const ScriptRule& rule);
 
 // validate_rule for every rule, plus the pack-wide bounds and unique
-// identifiers (also distinct from builtin_script_rule_ids()).
+// identifiers (also distinct from builtin_script_rule_ids() and
+// builtin_analyzer_rule_ids()).
 [[nodiscard]] Result<void> validate_rule_pack(const RulePack& pack);
 
 }  // namespace packguard::rules

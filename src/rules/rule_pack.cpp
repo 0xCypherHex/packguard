@@ -19,6 +19,16 @@ constexpr std::array<std::string_view, 7> kBuiltinIds = {
     "AST-OBF-004", "AST-NET-001", "AST-PERSIST-007",
 };
 
+// Rules of the non-script analyzers (container, ELF, filesystem, supply
+// chain). An allowlist entry names exactly one rule, so declarative rules may
+// not reuse these identifiers either.
+constexpr std::array<std::string_view, 18> kAnalyzerIds = {
+    "CONT-ZIPSLIP-001", "CONT-SHADOW-001", "CONT-DEV-001", "CONT-POLYGLOT-001", "CONT-MAGIC-001",
+    "CONT-BOMB-001",    "ELF-HARD-001",    "ELF-HARD-002", "ELF-HARD-003",      "ELF-PACK-001",
+    "ELF-MALFORM-001",  "FS-PERM-001",     "FS-PERM-002",  "FS-PERM-003",       "FS-PATH-001",
+    "FS-CAP-001",       "SUP-SRC-001",     "SUP-META-001",
+};
+
 constexpr std::array<std::pair<ScriptScope, std::string_view>, 3> kScopes{{
     {ScriptScope::DebianMaintainer, "debian_maintainer"},
     {ScriptScope::ArchPkgbuild, "arch_pkgbuild"},
@@ -192,6 +202,10 @@ std::span<const std::string_view> builtin_script_rule_ids() noexcept {
   return kBuiltinIds;
 }
 
+std::span<const std::string_view> builtin_analyzer_rule_ids() noexcept {
+  return kAnalyzerIds;
+}
+
 Result<void> validate_rule(const ScriptRule& rule) {
   if (!is_valid_rule_id(rule.id)) {
     return invalid(rule,
@@ -325,7 +339,9 @@ Result<void> validate_rule_pack(const RulePack& pack) {
       return r;
     }
     const auto builtins = builtin_script_rule_ids();
-    if (std::find(builtins.begin(), builtins.end(), rule.id) != builtins.end()) {
+    const auto analyzers = builtin_analyzer_rule_ids();
+    if (std::find(builtins.begin(), builtins.end(), rule.id) != builtins.end() ||
+        std::find(analyzers.begin(), analyzers.end(), rule.id) != analyzers.end()) {
       return invalid(rule, "the identifier is reserved for a built-in analyzer rule");
     }
     if (!ids.insert(rule.id).second) {

@@ -50,12 +50,18 @@ add_executable(
   unit/test_text_scan.cpp
   unit/test_shell_model.cpp
   unit/test_ast_analyzer.cpp
-  unit/test_rule_pack.cpp)
+  unit/test_rule_pack.cpp
+  # Phase 4A: ELF, filesystem, capability and supply-chain analyzers
+  unit/test_elf_analyzer.cpp
+  unit/test_fs_analyzer.cpp
+  unit/test_phase4_plumbing.cpp
+  # Exit-code normalisation: a failure is never reported as CTest's skip code 4.
+  unit/catch_main.cpp)
 
 target_compile_definitions(packguard_unit_tests
                            PRIVATE PACKGUARD_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-target_link_libraries(packguard_unit_tests PRIVATE packguard_lib packguard_corpus
-                                                   Catch2::Catch2WithMain packguard_build_options)
+target_link_libraries(packguard_unit_tests PRIVATE packguard_lib packguard_corpus Catch2::Catch2
+                                                   packguard_build_options)
 
 catch_discover_tests(
   packguard_unit_tests
@@ -70,6 +76,10 @@ catch_discover_tests(
 # tests/corpus/README.md).
 add_executable(packguard_script_probe tools/script_probe.cpp)
 target_link_libraries(packguard_script_probe PRIVATE packguard_lib packguard_build_options)
+# Phase 4A: the same for the ELF hardening analyzer (false-positive sweeps
+# over a trusted system's binaries).
+add_executable(packguard_elf_probe tools/elf_probe.cpp)
+target_link_libraries(packguard_elf_probe PRIVATE packguard_lib packguard_build_options)
 
 # ---------------------------------------------------------------------------
 # Integration tests: real sandboxed workers (fork, namespaces, Landlock,
@@ -79,10 +89,11 @@ add_executable(
   packguard_integration_tests
   integration/test_isolation_primitives.cpp
   integration/test_worker_manager.cpp
-  integration/test_backend.cpp)
+  integration/test_backend.cpp
+  unit/catch_main.cpp)
 target_include_directories(packguard_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unit")
 target_link_libraries(packguard_integration_tests PRIVATE packguard_lib packguard_corpus
-                                                          Catch2::Catch2WithMain packguard_build_options)
+                                                          Catch2::Catch2 packguard_build_options)
 catch_discover_tests(
   packguard_integration_tests
   TEST_PREFIX "integration."
@@ -308,6 +319,55 @@ packguard_corpus_test(rules_dir_invalid 1 postinst.deb
                       EXTRA --rules-dir "${PG_RULES}/invalid" STDERR_REGEX "policy_invalid_value")
 packguard_corpus_test(rules_dir_pkgbuild_invalid 1 pkgbuild-benign CMD scan-pkgbuild
                       EXTRA --rules-dir "${PG_RULES}/unknown_key" STDERR_REGEX "policy_unknown_key")
+
+# --- Phase 4A: ELF hardening, file modes, capabilities, supply chain ---------
+packguard_corpus_test(elf_execstack 10 elf-execstack.deb STDOUT_REGEX "ELF-HARD-001")
+packguard_corpus_test(elf_wx 10 elf-wx.deb STDOUT_REGEX "writable and executable")
+packguard_corpus_test(elf_rpath 20 elf-rpath.deb STDOUT_REGEX "ELF-HARD-002")
+packguard_corpus_test(elf_nopie 0 elf-nopie.deb STDOUT_REGEX "\\[LOW\\] ELF-HARD-003")
+packguard_corpus_test(elf_upx 20 elf-upx.deb STDOUT_REGEX "ELF-PACK-001")
+packguard_corpus_test(elf_truncated 20 elf-truncated.deb STDOUT_REGEX "ELF-MALFORM-001")
+packguard_corpus_test(elf_go 0 elf-go.deb STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(elf_library 0 elf-library.deb STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(fs_setuid 20 setuid.deb STDOUT_REGEX "FS-PERM-001")
+packguard_corpus_test(fs_setuid_weak 30 setuid-weak.deb STDOUT_REGEX "weakly hardened ELF")
+packguard_corpus_test(fs_setgid_static_group 20 setgid-static-group.deb
+                      STDOUT_REGEX "setgid gid 42")
+packguard_corpus_test(fs_world_writable 20 world-writable.deb STDOUT_REGEX "FS-PERM-002")
+packguard_corpus_test(fs_owner 20 owner.deb STDOUT_REGEX "FS-PERM-003")
+packguard_corpus_test(fs_preload 30 preload.deb STDOUT_REGEX "FS-PATH-001")
+packguard_corpus_test(fs_sudoers 30 sudoers.deb STDOUT_REGEX "sudo rules")
+packguard_corpus_test(fs_cron_backdoor 30 cron-backdoor.deb STDOUT_REGEX "downloads or pipes code")
+packguard_corpus_test(fs_cron_own 0 cron-own.deb STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(fs_ssh_key 30 ssh-key.deb STDOUT_REGEX "root's SSH")
+packguard_corpus_test(fs_capability 30 capability.pkg.tar.zst
+                      STDOUT_REGEX "cap_setgid,cap_setuid=ep")
+packguard_corpus_test(fs_capability_netraw 20 capability-netraw.pkg.tar.zst
+                      STDOUT_REGEX "FS-CAP-001")
+packguard_corpus_test(fs_pacman_hook 20 pacman-hook.pkg.tar.zst STDOUT_REGEX "pacman hook")
+packguard_corpus_test(sup_meta_deb 20 takeover.deb STDOUT_REGEX "SUP-META-001")
+packguard_corpus_test(sup_meta_arch 20 takeover.pkg.tar.zst STDOUT_REGEX "Replaces: pacman")
+packguard_corpus_test(sup_meta_family 0 family.deb STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(sup_src_pkgbuild 20 pkgbuild-insecure-source CMD scan-pkgbuild
+                      STDOUT_REGEX "SUP-SRC-001")
+packguard_corpus_test(sup_meta_pkgbuild 20 pkgbuild-takeover CMD scan-pkgbuild
+                      STDOUT_REGEX "SUP-META-001")
+packguard_corpus_test(phase4_json 20 elf-rpath.deb EXTRA --format json
+                      STDOUT_REGEX "\"category\": \"elf\"")
+packguard_corpus_test(phase4_sarif 30 capability.pkg.tar.zst EXTRA --format sarif
+                      STDOUT_REGEX "\"ruleId\": \"FS-CAP-001\"")
+packguard_corpus_test(phase4_strict 20 setuid.deb EXTRA --profile strict
+                      STDOUT_REGEX "VERDICT: BLOCK")
+# ELF findings are allow-listed by the SHA-256 of the binary member.
+packguard_cli_test(corpus.elf_allowlisted_member 0 STDOUT_REGEX "ELF-HARD-001"
+                   ARGS scan --non-interactive --policy "${PG_CORPUS}/policy-allow-execstack.toml"
+                        "${PG_CORPUS}/elf-execstack.deb")
+set_tests_properties("cli.corpus.elf_allowlisted_member" PROPERTIES REQUIRED_FILES
+                                                                  "${PG_CORPUS}/.stamp")
+packguard_cli_test(verify_rules_analyzer_ids 0 STDOUT_REGEX "analyzer rules .*FS-CAP-001"
+                   ARGS verify-rules)
+packguard_cli_test(verify_rules_analyzer_id_reused 1 STDERR_REGEX "ELF-HARD-001"
+                   ARGS verify-rules --rules-dir "${PG_RULES}/analyzer_id")
 
 # --- Phase 3: the vendored grammar must stay byte-identical to upstream -----
 add_test(NAME cli.vendored_grammar_integrity

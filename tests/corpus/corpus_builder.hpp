@@ -4,12 +4,13 @@
 // Reproducible builder for the synthetic adversarial corpus. Archives are
 // produced in memory with libarchive's *write* API, with fixed timestamps,
 // owners and pseudo-random data, so every build yields byte-identical
-// fixtures. Nothing here is executable: the "ELF" payload is a bare 64-byte
-// ELF identification header without code, and device nodes are archive
-// entries only (no device is ever created on disk).
+// fixtures. Nothing here is executable: ELF payloads are built from scratch
+// and contain no machine code, and device nodes are archive entries only (no
+// device is ever created on disk).
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,6 +35,11 @@ struct Member {
   unsigned mode{0644};
   unsigned major{0};
   unsigned minor{0};
+  // Phase 4A: numeric owner (uname/gname are left empty when non-zero) and
+  // extended attributes written as pax SCHILY.xattr / LIBARCHIVE.xattr records.
+  unsigned uid{0};
+  unsigned gid{0};
+  std::vector<std::pair<std::string, std::string>> xattrs;
 };
 
 enum class Codec : std::uint8_t { None, Gzip, Xz, Zstd, Bzip2 };
@@ -66,8 +72,49 @@ struct DebSpec {
                                        const std::string& arch = "amd64");
 [[nodiscard]] std::string pkginfo(const std::string& name, const std::string& version = "1.0-1",
                                   const std::string& arch = "x86_64");
-// 64-byte ELF64 little-endian identification + header, no program content.
+// --- Phase 4A: programmatic ELF objects --------------------------------------
+// Every object is built from scratch, byte for byte: headers, program
+// headers, a dynamic section, notes and (optionally) section headers. The
+// "code" segment holds ASCII filler, never machine code, so no fixture can
+// run. Virtual addresses are file offsets plus `base`.
+struct ElfSpec {
+  bool is64{true};
+  bool big_endian{false};
+  std::uint16_t type{3};      // ET_DYN (2 = ET_EXEC, 1 = ET_REL)
+  std::uint16_t machine{62};  // EM_X86_64
+  std::uint8_t osabi{0};
+  std::string interp{"/lib64/ld-linux-x86-64.so.2"};  // empty: no PT_INTERP
+  bool dynamic{true};                                 // PT_DYNAMIC (+ its RW PT_LOAD)
+  bool gnu_stack{true};                               // PT_GNU_STACK present
+  bool exec_stack{false};                             // ... with PF_X
+  bool relro{true};                                   // PT_GNU_RELRO over the dynamic section
+  bool bind_now{true};                                // DT_FLAGS DF_BIND_NOW + DT_FLAGS_1 DF_1_NOW
+  bool pie_flag{true};                      // DT_FLAGS_1 DF_1_PIE (ET_DYN with PT_INTERP only)
+  bool wx_text{false};                      // the code segment is RWX instead of R-X
+  std::string text{std::string(256, 'P')};  // contents of the code segment
+  std::vector<std::string> needed{"libc.so.6"};
+  std::string soname;                      // DT_SONAME when non-empty
+  std::vector<std::string> rpath;          // one DT_RPATH per string
+  std::vector<std::string> runpath;        // one DT_RUNPATH per string
+  bool gnu_abi_note{false};                // NT_GNU_ABI_TAG note
+  bool go_note{false};                     // Go build-id note ("Go", type 4)
+  std::vector<std::string> section_names;  // non-empty: emit a section header table
+  std::string after_phdrs;  // raw bytes right after the program header table (UPX l_info)
+  std::string trailer;      // raw bytes appended at the end (UPX PackHeader)
+  std::uint64_t base{0};    // added to every virtual address (0x400000 for a classic ET_EXEC)
+};
+
+[[nodiscard]] std::string build_elf(const ElfSpec& spec);
+
+// A well-formed, fully hardened ELF64 x86-64 PIE (build_elf(ElfSpec{})):
+// PT_INTERP, PT_GNU_STACK (RW), PT_GNU_RELRO, BIND_NOW, DF_1_PIE. It has no
+// machine code. Phase 2 used a bare 64-byte header; Phase 4A analyses ELF
+// files, so the clean fixtures need a clean ELF.
 [[nodiscard]] std::string minimal_elf();
+
+// A security.capability xattr value (struct vfs_cap_data, little-endian).
+[[nodiscard]] std::string capability_xattr(std::uint64_t permitted, bool effective,
+                                           unsigned revision = 2, std::uint32_t rootid = 0);
 // Deterministic incompressible bytes (xorshift64*).
 [[nodiscard]] std::string pseudo_random(std::size_t size, std::uint64_t seed);
 
@@ -92,9 +139,30 @@ namespace scripts {
 [[nodiscard]] std::string benign_pkgbuild();      // sha256sums/b2sums, build()/package()
 [[nodiscard]] std::string curl_pkgbuild();        // hidden curl inside build()
 [[nodiscard]] std::string unparsable_pkgbuild();  // unterminated if: coverage gate
+// Phase 4A supply chain.
+[[nodiscard]] std::string insecure_source_pkgbuild();  // http + raw IP + shortener + SKIP
+[[nodiscard]] std::string takeover_pkgbuild();         // provides/replaces sudo, conflicts bash
 }  // namespace scripts
 
-// The standard adversarial corpus (see tests/corpus/README.md).
+// Phase 4A fixture payloads (shared by unit tests and the corpus).
+namespace elf_fixtures {
+[[nodiscard]] std::string exec_stack();      // PT_GNU_STACK RWX
+[[nodiscard]] std::string wx_segment();      // RWX PT_LOAD
+[[nodiscard]] std::string tmp_runpath();     // DT_RUNPATH /tmp/lib:$ORIGIN/../lib
+[[nodiscard]] std::string no_pie();          // ET_EXEC dynamic executable, partial RELRO
+[[nodiscard]] std::string upx_packed();      // UPX! markers + high-entropy RWX segment
+[[nodiscard]] std::string truncated();       // PT_LOAD beyond the end of the file
+[[nodiscard]] std::string go_static();       // static ET_EXEC with a Go build-id note
+[[nodiscard]] std::string shared_library();  // ET_DYN with DT_SONAME, no PT_INTERP
+}  // namespace elf_fixtures
+
+// The standard adversarial corpus (see tests/corpus/README.md). Every
+// fixture's package is named packguard-fixture.
 [[nodiscard]] std::vector<Fixture> standard_corpus();
+
+// Phase 4A calibration fixture "family.deb": package sudo-ldap, which
+// legitimately replaces/provides/conflicts with sudo and ships a sudoers.d
+// README (no findings expected).
+[[nodiscard]] Fixture family_fixture();
 
 }  // namespace packguard::corpus

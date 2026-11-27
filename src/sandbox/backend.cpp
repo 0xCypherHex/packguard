@@ -11,6 +11,8 @@
 
 #include <packguard/analyzers/ast_analyzer.hpp>
 #include <packguard/analyzers/container_analyzer.hpp>
+#include <packguard/analyzers/elf_analyzer.hpp>
+#include <packguard/analyzers/fs_analyzer.hpp>
 #include <packguard/core/file_io.hpp>
 #include <packguard/rules/scorer.hpp>
 #include <packguard/rules/toml_rule_loader.hpp>
@@ -225,22 +227,56 @@ Result<void> validate_worker_findings(const std::vector<Finding>& findings,
       findings.size() > rules::kMaxFindingsPerArtifact) {
     return fail(ErrorCode::InternalProtocol, "analysis worker returned too many findings");
   }
+  using Bindings = std::map<std::string, std::set<Sha256Digest>>;
+  const auto path_of = [](const ingestion::ManifestEntry& e) {
+    return ingestion::display_path(e).substr(0, kMaxArtifactPathLength);
+  };
   std::set<Sha256Digest> member_digests;
+  // Script findings must name the script entry whose digest they carry.
+  Bindings script_digests;
+  // ELF findings must name an elf_candidates entry and carry its digest.
+  Bindings elf_digests;
+  // Filesystem findings name an installed entry: a regular file's own digest,
+  // the artifact digest for directories and links.
+  Bindings fs_digests;
+  // Supply-chain findings name a metadata file or the PKGBUILD: its digest
+  // (SUP-SRC-001) or the artifact digest (SUP-META-001).
+  Bindings supply_digests;
   for (const auto& e : manifest.entries) {
     if (e.sha256.has_value()) {
       member_digests.insert(*e.sha256);
     }
+    if (analyzers::is_installed_payload(e)) {
+      fs_digests[path_of(e)].insert(
+          e.type == ingestion::EntryType::Regular && e.sha256.has_value() ? *e.sha256 : artifact);
+    }
   }
-  // Script findings must name the script entry whose digest they carry.
-  std::map<std::string, std::set<Sha256Digest>> script_digests;
   for (const std::uint32_t index : manifest.script_entries) {
     const ingestion::ManifestEntry& e = manifest.entries[index];
     if (analyzers::script_kind_of(e).has_value()) {
-      script_digests[ingestion::display_path(e).substr(0, kMaxArtifactPathLength)].insert(
-          *e.sha256);
+      script_digests[path_of(e)].insert(*e.sha256);
+      supply_digests[path_of(e)].insert(*e.sha256);
+      supply_digests[path_of(e)].insert(artifact);
     }
   }
+  for (const std::uint32_t index : manifest.metadata_files) {
+    const ingestion::ManifestEntry& e = manifest.entries[index];
+    supply_digests[path_of(e)].insert(artifact);
+    if (e.sha256.has_value()) {
+      supply_digests[path_of(e)].insert(*e.sha256);
+    }
+  }
+  for (const std::uint32_t index : manifest.elf_candidates) {
+    const ingestion::ManifestEntry& e = manifest.entries[index];
+    elf_digests[path_of(e)].insert(*e.sha256);
+  }
+  const auto bound = [](const Bindings& bindings, const Finding& f) {
+    const auto it = bindings.find(f.artifact_path);
+    return it != bindings.end() && it->second.count(f.artifact_sha256) != 0;
+  };
   std::map<std::string_view, std::size_t> per_rule;
+  std::size_t elf_total = 0;
+  std::size_t fs_total = 0;
   for (const Finding& f : findings) {
     if (auto r = validate_finding(f); !r) {
       return r;
@@ -249,14 +285,45 @@ Result<void> validate_worker_findings(const std::vector<Finding>& findings,
       return fail(ErrorCode::InternalProtocol,
                   "analysis worker exceeded the per-rule finding cap for " + f.rule_id);
     }
-    if (f.category == Category::Script) {
-      const auto it = script_digests.find(f.artifact_path);
-      if (it == script_digests.end() || it->second.count(f.artifact_sha256) == 0) {
-        return fail(ErrorCode::InternalProtocol,
-                    "analysis worker bound a script finding to something other than the digest "
-                    "of the script it names");
-      }
-      continue;
+    switch (f.category) {
+      case Category::Script:
+        if (!bound(script_digests, f)) {
+          return fail(ErrorCode::InternalProtocol,
+                      "analysis worker bound a script finding to something other than the "
+                      "digest of the script it names");
+        }
+        continue;
+      case Category::Elf:
+        if (++elf_total > analyzers::kMaxElfFindings) {
+          return fail(ErrorCode::InternalProtocol, "analysis worker exceeded the ELF finding cap");
+        }
+        if (!bound(elf_digests, f)) {
+          return fail(ErrorCode::InternalProtocol,
+                      "analysis worker bound an ELF finding to something other than the digest "
+                      "of the ELF member it names");
+        }
+        continue;
+      case Category::Filesystem:
+      case Category::SupplyChain:
+        if (++fs_total > analyzers::kMaxFsFindings) {
+          return fail(ErrorCode::InternalProtocol,
+                      "analysis worker exceeded the filesystem/supply-chain finding cap");
+        }
+        if (!bound(f.category == Category::Filesystem ? fs_digests : supply_digests, f)) {
+          return fail(ErrorCode::InternalProtocol,
+                      "analysis worker bound a " + std::string(to_string(f.category)) +
+                          " finding to something other than the member or artifact it names");
+        }
+        continue;
+      case Category::Container:
+        if (f.artifact_sha256 != artifact) {
+          return fail(ErrorCode::InternalProtocol,
+                      "analysis worker bound a container finding to something other than the "
+                      "artifact digest");
+        }
+        continue;
+      case Category::Diff:
+        break;
     }
     // Allowlist entries match on (rule_id, artifact_sha256): a finding may
     // only be bound to the analysed artifact or one of its members.

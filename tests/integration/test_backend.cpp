@@ -16,6 +16,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <packguard/analyzers/ast_analyzer.hpp>
+#include <packguard/analyzers/elf_analyzer.hpp>
+#include <packguard/analyzers/fs_analyzer.hpp>
 #include <packguard/orchestrator/pipeline.hpp>
 #include <packguard/rules/toml_rule_loader.hpp>
 #include <packguard/sandbox/backend.hpp>
@@ -436,4 +438,165 @@ TEST_CASE("Noisy scripts stay within the finding caps without protocol errors",
   const auto counts = rule_counts(run->findings);
   CHECK(counts.at("AST-NET-001") <= analyzers::kMaxScriptFindingsPerRulePerScript);
   CHECK(run->findings.size() <= sandbox::ipc::kMaxWorkerFindings);
+}
+
+// --- Phase 4A: ELF, filesystem, capability and supply-chain analyzers ---------------
+
+TEST_CASE("ELF, filesystem and supply-chain threats are detected inside Worker B",
+          "[backend][phase4]") {
+  const std::map<std::string, std::map<std::string, std::size_t>> expected = {
+      {"elf-execstack.deb", {{"ELF-HARD-001", 1}}},
+      {"elf-rpath.deb", {{"ELF-HARD-002", 1}}},
+      {"elf-nopie.deb", {{"ELF-HARD-003", 1}}},
+      {"elf-upx.deb", {{"ELF-PACK-001", 1}, {"ELF-HARD-001", 1}}},
+      {"elf-truncated.deb", {{"ELF-MALFORM-001", 1}}},
+      {"elf-go.deb", {}},
+      {"setuid-weak.deb", {{"FS-PERM-001", 1}, {"ELF-HARD-003", 1}}},
+      {"world-writable.deb", {{"FS-PERM-002", 2}}},
+      {"owner.deb", {{"FS-PERM-003", 1}}},
+      {"preload.deb", {{"FS-PATH-001", 1}}},
+      {"cron-own.deb", {}},
+      {"takeover.deb", {{"SUP-META-001", 3}}},
+      {"capability.pkg.tar.zst", {{"FS-CAP-001", 1}}},
+      {"pacman-hook.pkg.tar.zst", {{"FS-PATH-001", 1}}},
+      {"takeover.pkg.tar.zst", {{"SUP-META-001", 2}}},
+  };
+  Backend b;
+  for (const auto& [name, rules] : expected) {
+    INFO(name);
+    auto run = b.run(name, kind_of(name));
+    REQUIRE(run.has_value());
+    CHECK(rule_counts(run->findings) == rules);
+    const Sha256Digest artifact = sha256_file(corpus_dir() / name).value();
+    for (const Finding& f : run->findings) {
+      INFO(f.rule_id << " " << f.artifact_path);
+      const auto entry = std::find_if(run->manifest.entries.begin(), run->manifest.entries.end(),
+                                      [&](const ingestion::ManifestEntry& e) {
+                                        return ingestion::display_path(e) == f.artifact_path;
+                                      });
+      REQUIRE(entry != run->manifest.entries.end());
+      if (f.category == Category::Elf ||
+          (f.category == Category::Filesystem && entry->type == ingestion::EntryType::Regular)) {
+        CHECK(f.artifact_sha256 == *entry->sha256);  // blob-specific: the member digest
+        CHECK(f.artifact_sha256 != artifact);
+      } else {
+        CHECK(f.artifact_sha256 == artifact);  // package-level
+      }
+    }
+  }
+  // Capabilities decoded by Worker A crossed the IPC boundary intact.
+  auto caps = b.run("capability.pkg.tar.zst", ArtifactKind::ArchPackage);
+  REQUIRE(caps.has_value());
+  const auto hello =
+      std::find_if(caps->manifest.entries.begin(), caps->manifest.entries.end(),
+                   [](const ingestion::ManifestEntry& e) { return e.path == "usr/bin/hello"; });
+  REQUIRE(hello != caps->manifest.entries.end());
+  REQUIRE(hello->capability.has_value());
+  CHECK(hello->capability->permitted == ((1ULL << 6U) | (1ULL << 7U)));
+  // PKGBUILD supply-chain checks run on the PKGBUILD member.
+  test::TempDir dir;
+  const fs::path insecure = dir / "insecure";
+  fs::create_directory(insecure);
+  test::write_file(insecure / "PKGBUILD", corpus::scripts::insecure_source_pkgbuild());
+  test::write_file(insecure / "local.patch", "--- a\n+++ b\n");
+  for (const auto& d : {dir.path(), insecure}) {
+    fs::permissions(d, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                           fs::perms::others_read | fs::perms::others_exec);
+  }
+  auto src = b.backend->run_container_analysis(ArtifactKind::Pkgbuild, insecure,
+                                               sha256_file(insecure / "PKGBUILD").value(),
+                                               rules::Limits{});
+  REQUIRE(src.has_value());
+  CHECK(rule_counts(src->findings) == std::map<std::string, std::size_t>{{"SUP-SRC-001", 4}});
+  CHECK(b.workspaces_empty());
+}
+
+TEST_CASE("Phase 4A findings drive exact exit codes and member-digest allowlisting",
+          "[backend][phase4][pipeline]") {
+  const auto scan = [](const std::string& name, rules::Policy policy = {}) {
+    policy.sandbox = test::test_sandbox_settings();
+    BackendConfig config;
+    config.profile = policy.profile;
+    config.sandbox = policy.sandbox;
+    orchestrator::Pipeline pipeline{policy, std::make_unique<SandboxedAnalysisBackend>(config)};
+    return pipeline.scan_package(corpus_dir() / name, orchestrator::ScanOptions{});
+  };
+  const std::map<std::string, ExitCode> expected = {
+      {"elf-execstack.deb", ExitCode::Medium},
+      {"elf-rpath.deb", ExitCode::High},
+      {"elf-nopie.deb", ExitCode::Clean},
+      {"elf-upx.deb", ExitCode::High},
+      {"elf-truncated.deb", ExitCode::High},
+      {"setuid.deb", ExitCode::High},
+      {"setuid-weak.deb", ExitCode::Critical},
+      {"sudoers.deb", ExitCode::Critical},
+      {"cron-backdoor.deb", ExitCode::Critical},
+      {"capability.pkg.tar.zst", ExitCode::Critical},
+      {"capability-netraw.pkg.tar.zst", ExitCode::High},
+  };
+  for (const auto& [name, code] : expected) {
+    INFO(name);
+    auto r = scan(name);
+    REQUIRE(r.has_value());
+    CHECK(r->assessment.exit_code == code);
+  }
+  // A Low hygiene finding is reported but does not move the verdict.
+  auto nopie = scan("elf-nopie.deb");
+  REQUIRE(nopie.has_value());
+  CHECK(nopie->assessment.verdict == rules::Verdict::Allow);
+  CHECK(nopie->assessment.risk_score == 0);
+  CHECK(nopie->assessment.counts.of(Severity::Low) == 1);
+
+  // ELF findings are pinned to the binary's digest, not to the package.
+  const Sha256Digest binary = test::digest_of(corpus::elf_fixtures::exec_stack());
+  rules::Policy pinned;
+  pinned.allowlist.push_back(
+      rules::AllowlistEntry{"ELF-HARD-001", binary, std::string("packguard-fixture"), "reviewed"});
+  auto ok = scan("elf-execstack.deb", pinned);
+  REQUIRE(ok.has_value());
+  CHECK(ok->assessment.exit_code == ExitCode::Clean);
+  CHECK(ok->assessment.counts.suppressed == 1);
+  rules::Policy wrong;
+  wrong.allowlist.push_back(
+      rules::AllowlistEntry{"ELF-HARD-001", sha256_file(corpus_dir() / "elf-execstack.deb").value(),
+                            std::string("packguard-fixture"), "reviewed"});
+  auto blocked = scan("elf-execstack.deb", wrong);
+  REQUIRE(blocked.has_value());
+  CHECK(blocked->assessment.exit_code == ExitCode::Medium);
+}
+
+TEST_CASE("Noisy packages stay within the Phase 4A finding caps", "[backend][phase4][caps]") {
+  // 1500 setuid, world-writable, user-owned executables with executable stacks:
+  // every analyzer saturates its share and the scan still completes.
+  std::vector<corpus::Member> data = {corpus::dir("./", 0755), corpus::dir("./usr/", 0755),
+                                      corpus::dir("./usr/bin/", 0755)};
+  const std::string stack = corpus::elf_fixtures::exec_stack();
+  for (int i = 0; i < 1500; ++i) {
+    // Random tails (outside every segment) keep the archive's compression
+    // ratio far below the bomb guard.
+    corpus::Member m =
+        corpus::file("./usr/bin/t" + std::to_string(i),
+                     stack + corpus::pseudo_random(256, static_cast<std::uint64_t>(i) + 1), 04777);
+    m.uid = 1000;
+    data.push_back(std::move(m));
+  }
+  test::TempDir dir;
+  const fs::path deb = dir / "noisy-fs.deb";
+  corpus::DebSpec spec;
+  spec.control = {corpus::file("./control", corpus::control_file("packguard-fixture"))};
+  spec.data = std::move(data);
+  test::write_file(deb, corpus::build_deb(spec));
+  fs::permissions(dir.path(), fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                                  fs::perms::others_read | fs::perms::others_exec);
+  Backend b;
+  auto run = b.backend->run_container_analysis(ArtifactKind::DebPackage, deb,
+                                               sha256_file(deb).value(), rules::Limits{});
+  REQUIRE(run.has_value());
+  const auto counts = rule_counts(run->findings);
+  CHECK(counts.at("ELF-HARD-001") == analyzers::kMaxElfFindingsPerRule);
+  CHECK(counts.at("FS-PERM-001") == analyzers::kMaxFsFindingsPerRule);
+  CHECK(counts.at("FS-PERM-002") == analyzers::kMaxFsFindingsPerRule);
+  CHECK(counts.at("FS-PERM-003") == analyzers::kMaxFsFindingsPerRule);
+  CHECK(run->findings.size() <= sandbox::ipc::kMaxWorkerFindings);
+  CHECK(b.workspaces_empty());
 }

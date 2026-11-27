@@ -56,12 +56,17 @@ inline constexpr std::size_t kManifestBatchBytes = std::size_t{4} * 1024U * 1024
 inline constexpr std::size_t kMaxErrorMessageBytes = 8192;
 inline constexpr std::size_t kMaxDegradations = 32;
 inline constexpr std::size_t kMaxDegradationBytes = 1024;
-inline constexpr std::uint32_t kManifestWireVersion = 1;
+// 2: Phase 4A, entries carry an optional decoded file capability.
+inline constexpr std::uint32_t kManifestWireVersion = 2;
 // Findings travel in WorkerFindings frames of at most this many bytes.
 inline constexpr std::size_t kFindingsBatchBytes = std::size_t{4} * 1024U * 1024U;
-// Upper bound on findings from one static-analysis worker: 5 container rules
-// and every script rule are capped at analyzers::kMaxFindingsPerRule each,
-// script findings at analyzers::kMaxScriptFindings in total.
+// Upper bound on findings from one static-analysis worker. Every analyzer
+// has a fixed share (checked by static_assert in worker_roles.cpp):
+//   container  5 rules x analyzers::kMaxFindingsPerRule (256)   = 1280
+//   scripts    analyzers::kMaxScriptFindings                     = 4096
+//   ELF        analyzers::kMaxElfFindings                        = 1024
+//   FS/supply  analyzers::kMaxFsFindings                         = 1024
+//                                                          total = 7424
 inline constexpr std::size_t kMaxWorkerFindings = 8192;
 inline constexpr std::uint32_t kRulePackWireVersion = 1;
 inline constexpr std::size_t kMaxRulePackWireBytes = std::size_t{8} * 1024U * 1024U;

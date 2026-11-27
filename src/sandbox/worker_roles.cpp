@@ -9,10 +9,20 @@
 
 #include <packguard/analyzers/ast_analyzer.hpp>
 #include <packguard/analyzers/container_analyzer.hpp>
+#include <packguard/analyzers/elf_analyzer.hpp>
+#include <packguard/analyzers/fs_analyzer.hpp>
 #include <packguard/ingestion/ingest.hpp>
 #include <packguard/sandbox/backend.hpp>
 
 namespace packguard::sandbox {
+
+// The analyzers' shares of the worker's finding budget must fit the IPC cap,
+// so a noisy package can never turn into a protocol error.
+static_assert(analyzers::kContainerRuleCount * analyzers::kMaxFindingsPerRule +
+                      analyzers::kMaxScriptFindings + analyzers::kMaxElfFindings +
+                      analyzers::kMaxFsFindings <=
+                  ipc::kMaxWorkerFindings,
+              "analyzer finding caps exceed ipc::kMaxWorkerFindings");
 
 namespace {
 
@@ -160,6 +170,33 @@ int static_analysis_worker_main(WorkerContext& ctx) {
     return kWorkerExitOk;
   }
   for (Finding& f : scripts->findings) {
+    findings->push_back(std::move(f));
+  }
+  scripts->findings.clear();
+  scripts->findings.shrink_to_fit();
+
+  // Phase 4A: ELF hardening (member digests), then file modes, ownership,
+  // capabilities, sensitive paths and supply-chain metadata.
+  analyzers::ElfOptions elf_options;
+  elf_options.max_image_bytes = analyzers::elf_image_budget(request->limits.max_memory_mb);
+  auto elfs = analyzers::analyze_elfs(*manifest, blobs, elf_options);
+  if (!elfs) {
+    send_error(ctx.ipc_fd, std::move(elfs).error());
+    return kWorkerExitOk;
+  }
+  analyzers::FsAnalysisOptions fs_options;
+  fs_options.elf_summaries = &elfs->summaries;
+  fs_options.parse_limits = script_options.parse_limits;
+  fs_options.model_limits = script_options.model_limits;
+  auto filesystem = analyzers::analyze_filesystem(*manifest, blobs, fs_options);
+  if (!filesystem) {
+    send_error(ctx.ipc_fd, std::move(filesystem).error());
+    return kWorkerExitOk;
+  }
+  for (Finding& f : elfs->findings) {
+    findings->push_back(std::move(f));
+  }
+  for (Finding& f : filesystem->findings) {
     findings->push_back(std::move(f));
   }
 
