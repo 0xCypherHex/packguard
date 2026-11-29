@@ -7,6 +7,8 @@
 // on script files directly, WITHOUT the sandbox, and prints the coverage
 // status and findings. <kind> is deb, install or pkgbuild. Used by the
 // false-positive sweep over real maintainer scripts and for debugging rules.
+// Phase 4B: Debian maintainer scripts whose #! line names perl are analysed
+// by the Perl analyzer, exactly as Worker B dispatches them.
 // Do not run it on untrusted input outside a disposable environment.
 
 #include <cstdio>
@@ -18,6 +20,7 @@
 #include <vector>
 
 #include <packguard/analyzers/ast_analyzer.hpp>
+#include <packguard/analyzers/perl_analyzer.hpp>
 #include <packguard/analyzers/text_scan.hpp>
 #include <packguard/rules/toml_rule_loader.hpp>
 
@@ -73,14 +76,17 @@ int main(int argc, char** argv) {
     input.source = content;
     input.kind = kind;
     input.artifact_path = file;
-    if (kind == analyzers::shell::ScriptKind::DebianMaintainer &&
+    const bool perl = kind == analyzers::shell::ScriptKind::DebianMaintainer &&
+                      analyzers::is_perl_script(content);
+    if (!perl && kind == analyzers::shell::ScriptKind::DebianMaintainer &&
         analyzers::detect_interpreter(content).kind == analyzers::InterpreterKind::Other) {
       std::cout << file << ": UNSUPPORTED interpreter "
                 << analyzers::detect_interpreter(content).name << '\n';
       continue;
     }
-    const auto r = analyzers::analyze_script_text(input, *compiled, options, &*parser);
-    std::cout << file << ": "
+    const auto r = perl ? analyzers::analyze_perl_text(input, *compiled, options, &*parser)
+                        : analyzers::analyze_script_text(input, *compiled, options, &*parser);
+    std::cout << file << ": " << (perl ? "[perl] " : "")
               << (r.status == analyzers::CoverageStatus::Analyzed ? "ANALYZED" : "GAP") << ' '
               << r.detail << '\n';
     for (const Finding& f : r.findings) {

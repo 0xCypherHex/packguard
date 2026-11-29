@@ -12,6 +12,7 @@
 
 #include <packguard/orchestrator/pipeline.hpp>
 
+#include "diff_test_support.hpp"
 #include "test_support.hpp"
 
 using packguard::ArtifactKind;
@@ -35,7 +36,7 @@ namespace {
 // pipeline sends across the boundary and replies with a scripted result.
 class RecordingBackend final : public AnalysisBackend {
  public:
-  explicit RecordingBackend(Result<AnalysisOutput> reply) : reply_(std::move(reply)) {}
+  explicit RecordingBackend(Result<AnalysisOutput>&& reply) : reply_(std::move(reply)) {}
 
   Result<AnalysisOutput> analyze(const ArtifactDescriptor& artifact,
                                  const packguard::rules::Limits& limits) override {
@@ -272,7 +273,9 @@ TEST_CASE("diff sends both packages across the boundary", "[pipeline][diff]") {
   TempDir dir;
   write_file(dir / "a_1.deb", "old");
   write_file(dir / "a_2.deb", "new");
-  Harness h{output_with({})};
+  // Phase 4C: a diff reply carries both package analyses.
+  Harness h{packguard::test::diff_output(packguard::test::digest_of("old"),
+                                         packguard::test::digest_of("new"))};
 
   const auto r = h.pipeline->diff(dir / "a_1.deb", dir / "a_2.deb", {});
   REQUIRE(r.has_value());

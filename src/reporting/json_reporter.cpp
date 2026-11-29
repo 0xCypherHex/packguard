@@ -33,6 +33,26 @@ json target_object(const TargetInfo& t) {
   };
 }
 
+json optional_severity(const std::optional<Severity>& s) {
+  return s.has_value() ? json(std::string(to_string(*s))) : json(nullptr);
+}
+
+json location_object(const std::optional<SourceLocation>& l) {
+  if (!l.has_value()) {
+    return nullptr;
+  }
+  return json{{"line", l->line}, {"column", l->column}};
+}
+
+json delta_object(const rules::FindingDelta& d) {
+  return json{
+      {"kind", std::string(rules::to_string(d.kind))},
+      {"baseline_severity", optional_severity(d.baseline_severity)},
+      {"baseline_sha256", optional_digest(d.baseline_sha256)},
+      {"baseline_location", location_object(d.baseline_location)},
+  };
+}
+
 json finding_object(const rules::ScoredFinding& sf) {
   const Finding& f = sf.finding;
   json location = nullptr;
@@ -62,6 +82,149 @@ json finding_object(const rules::ScoredFinding& sf) {
   };
 }
 
+// --- Phase 4C: diff reports -------------------------------------------------------------
+
+std::string mode_text(std::uint32_t mode) {
+  std::string out(4, '0');
+  for (int i = 3; i >= 0; --i) {
+    out[static_cast<std::size_t>(i)] = static_cast<char>('0' + (mode & 07U));
+    mode >>= 3U;
+  }
+  return out;
+}
+
+json optional_mode(const std::optional<std::uint32_t>& m) {
+  return m.has_value() ? json(mode_text(*m)) : json(nullptr);
+}
+
+json metadata_side(const std::optional<std::string>& name, const std::optional<std::string>& version,
+                   const std::optional<std::string>& architecture) {
+  return json{{"name", optional_string(name)},
+              {"version", optional_string(version)},
+              {"architecture", optional_string(architecture)}};
+}
+
+template <typename T, typename F>
+json bounded(const diff::BoundedList<T>& list, F&& item) {
+  json items = json::array();
+  for (const T& t : list.items) {
+    items.push_back(item(t));
+  }
+  return json{{"items", std::move(items)}, {"omitted", list.omitted}};
+}
+
+json weakness_list(std::uint32_t bits) {
+  json out = json::array();
+  for (const std::string_view w : analyzers::elf_weakness_names(bits)) {
+    out.push_back(std::string(w));
+  }
+  return out;
+}
+
+json optional_analyzer(const std::optional<analyzers::ScriptAnalyzer>& a) {
+  return a.has_value() ? json(std::string(analyzers::to_string(*a))) : json(nullptr);
+}
+
+json diff_object(const DiffReport& d) {
+  const diff::MetadataDelta& md = d.metadata;
+  json relations = json::array();
+  for (const diff::RelationDelta& r : md.relations) {
+    relations.push_back(json{{"field", std::string(ingestion::to_string(r.field))},
+                             {"added", r.added},
+                             {"removed", r.removed}});
+  }
+  const diff::AttackSurfaceDelta& a = d.surface;
+  json surface{
+      {"entries", json{{"baseline", a.entries.baseline},
+                       {"candidate", a.entries.candidate},
+                       {"added", a.entries.added},
+                       {"removed", a.entries.removed},
+                       {"modified", a.entries.modified}}},
+      {"scripts", bounded(a.scripts,
+                          [](const diff::ScriptChange& c) {
+                            return json{{"path", c.path},
+                                        {"change", std::string(diff::to_string(c.change))},
+                                        {"baseline_sha256", optional_digest(c.baseline_sha256)},
+                                        {"candidate_sha256", optional_digest(c.candidate_sha256)},
+                                        {"baseline_analyzer", optional_analyzer(c.baseline_analyzer)},
+                                        {"candidate_analyzer",
+                                         optional_analyzer(c.candidate_analyzer)}};
+                          })},
+      {"privileged", bounded(a.privileged,
+                             [](const diff::PrivilegeChange& c) {
+                               return json{{"path", c.path},
+                                           {"new_entry", c.new_entry},
+                                           {"baseline_mode", optional_mode(c.baseline_mode)},
+                                           {"candidate_mode", mode_text(c.candidate_mode)},
+                                           {"uid", c.uid},
+                                           {"gid", c.gid},
+                                           {"privilege", c.privilege},
+                                           {"baseline_privilege",
+                                            optional_string(c.baseline_privilege)}};
+                             })},
+      {"world_writable",
+       bounded(a.world_writable,
+               [](const diff::WritableChange& c) {
+                 return json{{"path", c.path},
+                             {"type", std::string(ingestion::to_string(c.type))},
+                             {"new_entry", c.new_entry},
+                             {"baseline_mode", optional_mode(c.baseline_mode)},
+                             {"candidate_mode", mode_text(c.candidate_mode)}};
+               })},
+      {"persistence", bounded(a.persistence,
+                              [](const diff::PersistenceChange& c) {
+                                return json{{"path", c.path},
+                                            {"mechanism", c.mechanism},
+                                            {"change", std::string(diff::to_string(c.change))},
+                                            {"type", std::string(ingestion::to_string(c.type))},
+                                            {"sha256", optional_digest(c.candidate_sha256)},
+                                            {"link_target", c.link_target.empty()
+                                                                ? json(nullptr)
+                                                                : json(c.link_target)}};
+                              })},
+      {"elf_regressions",
+       bounded(a.elf_regressions,
+               [](const diff::ElfRegression& r) {
+                 return json{{"path", r.path},
+                             {"lost", r.lost},
+                             {"baseline_kind", std::string(analyzers::to_string(r.baseline_kind))},
+                             {"candidate_kind", std::string(analyzers::to_string(r.candidate_kind))},
+                             {"baseline_sha256", r.baseline_sha256.to_hex()},
+                             {"candidate_sha256", r.candidate_sha256.to_hex()},
+                             {"privileged", r.privileged},
+                             {"severity", std::string(to_string(r.severity))}};
+               })},
+      {"elf_objects", bounded(a.elf_objects,
+                              [](const diff::ElfChange& c) {
+                                return json{{"path", c.path},
+                                            {"change", std::string(diff::to_string(c.change))},
+                                            {"kind", std::string(analyzers::to_string(c.kind))},
+                                            {"weaknesses", weakness_list(c.weaknesses)},
+                                            {"baseline_sha256", optional_digest(c.baseline_sha256)},
+                                            {"candidate_sha256",
+                                             optional_digest(c.candidate_sha256)}};
+                              })},
+  };
+  return json{
+      {"identical", d.identical},
+      {"delta_counts", json{{"added", d.counts.added},
+                            {"escalated", d.counts.escalated},
+                            {"unchanged", d.counts.unchanged},
+                            {"resolved", d.counts.resolved},
+                            {"suppressed", d.counts.suppressed}}},
+      {"diff_findings_omitted", d.diff_findings_omitted},
+      {"metadata",
+       json{{"baseline", metadata_side(md.baseline_name, md.baseline_version,
+                                       md.baseline_architecture)},
+            {"candidate", metadata_side(md.candidate_name, md.candidate_version,
+                                        md.candidate_architecture)},
+            {"version_order", std::string(diff::to_string(md.order))},
+            {"relations", std::move(relations)},
+            {"relations_truncated", md.relations_truncated}}},
+      {"attack_surface", std::move(surface)},
+  };
+}
+
 }  // namespace
 
 json build_json(const ScanReport& report) {
@@ -73,9 +236,13 @@ json build_json(const ScanReport& report) {
   }
   json findings = json::array();
   for (const rules::ScoredFinding& sf : a.findings) {
-    findings.push_back(finding_object(sf));
+    json f = finding_object(sf);
+    if (report.diff.has_value()) {
+      f["delta"] = delta_object(sf.delta.value_or(rules::FindingDelta{}));
+    }
+    findings.push_back(std::move(f));
   }
-  return json{
+  json doc{
       {"schema_version", std::string(kJsonSchemaVersion)},
       {"tool", tool_object()},
       {"status", "completed"},
@@ -97,6 +264,10 @@ json build_json(const ScanReport& report) {
        }},
       {"findings", findings},
   };
+  if (report.diff.has_value()) {
+    doc["diff"] = diff_object(*report.diff);
+  }
+  return doc;
 }
 
 json build_json(const ErrorReport& report) {
@@ -114,6 +285,10 @@ json build_json(const ErrorReport& report) {
            {"message", report.error.message},
        }},
   };
+}
+
+json build_diff_json(const DiffReport& report) {
+  return diff_object(report);
 }
 
 std::string dump_json(const json& document) {

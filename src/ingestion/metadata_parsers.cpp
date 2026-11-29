@@ -5,7 +5,10 @@
 // deliberately minimal PKGBUILD name extractor. All input is hostile.
 
 #include <algorithm>
+#include <array>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <packguard/ingestion/ingest.hpp>
@@ -55,6 +58,19 @@ bool is_debian_package_name(std::string_view s) noexcept {
                      [&](char c) { return alnum(c) || c == '+' || c == '.' || c == '-'; });
 }
 
+// Records one relation; beyond kMaxPackageRelations only the flag is set.
+void add_relation(PackageMetadata& md, RelationField field, std::string_view raw) {
+  auto text = normalize_relation_text(raw);
+  if (!text.has_value()) {
+    return;
+  }
+  if (md.relations.size() >= kMaxPackageRelations) {
+    md.relations_truncated = true;
+    return;
+  }
+  md.relations.push_back(PackageRelation{field, std::move(*text)});
+}
+
 template <typename F>
 void for_each_line(std::string_view text, F&& f) {
   std::size_t pos = 0;
@@ -82,6 +98,7 @@ Result<PackageMetadata> parse_deb_control(std::string_view text) {
     std::string name;
     std::string value;
     bool multiline{false};
+    std::string continuation;  // continuation lines, for folded relation fields
   };
   std::vector<Field> fields;
   std::optional<Error> error;
@@ -99,6 +116,8 @@ Result<PackageMetadata> parse_deb_control(std::string_view text) {
         return false;
       }
       fields.back().multiline = true;
+      fields.back().continuation += ' ';
+      fields.back().continuation += line;
       return true;
     }
     const std::size_t colon = line.find(':');
@@ -118,7 +137,7 @@ Result<PackageMetadata> parse_deb_control(std::string_view text) {
       error = Error{ErrorCode::ContainerMalformed, "control: duplicate field '" + lname + "'"};
       return false;
     }
-    fields.push_back(Field{std::move(lname), std::string(trim(line.substr(colon + 1))), false});
+    fields.push_back(Field{std::move(lname), std::string(trim(line.substr(colon + 1))), false, {}});
     return true;
   });
   if (error.has_value()) {
@@ -162,6 +181,38 @@ Result<PackageMetadata> parse_deb_control(std::string_view text) {
     return bad(kFile, "Architecture field contains invalid characters");
   }
   md.architecture = std::move(*arch);
+
+  // Phase 4C: relationship fields (Debian policy 7.1), folded across lines;
+  // elements are separated by commas, alternatives stay one element.
+  static constexpr std::array<std::pair<std::string_view, RelationField>, 9> kRelationFields{{
+      {"depends", RelationField::Depends},
+      {"pre-depends", RelationField::PreDepends},
+      {"recommends", RelationField::Recommends},
+      {"suggests", RelationField::Suggests},
+      {"enhances", RelationField::Enhances},
+      {"breaks", RelationField::Breaks},
+      {"conflicts", RelationField::Conflicts},
+      {"replaces", RelationField::Replaces},
+      {"provides", RelationField::Provides},
+  }};
+  for (const auto& [key, relation] : kRelationFields) {
+    const auto it =
+        std::find_if(fields.begin(), fields.end(), [&](const Field& f) { return f.name == key; });
+    if (it == fields.end()) {
+      continue;
+    }
+    const std::string folded = it->value + it->continuation;
+    std::size_t start = 0;
+    while (start <= folded.size()) {
+      const std::size_t comma = folded.find(',', start);
+      const std::size_t end = comma == std::string::npos ? folded.size() : comma;
+      add_relation(md, relation, std::string_view(folded).substr(start, end - start));
+      if (comma == std::string::npos) {
+        break;
+      }
+      start = comma + 1;
+    }
+  }
   return md;
 }
 
@@ -188,6 +239,28 @@ Result<PackageMetadata> parse_pkginfo(std::string_view text) {
         })) {
       error = Error{ErrorCode::ContainerMalformed, ".PKGINFO: invalid key"};
       return false;
+    }
+    // Phase 4C: install-time relations (one value per line).
+    if (key == "depend" || key == "optdepend" || key == "conflict" || key == "provides" ||
+        key == "replaces") {
+      std::string_view rel = value;
+      RelationField field = RelationField::Depends;
+      if (key == "optdepend") {
+        field = RelationField::OptDepends;
+        // "python: for the bindings": the description is free text. Like
+        // libalpm, split at ": " so that an epoch ("foo>=1:2.0") is kept.
+        if (const std::size_t colon = rel.find(": "); colon != std::string_view::npos) {
+          rel = rel.substr(0, colon);
+        }
+      } else if (key == "conflict") {
+        field = RelationField::Conflicts;
+      } else if (key == "provides") {
+        field = RelationField::Provides;
+      } else if (key == "replaces") {
+        field = RelationField::Replaces;
+      }
+      add_relation(md, field, rel);
+      return true;
     }
     std::optional<std::string>* slot = nullptr;
     bool name_rule = false;

@@ -27,6 +27,7 @@
 #include <packguard/core/finding.hpp>
 #include <packguard/core/result.hpp>
 #include <packguard/core/sha256.hpp>
+#include <packguard/diff/diff_engine.hpp>
 #include <packguard/reporting/report.hpp>
 #include <packguard/rules/policy.hpp>
 
@@ -46,8 +47,13 @@ struct ArtifactDescriptor {
 };
 
 struct AnalysisOutput {
+  // Package scans: the findings. Diffs: empty (see `diff`).
   std::vector<Finding> findings;
+  // Package scans: the package. Diffs: the candidate (new) package.
   std::optional<std::string> package_name;
+  // PackageDiff only (Phase 4C): both complete package analyses. The
+  // pipeline re-validates them and runs the supervisor-side diff engine.
+  std::optional<diff::SnapshotPair> diff{};
 };
 
 // Boundary to the analysis engine. Implementations must perform all parsing
@@ -93,13 +99,18 @@ class Pipeline {
   [[nodiscard]] ScanResult scan_pkgbuild(const std::filesystem::path& directory,
                                          const ScanOptions& options);
 
-  // `packguard diff <old> <new>` — two packages of the same kind.
+  // `packguard diff <old> <new>` — two packages of the same kind. Both are
+  // analysed completely (coverage gate included); the verdict and exit code
+  // come from the findings the new package introduces (added or escalated),
+  // while pre-existing and resolved findings stay in the report.
   [[nodiscard]] ScanResult diff(const std::filesystem::path& old_path,
                                 const std::filesystem::path& new_path, const ScanOptions& options);
 
  private:
   [[nodiscard]] ScanResult run(const ArtifactDescriptor& artifact, reporting::TargetInfo target,
                                const ScanOptions& options);
+  [[nodiscard]] ScanResult finish_diff(const ArtifactDescriptor& artifact, AnalysisOutput output,
+                                       reporting::TargetInfo target, const ScanOptions& options);
   [[nodiscard]] reporting::ErrorReport make_error(
       Error error, std::optional<reporting::TargetInfo> target) const;
 

@@ -38,3 +38,24 @@ endforeach()
 add_executable(fuzz_elf_analyzer fuzz_elf_analyzer.cpp)
 target_link_libraries(fuzz_elf_analyzer PRIVATE packguard_lib packguard_build_options)
 target_link_options(fuzz_elf_analyzer PRIVATE -fsanitize=fuzzer)
+
+# Phase 4B: the Perl maintainer script analyzer (bounded lexer, interpolation
+# and nested code regions, constant folding, detectors, rendering of commands
+# and file operations as shell for the Phase 3 analyzer). The first byte
+# selects small limits and whether a Bash grammar is available. Seed it with
+# Debian Perl maintainer scripts (debconf config scripts) and the Perl
+# fixtures of tests/corpus, each prefixed by that byte.
+add_executable(fuzz_perl_analyzer fuzz_perl_analyzer.cpp)
+target_link_libraries(fuzz_perl_analyzer PRIVATE packguard_lib packguard_build_options)
+target_link_options(fuzz_perl_analyzer PRIVATE -fsanitize=fuzzer)
+
+# Phase 4C: the supervisor-side diff path. The first byte selects version
+# ordering (0: dpkg/libalpm properties), relation extraction (1: control /
+# .PKGINFO text) or the diff engine (2: two snapshots synthesised from the
+# input through validate_snapshot, compare, assess_diff and the reporters;
+# the JSON output is checked against schema/report-1.0.schema.json).
+add_executable(fuzz_diff_engine fuzz_diff_engine.cpp)
+target_include_directories(fuzz_diff_engine PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
+target_compile_definitions(fuzz_diff_engine PRIVATE PACKGUARD_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(fuzz_diff_engine PRIVATE packguard_lib packguard_build_options)
+target_link_options(fuzz_diff_engine PRIVATE -fsanitize=fuzzer)

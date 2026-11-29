@@ -217,6 +217,15 @@ ScanResult Pipeline::run(const ArtifactDescriptor& artifact, reporting::TargetIn
         std::move(target)));
   }
 
+  if (artifact.kind == ArtifactKind::PackageDiff) {
+    return finish_diff(artifact, std::move(*output), std::move(target), options);
+  }
+  if (output->diff.has_value()) {
+    return fail_scan(make_error(
+        Error{ErrorCode::InternalProtocol, "analysis backend returned diff data for a scan"},
+        std::move(target)));
+  }
+
   rules::ScoringOptions scoring;
   scoring.interactive = options.interactive;
   scoring.package_name = output->package_name;
@@ -227,6 +236,65 @@ ScanResult Pipeline::run(const ArtifactDescriptor& artifact, reporting::TargetIn
 
   target.package_name = std::move(output->package_name);
   return reporting::ScanReport{std::move(target), policy_.source, std::move(*assessment)};
+}
+
+ScanResult Pipeline::finish_diff(const ArtifactDescriptor& artifact, AnalysisOutput output,
+                                 reporting::TargetInfo target, const ScanOptions& options) {
+  const auto protocol = [&](std::string message) {
+    return fail_scan(
+        make_error(Error{ErrorCode::InternalProtocol, std::move(message)}, std::move(target)));
+  };
+  // The backend's results are untrusted input to the supervisor: check every
+  // invariant the diff engine relies on before comparing anything.
+  if (!output.diff.has_value() || !output.findings.empty() ||
+      !artifact.baseline_sha256.has_value() || !artifact.package_kind.has_value()) {
+    return protocol("analysis backend did not return both package analyses for the diff");
+  }
+  const diff::SnapshotPair& pair = *output.diff;
+  if (auto r = diff::validate_snapshot(pair.baseline, *artifact.baseline_sha256,
+                                       policy_.limits.max_extracted_bytes);
+      !r) {
+    return protocol("baseline (old) package: " + r.error().message);
+  }
+  if (auto r =
+          diff::validate_snapshot(pair.candidate, artifact.sha256, policy_.limits.max_extracted_bytes);
+      !r) {
+    return protocol("candidate (new) package: " + r.error().message);
+  }
+  const ingestion::PackageFormat expected = *artifact.package_kind == ArtifactKind::ArchPackage
+                                                ? ingestion::PackageFormat::Arch
+                                                : ingestion::PackageFormat::Deb;
+  if (pair.baseline.manifest.format != expected || pair.candidate.manifest.format != expected) {
+    return protocol("analysis backend returned a manifest of another package format");
+  }
+  if (output.package_name != pair.candidate.manifest.metadata.name) {
+    return protocol("analysis backend reported a package name the candidate manifest lacks");
+  }
+
+  diff::DiffResult result = diff::compare(pair.baseline, pair.candidate);
+
+  rules::ScoringOptions candidate;
+  candidate.interactive = options.interactive;
+  candidate.package_name = pair.candidate.manifest.metadata.name;
+  rules::ScoringOptions baseline;
+  baseline.interactive = options.interactive;
+  baseline.package_name = pair.baseline.manifest.metadata.name;
+  auto assessment = rules::assess_diff(std::move(result.findings), policy_, candidate, baseline);
+  if (!assessment) {
+    return fail_scan(make_error(std::move(assessment).error(), std::move(target)));
+  }
+
+  reporting::DiffReport report;
+  report.identical = result.identical;
+  report.counts = rules::count_deltas(*assessment);
+  report.diff_findings_omitted = result.diff_findings_omitted;
+  report.metadata = std::move(result.metadata);
+  report.surface = std::move(result.surface);
+
+  target.package_name = std::move(output.package_name);
+  reporting::ScanReport scan{std::move(target), policy_.source, std::move(*assessment)};
+  scan.diff = std::move(report);
+  return scan;
 }
 
 }  // namespace packguard::orchestrator

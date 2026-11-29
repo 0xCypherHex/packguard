@@ -114,10 +114,50 @@ struct ArMember {
   friend bool operator==(const ArMember&, const ArMember&) = default;
 };
 
+// Package relationship fields (Phase 4C): Debian control fields and the
+// install-time relation keys of an Arch .PKGINFO (depend, optdepend,
+// conflict, provides, replaces).
+enum class RelationField : std::uint8_t {
+  Depends = 0,     // Debian Depends, Arch depend
+  PreDepends = 1,  // Debian Pre-Depends
+  Recommends = 2,
+  Suggests = 3,
+  Enhances = 4,
+  Breaks = 5,
+  Conflicts = 6,   // Debian Conflicts, Arch conflict
+  Replaces = 7,    // Debian Replaces, Arch replaces
+  Provides = 8,    // Debian Provides, Arch provides
+  OptDepends = 9,  // Arch optdepend (package part only, the description is dropped)
+};
+inline constexpr std::uint8_t kRelationFieldMax = static_cast<std::uint8_t>(RelationField::OptDepends);
+
+// One relation as written by the packager: a Debian comma-separated element
+// ("libc6 (>= 2.36)", alternatives "a | b" stay one element) or one Arch
+// .PKGINFO value ("glibc>=2.38"). Whitespace runs are collapsed to one space;
+// bytes outside printable ASCII are written as \xNN and a backslash as \\,
+// so `text` is always printable ASCII of at most kMaxRelationBytes.
+struct PackageRelation {
+  RelationField field{RelationField::Depends};
+  std::string text;
+
+  friend bool operator==(const PackageRelation&, const PackageRelation&) = default;
+};
+
+[[nodiscard]] std::string_view to_string(RelationField value) noexcept;
+
+// Normalises one relation as described for PackageRelation::text. Returns
+// nullopt for an element that is empty after trimming.
+[[nodiscard]] std::optional<std::string> normalize_relation_text(std::string_view raw);
+
 struct PackageMetadata {
   std::optional<std::string> name;
   std::optional<std::string> version;
   std::optional<std::string> architecture;
+  // Phase 4C: package relations in file order (Debian: first paragraph of
+  // control; Arch: .PKGINFO). PKGBUILD directories record none.
+  std::vector<PackageRelation> relations{};
+  // More than kMaxPackageRelations relations: only the first are recorded.
+  bool relations_truncated{false};
 
   friend bool operator==(const PackageMetadata&, const PackageMetadata&) = default;
 };
@@ -153,6 +193,8 @@ inline constexpr std::size_t kMaxMetadataValueBytes = 256;
 inline constexpr std::size_t kMaxArtifactNameBytes = 255;
 inline constexpr std::size_t kMaxDebFormatVersionBytes = 16;
 inline constexpr std::uint32_t kMaxEntryMode = 07777;
+inline constexpr std::size_t kMaxPackageRelations = 4096;
+inline constexpr std::size_t kMaxRelationBytes = 1024;
 
 // Name of the workspace blob holding the payload of entry `index`.
 [[nodiscard]] std::string blob_name(std::uint32_t index);

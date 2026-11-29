@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# Invalid test rule pack: reuses the identifier of a Phase 4A analyzer rule,
+# which would make an allowlist entry for ELF-HARD-001 ambiguous.
+
+schema_version = 1
+
+[[rule]]
+id = "ELF-HARD-001"
+severity = "low"
+confidence = "low"
+rationale = "Attempts to shadow a built-in ELF rule."
+[rule.match]
+on = "command"
+commands = ["execstack"]

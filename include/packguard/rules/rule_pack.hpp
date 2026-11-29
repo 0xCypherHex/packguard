@@ -144,6 +144,8 @@ inline constexpr std::size_t kMaxRuleSourceBytes = 1024;
 // Rule identifiers of the container, ELF, filesystem and supply-chain
 // analyzers; reserved in the same way.
 [[nodiscard]] std::span<const std::string_view> builtin_analyzer_rule_ids() noexcept;
+// Phase 4C: rule identifiers of the diff engine (DIFF-*); reserved likewise.
+[[nodiscard]] std::span<const std::string_view> builtin_diff_rule_ids() noexcept;
 
 // Structural validation of one rule: identifier grammar, enumerations,
 // bounds, a complete matcher, and regular expressions that compile within
@@ -151,8 +153,8 @@ inline constexpr std::size_t kMaxRuleSourceBytes = 1024;
 [[nodiscard]] Result<void> validate_rule(const ScriptRule& rule);
 
 // validate_rule for every rule, plus the pack-wide bounds and unique
-// identifiers (also distinct from builtin_script_rule_ids() and
-// builtin_analyzer_rule_ids()).
+// identifiers (also distinct from builtin_script_rule_ids(),
+// builtin_analyzer_rule_ids() and builtin_diff_rule_ids()).
 [[nodiscard]] Result<void> validate_rule_pack(const RulePack& pack);
 
 }  // namespace packguard::rules

@@ -7,7 +7,7 @@ PackGuard (`packguard`) audits packages for security problems **before they are 
 
 It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. When it is unsure, it fails closed: if an artifact could not be fully analysed, PackGuard never reports it as clean.
 
-## Status: Phase 4A (ELF hardening, filesystem, capability and supply-chain analyzers)
+## Status: Phase 4 complete (4C: `packguard diff` version comparison engine)
 
 | Component | State |
 |---|---|
@@ -25,11 +25,12 @@ It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. 
 | ELF hardening analyzer (libelf over bounded in-memory images; exec stack, W+X, RPATH/RUNPATH, PIE/RELRO, packers, malformation) | ✅ Phase 4A |
 | Filesystem and capability analyzer (setuid/setgid, world-writable, ownership, sensitive paths, `security.capability` xattrs decoded in Worker A) | ✅ Phase 4A |
 | Supply-chain analyzer (PKGBUILD `source=()` integrity, `Replaces`/`Provides`/`Conflicts` over core packages) | ✅ Phase 4A |
-| Perl maintainer scripts and the `diff` analyzer | Phase 4B |
+| Perl maintainer script analyzer (bounded non-executing lexer; dynamic code, commands, network, decode-to-exec; commands and file operations judged by the shell analyzer's rule pack) | ✅ Phase 4B |
+| `packguard diff <old> <new>`: two complete sandboxed analyses, finding delta (added/escalated/unchanged/resolved), attack-surface delta, ELF hardening regressions, package relations and version order; terminal, JSON and SARIF (`baselineState`) diff reports | ✅ Phase 4C |
 
-Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, every ELF binary, file modes, owners and capabilities, and package metadata, and the result is a full verdict (exit 0/10/20/30).
+Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, every ELF binary, file modes, owners and capabilities, and package metadata, and the result is a full verdict (exit 0/10/20/30). `packguard diff` runs that complete analysis for both package versions and judges what the new version introduces (see "Package diff" below).
 
-**Coverage gate.** PackGuard never reports an artifact as clean without analysing it. Install-time content that this build cannot verify still goes through the complete sandboxed analysis and then fails closed with **exit code 2** (`internal_analyzer_unavailable`); the error lists exactly what was not analysed and summarises the findings. Today that is: script members that are not regular files (a symlinked `.INSTALL`), scripts for other interpreters (`#!/usr/bin/perl`, `#!/usr/bin/python3`, zsh), scripts that tree-sitter-bash cannot parse the way bash would (see "Parser differentials" below) or that exceed the analysis limits, and every `diff` (until the Phase 4B diff analyzer).
+**Coverage gate.** PackGuard never reports an artifact as clean without analysing it. Install-time content that this build cannot verify still goes through the complete sandboxed analysis and then fails closed with **exit code 2** (`internal_analyzer_unavailable`); the error lists exactly what was not analysed and summarises the findings. Today that is: script members that are not regular files (a symlinked `.INSTALL`), scripts for interpreters other than a Bourne shell or perl (`#!/usr/bin/python3`, zsh, an ELF), scripts that tree-sitter-bash cannot parse the way bash would (see "Parser differentials" below) or that exceed the analysis limits, Perl maintainer scripts the Perl analyzer cannot verify statically (see "Perl maintainer scripts" below: obfuscated, eval-packed, source-filtered or ambiguous code). A `diff` fails closed (exit 2) when either of its two packages has such content or any container, sandbox or protocol failure.
 
 ## Sandbox architecture
 
@@ -51,8 +52,12 @@ packguard (supervisor; may run as root; never parses artifact content)
       AST script analyzer over manifest.script_entries (blobs re-hashed first)
       ELF hardening analyzer over manifest.elf_candidates (blobs re-hashed first)
       filesystem / capability / supply-chain analyzer over the manifest
-      → WorkerFindings batches (≤ 4 MiB each) + per-script coverage records
-      → supervisor re-validates (caps, digest binding, coverage) → coverage gate → scorer
+      → WorkerFindings batches (≤ 4 MiB each) + per-script coverage records + per-ELF summaries
+      → supervisor re-validates (caps, digest binding, coverage, ELF summaries) → coverage gate → scorer
+
+packguard diff <old> <new>: the complete Worker A + Worker B run above for <old>, then for <new>
+      (separate workspaces and workers) → both coverage gates → supervisor-side diff engine over the
+      two validated results (never over artifact bytes) → diff assessment → reporters
 ```
 
 Each worker is a `fork()` of the single-threaded supervisor. Before it reads any untrusted byte, it:
@@ -134,9 +139,28 @@ args_regex = '(^|//)artifacts\.example\.org(/|$)'
 
 `file_operation` rules match normalised targets of redirects, `tee`, `cp`/`mv`/`install`, `ln`, `sed -i`, `dd of=`, `truncate`, `rm`, `chmod`/`chown`/`setcap`, `mkdir`, downloads and `crontab` (`operations`, `path_exact`, `path_prefix`, `path_regex`, `content_regex`, `include_staged`). `string` rules match string literals (`contains`, `regex`). Patterns use PCRE2 in byte mode, interpreted (no JIT), with match, depth and heap limits; a pattern that exhausts its budget fails the scan closed instead of silently not matching.
 
+### Perl maintainer scripts
+
+Debian maintainer scripts whose `#!` line names perl (debconf `config` scripts, the `installdeb-wordlist`/`installdeb-ispell` scripts of every dictionary package, postfix and console-data `config`, ...) are analysed by a dedicated analyzer in Worker B (`include/packguard/analyzers/perl_analyzer.hpp`). Nothing is executed. Perl cannot be parsed completely without running it, so the analyzer certifies a script only when its token stream is unambiguous and every construct that could hide code is resolved; everything else is a coverage gap (exit 2).
+
+* **Lexer** (`perl_lexer.hpp`). Bounded and iterative: quote-like operators with any delimiter, here-documents (`<<"X"`, `<<'X'`, `<<~X`, `` <<`X` ``, several per line), POD, `__END__`/`__DATA__`, regular expressions versus division, prototypes, `${name}` normalisation. Interpolating bodies are split into text and expressions; subscripts, `${ }` and `@{[ ]}` blocks and `s///e` replacements are lexed as code of their own, and constant strings given to `eval` or `s///ee` are analysed as nested code (depth 3). Refused (exit 2): unterminated or unbalanced constructs, non-ASCII bytes or control characters in code, `?PATTERN?`, `format`, alphanumeric or ambiguous delimiters, regex code blocks `(?{ })`, POD inside a statement.
+* **Facts.** Modules (`use`, `no`, `require`, `use parent`/`base`, `-M` on the `#!` line), strict refs, `use constant`, `sprintf`/`File::Spec->catfile` path assembly, and scalars with a statically known value: a single `my $x = EXPR` whose other uses are all pure reads (no aliasing through user-sub arguments, `foreach`, `map`/`grep`, references, `s///`, `chomp` and other modifying builtins; `open`, `read` and friends only store into their handle/buffer argument). String eval of computed text disables variable folding.
+* **Commands and file operations** (`system`, `exec`, backticks, `qx`, `readpipe`, piped `open`, IPC::Open2/3, IPC::System::Simple, IPC::Cmd, IPC::Run, IO::Pipe; `open` for writing, `sysopen`, `unlink`, `rename`, `link`, `symlink`, `chmod`, `chown`, `mkdir`, `rmdir`, `truncate`, File::Copy, File::Path, File::Slurp/Slurper, Path::Tiny, IO::File) are rendered as equivalent shell commands (known text verbatim, computed parts as `${perl_NAME}`, `$ENV{X}` as `${X}`, data printed to a handle as `printf` input, data printed to a piped interpreter as its standard input) and judged by the Phase 3 shell analyzer with the same rule pack, administrator packs included. So `open(my $fh, '>>', '/etc/ld.so.preload')` is `AST-PERSIST-001`, a sudoers drop-in `AST-SEC-001`, `"$ENV{HOME}/.ssh/authorized_keys"` `AST-PERSIST-009`, `system("curl … | sh")` `AST-NET-001`, at the line of the Perl statement.
+
+| Rule | Severity | Detects |
+|---|---|---|
+| `PERL-EXEC-001` | high (critical with network access) | string `eval` of computed text, `s///ee`, `do`/`require` of a computed, relative or writable file, `use lib`/`-I`/`@INC` entries that are computed, relative or writable, `use if` with a computed module, `dl_load_file` |
+| `PERL-EXEC-002` | high (critical with network access); low/medium for `open` with a computed name/mode | a command whose program is computed at run time, an interpreter fed through a pipe with data the analyzer cannot see, `syscall`, references to `system`/`exec`/`readpipe` and to IPC command runners (`\&IPC::Cmd::run`, `->can('run')`) |
+| `PERL-NET-001` | high, critical when the script also runs computed code or commands | `IO::Socket*` (not `::UNIX`), `Socket`, `LWP*`, `HTTP::Tiny`, `Net::HTTP`, `Net::FTP`, `Net::DNS`, `WWW::Mechanize`, `Mojo::UserAgent`, ... and the socket builtins |
+| `PERL-OBF-001` | critical, and a coverage gap | decoded or packed data (`pack`/`unpack`, MIME::Base64, `uncompress`, `chr`/`reverse` assembly, `tr///` rotations, through variables) given to `eval`, to a command or to a piped interpreter |
+
+`AST-UNI-001` (Trojan Source, whole file, also for scripts that are not certified) and `AST-OBF-004` (high-entropy literals) run on Perl scripts unchanged. Further gaps: an interpreter other than `/usr/bin/perl`, `/bin/perl`, `/usr/bin/perl5.X` or perl through `/usr/bin/env`; `#!` switches `-x`, `-d`, `-e` or unknown ones; source filters and syntax extensions (`Filter::*`, `Switch`, `Acme::*`, `Inline`, `Devel::Declare`, `Keyword::*`, `use encoding`, `use subs`, `use re 'eval'`); `CORE::GLOBAL::`; symbolic code references (`&{"name"}`, `$f->()`, `*{"..."}`) without `use strict` (refs) or `use v5.12`+; and every limit (1 000 000 tokens, depth 256, 4096 code regions, 16 MiB of lexed code, 20 000 commands and file operations, 2 MiB of rendered shell).
+
+A sweep over 51 Perl maintainer scripts from the Ubuntu 24.04 archive (dictionaries-common, postfix, console-data, miscfiles and 47 `w*`/`i*` dictionary packages) certified all of them with no finding.
+
 ### Output bounds and digest binding
 
-Each script yields at most 64 findings per rule (a final note counts the omitted ones), each artifact at most 4096 script findings, and the supervisor enforces 256 findings per rule and 8192 in total. Findings travel in `WorkerFindings` frames of at most 4 MiB, so a noisy script never trips the 16 MiB frame limit. Every script finding carries the SHA-256 of its **script member** (`entry.sha256`), not of the package file: a hash-pinned allowlist entry survives a rebuild that leaves the script untouched and stops applying after any one-byte change to it.
+Each script (shell or Perl) yields at most 64 findings per rule (a final note counts the omitted ones), each artifact at most 4096 script findings, and the supervisor enforces 256 findings per rule and 8192 in total. Findings travel in `WorkerFindings` frames of at most 4 MiB, so a noisy script never trips the 16 MiB frame limit. Every script finding carries the SHA-256 of its **script member** (`entry.sha256`), not of the package file: a hash-pinned allowlist entry survives a rebuild that leaves the script untouched and stops applying after any one-byte change to it.
 
 ### Parser differentials
 
@@ -175,6 +199,30 @@ The filesystem rules look at what is installed (a `.deb`'s `data.tar`, a `.pkg.t
 ### Output bounds
 
 Every analyzer has a fixed share of the worker's finding budget, checked at compile time against the IPC cap of 8192: container 5 × 256, scripts 4096, ELF 1024 (200 per rule), filesystem and supply chain 1024 (140 per rule). When a rule overflows, a more severe newcomer replaces the least severe kept finding, so the findings that decide the exit code are never dropped, and the last kept finding counts the omitted ones. The supervisor re-checks the per-category totals and the digest binding of every category: script and ELF findings must name their member and carry its digest, filesystem findings must name an installed entry, container findings must carry the artifact digest.
+
+## Package diff
+
+`packguard diff <old> <new>` compares a previously trusted package (`<old>`, the *baseline*) with the version about to be installed (`<new>`, the *candidate*). Both must be the same kind (`.deb` or `.pkg.tar.*`).
+
+* **Two complete analyses.** Each package goes through Worker A and Worker B exactly like `packguard scan`, one after the other, each with its own workspace and workers. The coverage gate applies to both: content no analyzer verifies in *either* package (a Python maintainer script, unverifiable Perl, an unparsable script), or any container, sandbox or protocol failure of either run, fails the diff closed with exit 2, and the message names the package (`baseline (old) package: …` / `candidate (new) package: …`).
+* **No untrusted parsing in the supervisor.** The diff engine (`include/packguard/diff/diff_engine.hpp`) runs in the supervisor and reads only the two validated results: the manifests (now carrying the package relations Worker A parsed), the findings, the per-script coverage records, and one validated ELF summary per ELF member (classification and hardening weakness bits, reported by Worker B). It never opens an archive, script or ELF file.
+* **Finding delta.** Findings are matched by `(rule, member path, evidence)`, with what changes between builds removed from the evidence (source lines and columns, "N more occurrences omitted" notes, the package file name; ELF findings are matched by rule and member alone, because the ELF analyzer reports at most one finding per rule and binary). Payload text such as a download URL is never normalised. Each candidate finding is **added** (new), **escalated** (more severe than in the baseline) or **unchanged** (pre-existing, as severe or less); baseline findings without a counterpart are **resolved**.
+* **Exit code and verdict.** Only unsuppressed *added* and *escalated* findings set the exit code (0/10/20/30), the verdict and the risk score. Unchanged findings are pre-existing risks the operator already accepted with the baseline; they stay in every report, marked, but do not count. The allowlist works as for scans: a pin on the new member's digest suppresses a finding of the new version.
+* **Attack-surface delta.** Install-time scripts added, removed or modified (SHA-256, analyzer); setuid/setgid bits and file capabilities gained; world-writable entries added; persistence locations added or modified; ELF objects added, removed or rebuilt; ELF hardening regressions; package name, architecture, version order and relations (`Depends`, `Pre-Depends`, `Recommends`, `Suggests`, `Enhances`, `Breaks`, `Conflicts`, `Replaces`, `Provides`; Arch `depend`, `optdepend`, `conflict`, `provides`, `replaces`). Versions are ordered with dpkg's and libalpm's algorithms.
+
+| Rule | Severity | Detects (in the candidate, compared with the baseline) |
+|---|---|---|
+| `DIFF-ELF-001` | high (critical if privileged) | a binary that lost NX (an executable stack or a writable+executable segment appeared), lost PIE, or whose library search path became dangerous |
+| | medium (high if privileged) | lost RELRO, lost BIND_NOW (privileged executables), or no longer a Linux userland object the hardening rules can check |
+| `DIFF-PERSIST-001` | medium | a new dynamic-linker, sudo, PAM configuration, SSH, polkit, package-manager hook, repository/key, shell-startup, login, udev, kernel-module, sysctl, binfmt or systemd-generator location |
+| | low | a new systemd unit or preset, init script, cron job, tmpfiles rule, logrotate script, D-Bus service, desktop autostart, network hook or PAM module |
+| `DIFF-SCRIPT-001` | low | a new install-time script, or a script whose interpreter changed (shell ↔ perl) |
+| `DIFF-META-001` | medium | the package name or architecture changed: not an upgrade of the same package |
+| `DIFF-META-002` | medium (low for a repackaging) | a downgrade (rollback), or the same version with other content (low when only the archive bytes differ and every member is identical) |
+
+*Privileged* means a setuid/setgid bit or file capabilities on the new member. Diff findings are bound to the candidate's member digest (or the candidate artifact for package-level and link findings) and quote the baseline digest in their evidence. They have their own budget (150 per rule, 768 in total; with the worker shares that is exactly the 8192 IPC cap), and every attack-surface list keeps at most 1024 items and counts the rest.
+
+**Reports.** The terminal report shows both packages, the version change (`[upgrade]`, `[DOWNGRADE]`, …), the verdict and exit code for what the candidate introduces, the attack surface, and the findings grouped as introduced, pre-existing, resolved and suppressed. JSON diff reports (`completed_diff_report` in the schema) add a `delta` object to every finding (`kind`, baseline severity, digest and location) and a `diff` object (delta counts, metadata and relations, attack surface). SARIF results carry `baselineState` (`new`, `updated`, `unchanged`, `absent`); resolved findings point into a second `BASELINEROOT` and have `kind: "pass"`, and the run properties carry the same `diff` object.
 
 ## Building
 
@@ -249,6 +297,10 @@ cmake --build build-fuzz
 ./build-fuzz/fuzz/fuzz_toml_rules         -max_total_time=300 rules/default/
 # ELF analyzer: first byte selects condensed mode, privilege, architecture, install path
 ./build-fuzz/fuzz/fuzz_elf_analyzer       -max_total_time=600 -max_len=262144 elf-seeds/
+# Perl analyzer: first byte selects small limits (bit 0), no Bash grammar (bit 1), env #! (bit 2)
+./build-fuzz/fuzz/fuzz_perl_analyzer      -max_total_time=600 perl-seeds/
+# diff path: first byte selects version ordering (0), relation parsing (1) or the diff engine (2)
+./build-fuzz/fuzz/fuzz_diff_engine        -max_total_time=600
 ```
 
 ## Usage
@@ -276,7 +328,7 @@ packguard verify-rules           [--rules-dir DIR]
 | `1` | Operational error (bad CLI usage, I/O failure, invalid or insecure policy or rule pack) |
 | `2` | Security fail-closed abort (malformed archive, decompression bomb, worker crash, timeout, sandbox failure, IPC protocol violation, content this build cannot analyse) |
 
-Only the most severe finding that is *not* suppressed by the allowlist sets the exit code. When `scan-hook` checks several targets, the worst result wins. Errors rank above findings, so one unanalysable package cannot hide behind another package's clean result.
+Only the most severe finding that is *not* suppressed by the allowlist sets the exit code; for `diff`, only the findings the new package introduces (added or escalated) count. When `scan-hook` checks several targets, the worst result wins. Errors rank above findings, so one unanalysable package cannot hide behind another package's clean result.
 
 ### Profiles and verdicts
 
@@ -307,8 +359,8 @@ reason       = "postinst restarts the vendor's own firewall helper (TICKET-5678)
 ## Report formats
 
 * **terminal**: colours are on only when stdout is a TTY, `NO_COLOR` is unset, and `TERM` is not `dumb`. All text that comes from packages goes through a sanitiser first, which neutralises ANSI/OSC escape sequences, C1 controls, Unicode bidi overrides and malformed UTF-8.
-* **json**: versioned document (`schema_version: "1.0"`), specified by [`schema/report-1.0.schema.json`](schema/report-1.0.schema.json). Errors produce a document with `"status": "error"`.
-* **sarif**: SARIF 2.1.0, for code-scanning dashboards. Suppressed findings carry SARIF `suppressions` entries.
+* **json**: versioned document (`schema_version: "1.0"`), specified by [`schema/report-1.0.schema.json`](schema/report-1.0.schema.json). Errors produce a document with `"status": "error"`; `packguard diff` produces `completed_diff_report` documents (per-finding `delta`, a `diff` object).
+* **sarif**: SARIF 2.1.0, for code-scanning dashboards. Suppressed findings carry SARIF `suppressions` entries; diff results carry `baselineState`.
 
 ## Repository layout
 
@@ -323,6 +375,8 @@ include/packguard/ingestion/     Magic bytes, PackageManifest, libarchive reader
 include/packguard/analyzers/     Container integrity analyzer; Bash AST wrapper, script model,
                                  text scanning, AST script analyzer; ELF hardening analyzer;
                                  filesystem/capability/supply-chain analyzer; finding budget
+include/packguard/diff/          Package diff engine (finding delta, attack surface, DIFF-* rules),
+                                 dpkg/libalpm version ordering
 include/packguard/reporting/     Terminal / JSON / SARIF reporters, sanitiser
 include/packguard/orchestrator/  Scan pipeline, hook input parsing
 src/                             Implementations, CLI (src/cli), main

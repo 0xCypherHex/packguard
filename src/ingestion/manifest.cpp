@@ -114,6 +114,72 @@ std::string_view to_string(ArMemberRole value) noexcept {
   return "invalid";
 }
 
+std::string_view to_string(RelationField value) noexcept {
+  switch (value) {
+    case RelationField::Depends:
+      return "depends";
+    case RelationField::PreDepends:
+      return "pre-depends";
+    case RelationField::Recommends:
+      return "recommends";
+    case RelationField::Suggests:
+      return "suggests";
+    case RelationField::Enhances:
+      return "enhances";
+    case RelationField::Breaks:
+      return "breaks";
+    case RelationField::Conflicts:
+      return "conflicts";
+    case RelationField::Replaces:
+      return "replaces";
+    case RelationField::Provides:
+      return "provides";
+    case RelationField::OptDepends:
+      return "optdepends";
+  }
+  return "invalid";
+}
+
+std::optional<std::string> normalize_relation_text(std::string_view raw) {
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  constexpr std::string_view kEllipsis = "...";
+  std::string out;
+  bool pending_space = false;
+  for (const char c : raw) {
+    const auto u = static_cast<unsigned char>(c);
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      pending_space = !out.empty();
+      continue;
+    }
+    std::string piece;
+    if (c == '\\') {
+      piece = "\\\\";
+    } else if (u < 0x21 || u > 0x7e) {
+      piece = std::string("\\x") + kHex[u >> 4U] + kHex[u & 0x0fU];
+    } else {
+      piece.push_back(c);
+    }
+    const std::size_t need = piece.size() + (pending_space ? 1U : 0U);
+    if (out.size() + need > kMaxRelationBytes) {
+      // Keep the result bounded and visibly cut.
+      while (out.size() + kEllipsis.size() > kMaxRelationBytes) {
+        out.pop_back();
+      }
+      out += kEllipsis;
+      return out;
+    }
+    if (pending_space) {
+      out.push_back(' ');
+      pending_space = false;
+    }
+    out += piece;
+  }
+  if (out.empty()) {
+    return std::nullopt;
+  }
+  return out;
+}
+
 std::string blob_name(std::uint32_t index) {
   std::array<char, 32> buf{};
   const int n = std::snprintf(buf.data(), buf.size(), "%08u.blob", index);
@@ -384,6 +450,27 @@ Result<void> validate_manifest(const PackageManifest& m, std::uint64_t max_extra
   }
   if (m.format != PackageFormat::Pkgbuild && !md.name.has_value()) {
     return invalid("binary package without a package name");
+  }
+  // Phase 4C: package relations (normalised by Worker A, see PackageRelation).
+  if (md.relations.size() > kMaxPackageRelations) {
+    return invalid("too many package relations");
+  }
+  if (md.relations_truncated && md.relations.size() != kMaxPackageRelations) {
+    return invalid("package relations marked truncated below the limit");
+  }
+  for (const PackageRelation& rel : md.relations) {
+    if (static_cast<std::uint8_t>(rel.field) > kRelationFieldMax) {
+      return invalid("package relation field out of range");
+    }
+    if (rel.text.empty() || rel.text.size() > kMaxRelationBytes || rel.text.front() == ' ' ||
+        rel.text.back() == ' ' || rel.text.find("  ") != std::string::npos ||
+        !std::all_of(rel.text.begin(), rel.text.end(),
+                     [](char c) { return c >= 0x20 && c < 0x7f; })) {
+      return invalid("package relation is empty, too long or not normalised printable ASCII");
+    }
+  }
+  if (m.format == PackageFormat::Pkgbuild && !md.relations.empty()) {
+    return invalid("package relations recorded for a PKGBUILD directory");
   }
 
   if (m.format == PackageFormat::Deb) {

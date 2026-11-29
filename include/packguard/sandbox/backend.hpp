@@ -15,13 +15,24 @@
 // Coverage gate: findings are only reported as a completed scan when every
 // kind of install-time executable content in the artifact was analysed by
 // this build. Phase 3 analyses Debian maintainer scripts, Arch .INSTALL and
-// *.install scriptlets and PKGBUILDs. A script that is not a regular file,
-// or whose content the analyzer could not fully judge (an interpreter other
-// than a Bourne-family shell, unparsable or parser-inconsistent syntax,
-// size/nesting limits), remains a gap, and so does every `diff`: the scan
-// then fails closed with InternalAnalyzerUnavailable (exit code 2) after the
-// full sandboxed analysis has run; the error lists what was not analysed and
-// summarises the findings. Such an artifact is never reported as clean.
+// *.install scriptlets and PKGBUILDs; Phase 4B adds Perl maintainer scripts.
+// A script that is not a regular file, or whose content the analyzers could
+// not fully judge (an interpreter other than a Bourne-family shell or perl,
+// unparsable or parser-inconsistent syntax, obfuscated or unverifiable Perl,
+// size/nesting limits), remains a gap: the scan then fails closed with
+// InternalAnalyzerUnavailable (exit code 2) after the full sandboxed analysis
+// has run; the error lists what was not analysed and summarises the
+// findings. Such an artifact is never reported as clean.
+//
+// Phase 4C (`packguard diff <old> <new>`): both packages run through the
+// complete Worker A + Worker B analysis, one after the other, each with its
+// own workspace and workers. The coverage gate applies to BOTH: a gap in
+// either package fails the diff closed (exit 2), and so does any container,
+// sandbox or protocol failure of either run. On success analyze() returns
+// the two validated snapshots (manifest, findings, coverage, ELF summaries)
+// in AnalysisOutput::diff; the supervisor-side diff engine
+// (packguard/diff/diff_engine.hpp) compares them. No artifact byte is ever
+// read by the supervisor.
 #pragma once
 
 #include <filesystem>
@@ -33,6 +44,7 @@
 #include <vector>
 
 #include <packguard/analyzers/coverage.hpp>
+#include <packguard/analyzers/elf_summary.hpp>
 #include <packguard/core/finding.hpp>
 #include <packguard/core/result.hpp>
 #include <packguard/ingestion/manifest.hpp>
@@ -63,6 +75,8 @@ struct ContainerRun {
   std::vector<std::string> warnings;
   // One record per manifest.script_entries item, in the same order.
   std::vector<analyzers::ScriptCoverage> script_coverage;
+  // Phase 4C: one record per manifest.elf_candidates item, in the same order.
+  std::vector<analyzers::ElfSummaryRecord> elf_summaries{};
 };
 
 class SandboxedAnalysisBackend final : public orchestrator::AnalysisBackend {
@@ -102,15 +116,27 @@ class SandboxedAnalysisBackend final : public orchestrator::AnalysisBackend {
     const std::vector<analyzers::ScriptCoverage>& coverage);
 
 // Supervisor-side check of the worker's coverage report: exactly one record
-// per manifest.script_entries item, in order. InternalProtocol otherwise.
+// per manifest.script_entries item, in order; `Analyzed` only for regular
+// entries that are not ELF files; ScriptAnalyzer::Perl only for Debian
+// maintainer scripts (control.tar) that Worker A classified as #! scripts.
+// InternalProtocol otherwise.
 [[nodiscard]] Result<void> validate_script_coverage(
     const ingestion::PackageManifest& manifest,
     const std::vector<analyzers::ScriptCoverage>& coverage);
+
+// Supervisor-side check of the worker's ELF summaries (Phase 4C): exactly one
+// record per manifest.elf_candidates item, in order, each consistent with its
+// entry (analyzers::elf_summary_problem). InternalProtocol otherwise.
+[[nodiscard]] Result<void> validate_elf_summaries(
+    const ingestion::PackageManifest& manifest,
+    const std::vector<analyzers::ElfSummaryRecord>& summaries);
 
 // Supervisor-side check of worker findings: field bounds (validate_finding),
 // at most analyzers::kMaxFindingsPerRule per rule and ipc::kMaxWorkerFindings
 // in total, and digest binding (container findings to the artifact or a
 // member, script findings to the digest of the script entry they name).
+// Phase 4C: a worker never emits Category::Diff findings; those come only
+// from the supervisor's diff engine.
 [[nodiscard]] Result<void> validate_worker_findings(const std::vector<Finding>& findings,
                                                     const ingestion::PackageManifest& manifest,
                                                     const Sha256Digest& artifact);

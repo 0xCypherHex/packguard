@@ -92,6 +92,7 @@
 #include <vector>
 
 #include <packguard/analyzers/container_analyzer.hpp>
+#include <packguard/analyzers/elf_summary.hpp>
 #include <packguard/core/finding.hpp>
 #include <packguard/core/result.hpp>
 #include <packguard/core/sha256.hpp>
@@ -122,19 +123,7 @@ inline constexpr std::size_t kMaxElfStringBytes = 4096;
 inline constexpr std::uint64_t kMaxElfSections = 1U << 18U;
 inline constexpr double kUnprivilegedHygieneWeight = 0.2;
 
-enum class ElfObjectKind : std::uint8_t {
-  Executable,     // ET_EXEC userland program (no PIE)
-  PieExecutable,  // ET_DYN with PT_INTERP (or DF_1_PIE)
-  SharedObject,   // ET_DYN library or plugin (also static-pie without PT_INTERP)
-  StaticImage,    // ET_EXEC/ET_DYN without Linux userland markers (firmware, boot images)
-  Relocatable,    // ET_REL: object files, kernel modules
-  DebugInfo,      // separate debug info under /usr/lib/debug
-  Foreign,        // machine incompatible with the package architecture
-  Other,          // ET_CORE, OS/processor-specific types
-  Malformed,
-};
-
-[[nodiscard]] std::string_view to_string(ElfObjectKind kind) noexcept;
+// ElfObjectKind, ElfWeakness and ElfSummaryRecord: packguard/analyzers/elf_summary.hpp.
 
 // Per-object facts consumed by the filesystem analyzer (FS-PERM-001 is
 // critical when a setuid/setgid ELF is weakly hardened).
@@ -143,11 +132,32 @@ struct ElfSummary {
   bool userland{false};  // the hardening rules were applied
   bool go{false};
   std::vector<std::string> weaknesses;  // "executable stack", "no PIE", ...
+  std::uint32_t weakness_bits{0};       // the same weaknesses as ElfWeakness bits (Phase 4C)
+
+  // Records a weakness as text (one entry per occurrence, as in Phase 4A)
+  // and as a bit.
+  void add(ElfWeakness weakness) {
+    weakness_bits |= bit(weakness);
+    weaknesses.emplace_back(to_string(weakness));
+  }
 
   [[nodiscard]] bool weak() const noexcept {
     return kind == ElfObjectKind::Malformed || !weaknesses.empty();
   }
 };
+
+// The record the static-analysis worker sends to the supervisor for the
+// elf_candidates entry `entry_index`.
+[[nodiscard]] ElfSummaryRecord to_record(std::uint32_t entry_index, const ElfSummary& summary);
+
+// Supervisor-side consistency check of a record received from the worker
+// for `entry` (the elf_candidates entry it names): the classification, the
+// userland flag and the weakness bits must be a combination the analyzer can
+// produce (hardening weaknesses only for userland objects, "no PIE" only for
+// ET_EXEC executables, "no BIND_NOW" only for privileged executables, ...).
+// nullopt when consistent, otherwise what is wrong.
+[[nodiscard]] std::optional<std::string> elf_summary_problem(const ElfSummaryRecord& record,
+                                                             const ingestion::ManifestEntry& entry);
 
 struct ElfObjectContext {
   std::string artifact_path;  // display path of the member ("data/usr/bin/x")

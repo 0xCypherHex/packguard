@@ -53,6 +53,7 @@
 #include <packguard/analyzers/bash_ast.hpp>
 #include <packguard/analyzers/container_analyzer.hpp>
 #include <packguard/analyzers/coverage.hpp>
+#include <packguard/analyzers/perl_lexer.hpp>
 #include <packguard/analyzers/shell_model.hpp>
 #include <packguard/core/finding.hpp>
 #include <packguard/core/result.hpp>
@@ -103,6 +104,8 @@ struct ScriptAnalysisOptions {
   std::set<std::string> shipped_paths;
   bash::ParseLimits parse_limits;
   shell::ModelLimits model_limits;
+  // Phase 4B: Perl maintainer scripts (perl_analyzer.hpp).
+  perl::Limits perl_limits;
 };
 
 struct ScriptAnalysis {
@@ -120,7 +123,9 @@ struct ScriptAnalysis {
 
 // Analyses every script entry. Fails (InternalProtocol) only when the
 // workspace does not match the manifest; content problems are reported per
-// script in `coverage`.
+// script in `coverage`. Debian maintainer scripts whose #! line names perl
+// are analysed by the Perl analyzer (perl_analyzer.hpp) and reported with
+// ScriptAnalyzer::Perl; every other script by the shell analyzer.
 [[nodiscard]] Result<ScriptAnalysis> analyze_scripts(const ingestion::PackageManifest& manifest,
                                                      BlobSource& blobs,
                                                      const CompiledRulePack& rules,

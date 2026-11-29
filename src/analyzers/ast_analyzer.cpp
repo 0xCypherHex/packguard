@@ -11,6 +11,7 @@
 #include <utility>
 
 #include <packguard/analyzers/ast_analyzer.hpp>
+#include <packguard/analyzers/perl_analyzer.hpp>
 #include <packguard/analyzers/text_scan.hpp>
 #include <packguard/core/sha256.hpp>
 
@@ -1748,6 +1749,16 @@ Result<ScriptAnalysis> analyze_scripts(const ingestion::PackageManifest& manifes
     std::optional<std::string> unsupported;
     if (e.content == ingestion::ContentKind::Elf) {
       unsupported = "the install-time script is an ELF executable, not a shell script";
+    } else if (*kind == ScriptKind::DebianMaintainer && is_perl_script(*content)) {
+      // Phase 4B: Perl maintainer scripts (debconf config scripts and friends).
+      ScriptResult r =
+          analyze_perl_text(input, rules, options, parser ? &*parser : nullptr);
+      accept(std::move(r.findings));
+      coverage.status = r.status;
+      coverage.detail = std::move(r.detail);
+      coverage.analyzer = ScriptAnalyzer::Perl;
+      out.coverage.push_back(std::move(coverage));
+      continue;
     } else if (*kind == ScriptKind::DebianMaintainer) {
       const Interpreter interp = detect_interpreter(*content);
       if (interp.kind == InterpreterKind::Other) {

@@ -54,9 +54,22 @@ analyse exactly the same text):
 | `postinst-sshkey.deb` | key appended to `~/.ssh/authorized_keys` (root's home in a maintainer script) | `AST-PERSIST-009`, exit 30 |
 | `install-cron.pkg.tar.zst` | `.INSTALL` writes `/etc/cron.d/…` | `AST-PERSIST-003`, exit 20 |
 | `pkgbuild-curl/` | `"c"url -fsSL "$u" -o "$srcdir/stage2"` inside `build()` | `AST-NET-001` high, exit 20 |
-| `postinst-perl.deb` | `#!/usr/bin/perl` maintainer script | coverage gate, exit 2 |
+| `postinst-perl.deb` | Perl maintainer script whose code is hidden in `eval pack('H*', …)` (Phase 3: any Perl script) | `PERL-OBF-001` and coverage gate, exit 2 |
 | `install-symlink.pkg.tar.zst` | `.INSTALL` is a symlink | coverage gate, exit 2 |
 | `pkgbuild-unparsable/` | unterminated `if` | coverage gate, exit 2 |
+
+## Phase 4B fixtures (Perl maintainer scripts)
+
+The scripts come from `corpus::scripts::perl_*`, so unit tests and the sandboxed corpus see identical bytes.
+
+| Fixture | Content | Expected result |
+|---|---|---|
+| `config-perl.deb` | debconf `config` state machine (`Debconf::Client::ConfModule`, `input`/`go`/`get`/`set`/`fset`/`metaget`) and a Perl `postinst` writing its own `/etc/packguard-fixture/port.conf`, `File::Copy`, `File::Path`, `system('ldconfig')` | analysed by the Perl analyzer, no findings, exit 0 |
+| `postinst-perl-socket.deb` | `IO::Socket::INET` to 203.0.113.7:4444, reads a payload, `eval $payload` | `PERL-NET-001` + `PERL-EXEC-001` critical, exit 30 |
+| `postinst-perl-preload.deb` | `open(my $fh, '>>', $preload)` with `$preload = '/etc/ld.so.preload'` | `AST-PERSIST-001` at 8:5, exit 30; exit 0 with `policy-allow-perl-preload.toml` (pinned to the postinst member digest) |
+| `postinst-perl-curl.deb` | `system("curl -fsSL $url \| sh")` | `AST-NET-001` critical, exit 30 |
+| `postinst-perl-bidi.deb` | Trojan Source inside a string of an otherwise analysable script | `AST-UNI-001` at 4:21, exit 30 |
+| `postinst-perl-filter.deb` | `use Filter::cpp;` | coverage gate ("Filter::cpp"), exit 2 |
 
 ## Phase 4A fixtures
 
@@ -100,6 +113,8 @@ trusted input such as your own system's scripts:
 
 ```sh
 ./build/tests/packguard_script_probe deb /var/lib/dpkg/info/*.{preinst,postinst,prerm,postrm,config}
+# Phase 4B: maintainer scripts whose #! line names perl go to the Perl analyzer
+# ("[perl]" in the output), exactly as Worker B dispatches them.
 ./build/tests/packguard_script_probe pkgbuild path/to/PKGBUILD...
 ./build/tests/packguard_script_probe install path/to/*.install
 ```
@@ -123,3 +138,32 @@ cmake --build build --target packguard_corpus_gen
 ```
 
 The same files make a good seed corpus for `fuzz_archive_ingestion`.
+
+## Phase 4C: version-upgrade pairs (`packguard diff`)
+
+`upgrade_corpus()` builds the pairs below; `packguard_corpus_gen` writes them next to the
+standard corpus. They are kept out of `standard_corpus()` because `upgrade-renamed-v2.deb`
+deliberately renames the package. Every v1 is version `1.0-1`, every v2 `2.0-1`. The CLI tests
+run `packguard diff <old> <new>`; `tests/integration/test_diff.cpp` runs the same pairs
+through the pipeline with real sandboxed workers.
+
+| Old | New | Change | Expected result |
+|---|---|---|---|
+| `upgrade-clean-v1.deb` | `upgrade-clean-v2.deb` | rebuilt hardened binary, README, changelog, `Depends` change, benign postinst change | no finding, exit 0 |
+| `upgrade-clean-v1.deb` | `upgrade-download-v2.deb` | postinst downloads with `wget` and runs the file | `AST-NET-001` critical added, exit 30 |
+| `upgrade-clean-v1.deb` | `upgrade-setuid-v2.deb` | the hardened binary becomes setuid root | `FS-PERM-001` added, privilege gained, exit 20 |
+| `upgrade-clean-v1.deb` | `upgrade-execstack-v2.deb` | the binary gets an executable stack | `DIFF-ELF-001` (NX lost) and `ELF-HARD-001` added, exit 20 |
+| `upgrade-clean-v1.deb` | `upgrade-nopie-v2.deb` | the binary becomes ET_EXEC (partial RELRO) | `DIFF-ELF-001` (PIE lost), exit 20 |
+| `upgrade-unchanged-v1.deb` | `upgrade-unchanged-v2.deb` | both: an executable-stack binary (rebuilt) and a postinst `curl` download (two lines lower in v2) | `ELF-HARD-001` and `AST-NET-001` unchanged, exit 0 |
+| `upgrade-unchanged-v1.deb` | `upgrade-escalated-v2.deb` | the executable-stack binary becomes setuid root | `ELF-HARD-001` escalated (medium → high), `FS-PERM-001` critical added, exit 30 |
+| `upgrade-unchanged-v1.deb` | `upgrade-clean-v2.deb` | both findings fixed | resolved ×2, exit 0 |
+| `upgrade-clean-v1.deb` | `upgrade-python-v2.deb` | postinst rewritten in Python | coverage gap in the candidate, exit 2 |
+| `upgrade-clean-v1.deb` | `upgrade-perl-v2.deb` | postinst rewritten in (clean) Perl | `DIFF-SCRIPT-001` low (interpreter changed), exit 0 |
+| `upgrade-clean-v1.deb` | `upgrade-persistence-v2.deb` | own cron job, own systemd unit, a `profile.d` script (all silent in a scan) | `DIFF-PERSIST-001` low ×2 and medium, exit 10 |
+| `upgrade-clean-v1.deb` | `upgrade-renamed-v2.deb` | package `packguard-other` | `DIFF-META-001`, exit 10 |
+| `upgrade-clean-v2.deb` | `upgrade-clean-v1.deb` | a downgrade | `DIFF-META-002`, exit 10 |
+| `upgrade-clean-v1.pkg.tar.zst` | `upgrade-install-v2.pkg.tar.zst` | `.INSTALL` writing `/etc/cron.d`, a world-writable state directory | `AST-PERSIST-003`, `FS-PERM-002` added, exit 20 |
+
+`policy-allow-diff-elf.toml` pins `DIFF-ELF-001` to the SHA-256 of the executable-stack binary
+of `upgrade-execstack-v2.deb`; with it that diff exits 10 (the `ELF-HARD-001` finding still counts).
+

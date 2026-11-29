@@ -1,0 +1,39 @@
+# Maintainer: PackGuard Test Suite <tests@packguard.invalid>
+pkgname=packguard-fixture
+pkgver=1.2.3
+pkgrel=1
+pkgdesc="Benign PKGBUILD fixture"
+arch=('x86_64')
+url="https://packguard.invalid/"
+license=('GPL-3.0-or-later')
+depends=('glibc')
+makedepends=('cmake')
+source=("https://packguard.invalid/releases/$pkgname-$pkgver.tar.gz"
+        "fix.patch")
+sha256sums=('9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'
+            'SKIP')
+b2sums=('a71079d42853dea26e453004338670a53814b78137ffbed07603a41d76a483aa9bc33b582f77d30a65e6f29a896c0411f38312e1d66e0bf16386c86a89bea572'
+        'SKIP')
+validpgpkeys=('ABAF11C65A2970B130ABE3C479BE3E4300411886')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  patch -Np1 -i "$srcdir/fix.patch"
+}
+
+build() {
+  cmake -B build -S "$pkgname-$pkgver" \
+    -DCMAKE_BUILD_TYPE=None \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build build
+}
+
+check() {
+  ctest --test-dir build --output-on-failure
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "$pkgname-$pkgver/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 /dev/null "$pkgdir/usr/share/packguard-fixture/empty"
+}

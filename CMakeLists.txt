@@ -122,6 +122,8 @@ add_library(
   src/analyzers/finding_budget.cpp
   src/analyzers/elf_analyzer.cpp
   src/analyzers/fs_analyzer.cpp
+  src/analyzers/perl_lexer.cpp
+  src/analyzers/perl_analyzer.cpp
   src/sandbox/cancellation.cpp
   src/sandbox/ipc_frames.cpp
   src/sandbox/ipc_codec.cpp
@@ -134,6 +136,8 @@ add_library(
   src/sandbox/worker_manager.cpp
   src/sandbox/worker_roles.cpp
   src/sandbox/backend.cpp
+  src/diff/version_compare.cpp
+  src/diff/diff_engine.cpp
   src/reporting/sanitize.cpp
   src/reporting/terminal_reporter.cpp
   src/reporting/json_reporter.cpp

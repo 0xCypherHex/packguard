@@ -14,6 +14,23 @@ namespace {
 using nlohmann::json;
 
 constexpr std::string_view kPackageRootBase = "PACKAGEROOT";
+// Phase 4C: resolved findings of a diff point into the baseline package.
+constexpr std::string_view kBaselineRootBase = "BASELINEROOT";
+
+// SARIF 2.1.0 result.baselineState (3.27.24) for a diff finding.
+std::string_view baseline_state(rules::DeltaKind kind) noexcept {
+  switch (kind) {
+    case rules::DeltaKind::Added:
+      return "new";
+    case rules::DeltaKind::Escalated:
+      return "updated";
+    case rules::DeltaKind::Unchanged:
+      return "unchanged";
+    case rules::DeltaKind::Resolved:
+      return "absent";
+  }
+  return "new";
+}
 
 std::string_view sarif_level(Severity s) noexcept {
   switch (s) {
@@ -51,11 +68,16 @@ json driver_object(const json& rule_list) {
       {"name", "PackGuard"}, {"semanticVersion", std::string(kVersion)}, {"rules", rule_list}};
 }
 
-json run_skeleton(const json& rule_list) {
+json run_skeleton(const json& rule_list, bool diff = false) {
+  json bases{{std::string(kPackageRootBase),
+              json{{"description", json{{"text", diff ? "Root of the candidate (new) package"
+                                                      : "Root of the scanned package"}}}}}};
+  if (diff) {
+    bases[std::string(kBaselineRootBase)] =
+        json{{"description", json{{"text", "Root of the baseline (old) package"}}}};
+  }
   return json{{"tool", json{{"driver", driver_object(rule_list)}}},
-              {"originalUriBaseIds",
-               json{{std::string(kPackageRootBase),
-                     json{{"description", json{{"text", "Root of the scanned package"}}}}}}}};
+              {"originalUriBaseIds", std::move(bases)}};
 }
 
 json target_artifact(const TargetInfo& t) {
@@ -63,6 +85,16 @@ json target_artifact(const TargetInfo& t) {
                 {"properties", json{{"kind", std::string(to_string(t.kind))}}}};
   if (t.sha256.has_value()) {
     artifact["hashes"] = json{{"sha-256", t.sha256->to_hex()}};
+  }
+  return artifact;
+}
+
+// Phase 4C: the baseline package of a diff, as a second artifact.
+json baseline_artifact(const TargetInfo& t) {
+  json artifact{{"location", json{{"uri", percent_encode_path(t.baseline_path.value_or(""))}}},
+                {"properties", json{{"kind", "baseline"}}}};
+  if (t.baseline_sha256.has_value()) {
+    artifact["hashes"] = json{{"sha-256", t.baseline_sha256->to_hex()}};
   }
   return artifact;
 }
@@ -116,8 +148,12 @@ json build_sarif(const ScanReport& report) {
       text += " Evidence: " + f.evidence;
     }
 
-    json physical{{"artifactLocation", json{{"uri", percent_encode_path(f.artifact_path)},
-                                            {"uriBaseId", std::string(kPackageRootBase)}}}};
+    const bool resolved =
+        sf.delta.has_value() && sf.delta->kind == rules::DeltaKind::Resolved;
+    json physical{{"artifactLocation",
+                   json{{"uri", percent_encode_path(f.artifact_path)},
+                        {"uriBaseId",
+                         std::string(resolved ? kBaselineRootBase : kPackageRootBase)}}}};
     if (f.location.has_value()) {
       json region{{"startLine", f.location->line}};
       if (f.location->column != 0) {
@@ -138,6 +174,20 @@ json build_sarif(const ScanReport& report) {
                             {"artifact_sha256", f.artifact_sha256.to_hex()},
                             {"remediation", f.remediation}}},
     };
+    if (sf.delta.has_value()) {
+      result["baselineState"] = std::string(baseline_state(sf.delta->kind));
+      result["properties"]["delta"] = std::string(rules::to_string(sf.delta->kind));
+      if (sf.delta->baseline_severity.has_value()) {
+        result["properties"]["baseline_severity"] =
+            std::string(to_string(*sf.delta->baseline_severity));
+      }
+      if (resolved) {
+        // The check passes in the candidate (SARIF 3.27.9/3.27.10: a result
+        // that is not a failure has level "none").
+        result["kind"] = "pass";
+        result["level"] = "none";
+      }
+    }
     if (sf.suppression.has_value()) {
       result["suppressions"] = json::array({json{
           {"kind", "external"},
@@ -149,8 +199,12 @@ json build_sarif(const ScanReport& report) {
     results.push_back(std::move(result));
   }
 
-  json run = run_skeleton(rule_list);
+  const bool is_diff = report.diff.has_value();
+  json run = run_skeleton(rule_list, is_diff);
   run["artifacts"] = json::array({target_artifact(report.target)});
+  if (is_diff) {
+    run["artifacts"].push_back(baseline_artifact(report.target));
+  }
   run["invocations"] =
       json::array({json{{"executionSuccessful", true}, {"exitCode", to_int(a.exit_code)}}});
   run["results"] = std::move(results);
@@ -163,6 +217,12 @@ json build_sarif(const ScanReport& report) {
                               {"max_severity", a.max_severity.has_value()
                                                    ? json(std::string(to_string(*a.max_severity)))
                                                    : json(nullptr)}}}};
+  if (is_diff) {
+    // The verdict, risk score and exit code above cover only the findings
+    // the candidate introduces (baselineState "new" or "updated").
+    run["properties"]["packguard"]["diff"] = build_diff_json(*report.diff);
+    run["automationDetails"] = json{{"id", "packguard/diff/"}};
+  }
 
   return json{{"$schema", std::string(kSarifSchemaUri)},
               {"version", std::string(kSarifVersion)},

@@ -55,6 +55,12 @@ add_executable(
   unit/test_elf_analyzer.cpp
   unit/test_fs_analyzer.cpp
   unit/test_phase4_plumbing.cpp
+  # Phase 4B: Perl maintainer script analyzer
+  unit/test_perl_analyzer.cpp
+  # Phase 4C: packguard diff (diff engine, reporters, plumbing)
+  unit/test_diff_engine.cpp
+  unit/test_diff_reporters.cpp
+  unit/test_diff_plumbing.cpp
   # Exit-code normalisation: a failure is never reported as CTest's skip code 4.
   unit/catch_main.cpp)
 
@@ -90,8 +96,12 @@ add_executable(
   integration/test_isolation_primitives.cpp
   integration/test_worker_manager.cpp
   integration/test_backend.cpp
+  # Phase 4C: packguard diff end to end
+  integration/test_diff.cpp
   unit/catch_main.cpp)
 target_include_directories(packguard_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unit")
+target_compile_definitions(packguard_integration_tests
+                           PRIVATE PACKGUARD_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(packguard_integration_tests PRIVATE packguard_lib packguard_corpus
                                                           Catch2::Catch2 packguard_build_options)
 catch_discover_tests(
@@ -265,9 +275,11 @@ packguard_corpus_test(pkgbuild_escape 30 pkgbuild-escape CMD scan-pkgbuild
                       STDOUT_REGEX "CONT-ZIPSLIP-001")
 packguard_corpus_test(pkgbuild_symlinked 2 pkgbuild-symlinked CMD scan-pkgbuild
                       STDERR_REGEX "container_malformed")
+# Phase 4C: diffs are analysed; the gate now fires when either package has
+# content no analyzer verifies (here the candidate's eval-packed Perl).
 packguard_cli_test(corpus.diff_gate 2 STDERR_REGEX "package diff analysis is not available"
                    ARGS diff --policy "${PG_SANDBOX_POLICY}" "${PG_CORPUS}/clean.deb"
-                        "${PG_CORPUS}/clean-zstd.deb")
+                        "${PG_CORPUS}/postinst-perl.deb")
 
 # --- Phase 3: AST script analysis through the sandbox ----------------------
 packguard_corpus_test(script_benign_postinst 0 postinst-benign.deb STDOUT_REGEX "VERDICT: ALLOW")
@@ -368,6 +380,151 @@ packguard_cli_test(verify_rules_analyzer_ids 0 STDOUT_REGEX "analyzer rules .*FS
                    ARGS verify-rules)
 packguard_cli_test(verify_rules_analyzer_id_reused 1 STDERR_REGEX "ELF-HARD-001"
                    ARGS verify-rules --rules-dir "${PG_RULES}/analyzer_id")
+
+# --- Phase 4B: Perl maintainer scripts ----------------------------------------
+# A debconf config script plus a Perl postinst that writes its own
+# configuration and runs fixed commands: analysed, no finding.
+packguard_corpus_test(perl_debconf 0 config-perl.deb STDOUT_REGEX "VERDICT: ALLOW")
+packguard_corpus_test(perl_debconf_json 0 config-perl.deb EXTRA --format json
+                      STDOUT_REGEX "\"findings\": \\[\\]")
+packguard_corpus_test(perl_socket_eval 30 postinst-perl-socket.deb STDOUT_REGEX "PERL-NET-001")
+packguard_corpus_test(perl_socket_eval_exec 30 postinst-perl-socket.deb
+                      STDOUT_REGEX "PERL-EXEC-001")
+packguard_corpus_test(perl_preload 30 postinst-perl-preload.deb STDOUT_REGEX "AST-PERSIST-001")
+packguard_corpus_test(perl_preload_location 30 postinst-perl-preload.deb EXTRA --format json
+                      STDOUT_REGEX "\"column\": 5,[ \n]*\"line\": 8")
+packguard_corpus_test(perl_curl 30 postinst-perl-curl.deb STDOUT_REGEX "AST-NET-001")
+packguard_corpus_test(perl_bidi 30 postinst-perl-bidi.deb STDOUT_REGEX "AST-UNI-001")
+packguard_corpus_test(perl_sarif 30 postinst-perl-socket.deb EXTRA --format sarif
+                      STDOUT_REGEX "\"ruleId\": \"PERL-NET-001\"")
+# Unverifiable Perl stays a coverage gap (exit 2) and names the reason.
+packguard_corpus_test(perl_packed_gate 2 postinst-perl.deb STDERR_REGEX "eval of decoded or packed")
+packguard_corpus_test(perl_filter_gate 2 postinst-perl-filter.deb
+                      STDERR_REGEX "control/postinst.*Filter::cpp")
+packguard_corpus_test(perl_packed_json 2 postinst-perl.deb EXTRA --format json
+                      STDOUT_REGEX "\"code\": \"internal_analyzer_unavailable\"")
+# Perl findings are allow-listed by the SHA-256 of the postinst member.
+packguard_cli_test(corpus.perl_allowlisted_member 0 STDOUT_REGEX "AST-PERSIST-001"
+                   ARGS scan --non-interactive --policy "${PG_CORPUS}/policy-allow-perl-preload.toml"
+                        "${PG_CORPUS}/postinst-perl-preload.deb")
+set_tests_properties("cli.corpus.perl_allowlisted_member" PROPERTIES REQUIRED_FILES
+                                                                   "${PG_CORPUS}/.stamp")
+packguard_cli_test(verify_rules_perl_ids 0 STDOUT_REGEX "built-in rules .*PERL-OBF-001"
+                   ARGS verify-rules)
+packguard_cli_test(verify_rules_perl_id_reused 1 STDERR_REGEX "PERL-EXEC-001"
+                   ARGS verify-rules --rules-dir "${PG_RULES}/perl_id")
+# Phase 4C: a diff against unverifiable Perl (a source filter) stays gated.
+packguard_cli_test(corpus.perl_diff_gate 2 STDERR_REGEX "package diff analysis is not available"
+                   ARGS diff --policy "${PG_SANDBOX_POLICY}" "${PG_CORPUS}/config-perl.deb"
+                        "${PG_CORPUS}/postinst-perl-filter.deb")
+
+# --- Phase 4C: packguard diff over the upgrade pairs ---------------------------
+# packguard_diff_test(<name> <expected-exit> <old> <new> [STDOUT_REGEX re]
+#                     [STDERR_REGEX re] [POLICY file] [EXTRA args...])
+function(packguard_diff_test name expected old new)
+  cmake_parse_arguments(PARSE_ARGV 4 T "" "STDOUT_REGEX;STDERR_REGEX;POLICY" "EXTRA")
+  if(NOT T_POLICY)
+    set(T_POLICY "${PG_SANDBOX_POLICY}")
+  endif()
+  packguard_cli_test(
+    "diff.${name}" ${expected} STDOUT_REGEX "${T_STDOUT_REGEX}" STDERR_REGEX "${T_STDERR_REGEX}"
+    ARGS diff --non-interactive --policy "${T_POLICY}" ${T_EXTRA} "${PG_CORPUS}/${old}"
+         "${PG_CORPUS}/${new}")
+  set_tests_properties("cli.diff.${name}" PROPERTIES REQUIRED_FILES "${PG_CORPUS}/.stamp")
+endfunction()
+
+set(PG_V1 upgrade-clean-v1.deb)
+# v1 clean -> v2 clean (rebuilt binary, new relations, benign postinst change).
+packguard_diff_test(clean 0 ${PG_V1} upgrade-clean-v2.deb STDOUT_REGEX "VERDICT: ALLOW")
+packguard_diff_test(clean_upgrade 0 ${PG_V1} upgrade-clean-v2.deb
+                    STDOUT_REGEX "packguard-fixture 2\\.0-1 \\(amd64\\)  \\[upgrade\\]")
+packguard_diff_test(clean_relations 0 ${PG_V1} upgrade-clean-v2.deb
+                    STDOUT_REGEX "~ depends +\\+libc6 \\(>= 2\\.36\\)")
+packguard_diff_test(clean_no_findings 0 ${PG_V1} upgrade-clean-v2.deb
+                    STDOUT_REGEX "No findings in either package")
+# v1 clean -> v2 introducing a download, a setuid bit, an NX or PIE regression.
+packguard_diff_test(download 30 ${PG_V1} upgrade-download-v2.deb
+                    STDOUT_REGEX "AST-NET-001  script  confidence=high  score=\\+80  \\[ADDED\\]")
+packguard_diff_test(setuid 20 ${PG_V1} upgrade-setuid-v2.deb
+                    STDOUT_REGEX "\\+ privileged +data/usr/bin/hello: setuid root \\(mode 0755 -> 4755")
+packguard_diff_test(setuid_finding 20 ${PG_V1} upgrade-setuid-v2.deb
+                    STDOUT_REGEX "\\[HIGH\\] FS-PERM-001.*\\[ADDED\\]")
+packguard_diff_test(execstack 20 ${PG_V1} upgrade-execstack-v2.deb
+                    STDOUT_REGEX "\\[HIGH\\] DIFF-ELF-001  diff  confidence=high")
+packguard_diff_test(execstack_surface 20 ${PG_V1} upgrade-execstack-v2.deb
+                    STDOUT_REGEX "! ELF regression +data/usr/bin/hello lost NX \\(PT_GNU_STACK")
+packguard_diff_test(nopie 20 ${PG_V1} upgrade-nopie-v2.deb
+                    STDOUT_REGEX "lost PIE \\(now a fixed-address ET_EXEC executable\\)")
+# A pre-existing finding stays unchanged (and does not count).
+packguard_diff_test(unchanged 0 upgrade-unchanged-v1.deb upgrade-unchanged-v2.deb
+                    STDOUT_REGEX "\\[HIGH\\] AST-NET-001.*\\[UNCHANGED\\]")
+packguard_diff_test(unchanged_elf 0 upgrade-unchanged-v1.deb upgrade-unchanged-v2.deb
+                    STDOUT_REGEX "\\[MEDIUM\\] ELF-HARD-001.*\\[UNCHANGED\\]")
+packguard_diff_test(unchanged_counts 0 upgrade-unchanged-v1.deb upgrade-unchanged-v2.deb
+                    STDOUT_REGEX "0 added, 0 escalated, 2 unchanged")
+packguard_diff_test(escalated 30 upgrade-unchanged-v1.deb upgrade-escalated-v2.deb
+                    STDOUT_REGEX "\\[HIGH\\] ELF-HARD-001.*\\[ESCALATED\\]")
+packguard_diff_test(resolved 0 upgrade-unchanged-v1.deb upgrade-clean-v2.deb
+                    STDOUT_REGEX "\\[RESOLVED\\]")
+# Content no analyzer verifies, in either package, fails closed.
+packguard_diff_test(python_gate 2 ${PG_V1} upgrade-python-v2.deb
+                    STDERR_REGEX "candidate \\(new\\) package: control/postinst")
+packguard_diff_test(baseline_gate 2 postinst-perl.deb upgrade-clean-v2.deb
+                    STDERR_REGEX "baseline \\(old\\) package: control/postinst")
+packguard_diff_test(python_gate_json 2 ${PG_V1} upgrade-python-v2.deb EXTRA --format json
+                    STDOUT_REGEX "\"code\": \"internal_analyzer_unavailable\"")
+packguard_diff_test(python_gate_sarif 2 ${PG_V1} upgrade-python-v2.deb EXTRA --format sarif
+                    STDOUT_REGEX "\"executionSuccessful\": false")
+# A container failure of either package fails closed and names the package.
+packguard_diff_test(container_failure 2 ${PG_V1} bomb.deb
+                    STDERR_REGEX "container_decompression_bomb")
+packguard_diff_test(container_failure_side 2 bomb.deb ${PG_V1}
+                    STDERR_REGEX "baseline \\(old\\) package")
+# Interpreter change, new persistence, identity, downgrade, Arch, identical.
+packguard_diff_test(perl_rewrite 0 ${PG_V1} upgrade-perl-v2.deb
+                    STDOUT_REGEX "install-time script interpreter changed: control/postinst")
+packguard_diff_test(persistence 10 ${PG_V1} upgrade-persistence-v2.deb
+                    STDOUT_REGEX "\\[MEDIUM\\] DIFF-PERSIST-001")
+packguard_diff_test(persistence_surface 10 ${PG_V1} upgrade-persistence-v2.deb
+                    STDOUT_REGEX "\\+ persistence +data/etc/profile\\.d/packguard-fixture\\.sh \\(shell startup\\)")
+packguard_diff_test(renamed 10 ${PG_V1} upgrade-renamed-v2.deb
+                    STDOUT_REGEX "DIFF-META-001")
+packguard_diff_test(downgrade 10 upgrade-clean-v2.deb ${PG_V1} STDOUT_REGEX "\\[DOWNGRADE\\]")
+packguard_diff_test(arch 20 upgrade-clean-v1.pkg.tar.zst upgrade-install-v2.pkg.tar.zst
+                    STDOUT_REGEX "\\+ world-writable +var/lib/packguard-fixture/")
+packguard_diff_test(arch_install 20 upgrade-clean-v1.pkg.tar.zst upgrade-install-v2.pkg.tar.zst
+                    STDOUT_REGEX "AST-PERSIST-003.*\\[ADDED\\]")
+packguard_diff_test(identical 0 ${PG_V1} ${PG_V1} STDOUT_REGEX "both files are identical")
+packguard_diff_test(mixed_kinds 1 ${PG_V1} upgrade-clean-v1.pkg.tar.zst
+                    STDERR_REGEX "cannot diff a deb package against a arch package")
+packguard_diff_test(strict 20 ${PG_V1} upgrade-execstack-v2.deb EXTRA --profile strict
+                    STDOUT_REGEX "VERDICT: BLOCK")
+# Allow-listing pins diff findings to the new member's digest.
+packguard_diff_test(allowlisted 10 ${PG_V1} upgrade-execstack-v2.deb
+                    POLICY "${PG_CORPUS}/policy-allow-diff-elf.toml"
+                    STDOUT_REGEX "\\[SUPPRESSED HIGH\\] DIFF-ELF-001")
+# JSON and SARIF.
+packguard_diff_test(json 20 ${PG_V1} upgrade-execstack-v2.deb EXTRA --format json
+                    STDOUT_REGEX "\"rule_id\": \"DIFF-ELF-001\"")
+packguard_diff_test(json_delta 20 ${PG_V1} upgrade-execstack-v2.deb EXTRA --format json
+                    STDOUT_REGEX "\"kind\": \"added\"")
+packguard_diff_test(json_unchanged 0 upgrade-unchanged-v1.deb upgrade-unchanged-v2.deb
+                    EXTRA --format json STDOUT_REGEX "\"kind\": \"unchanged\"")
+packguard_diff_test(json_surface 20 ${PG_V1} upgrade-execstack-v2.deb EXTRA --format json
+                    STDOUT_REGEX "\"version_order\": \"newer\"")
+packguard_diff_test(sarif 20 ${PG_V1} upgrade-execstack-v2.deb EXTRA --format sarif
+                    STDOUT_REGEX "\"baselineState\": \"new\"")
+packguard_diff_test(sarif_unchanged 0 upgrade-unchanged-v1.deb upgrade-unchanged-v2.deb
+                    EXTRA --format sarif STDOUT_REGEX "\"baselineState\": \"unchanged\"")
+packguard_diff_test(sarif_updated 30 upgrade-unchanged-v1.deb upgrade-escalated-v2.deb
+                    EXTRA --format sarif STDOUT_REGEX "\"baselineState\": \"updated\"")
+packguard_diff_test(sarif_absent 0 upgrade-unchanged-v1.deb upgrade-clean-v2.deb
+                    EXTRA --format sarif STDOUT_REGEX "\"baselineState\": \"absent\"")
+packguard_cli_test(diff.missing_new 1 ARGS diff --policy "${PG_SANDBOX_POLICY}"
+                                           "${PG_CORPUS}/${PG_V1}" "${PG_CORPUS}/absent_2.0_amd64.deb")
+packguard_cli_test(verify_rules_diff_ids 0 STDOUT_REGEX "diff rules .*DIFF-ELF-001" ARGS verify-rules)
+packguard_cli_test(verify_rules_diff_id_reused 1 STDERR_REGEX "DIFF-ELF-001"
+                   ARGS verify-rules --rules-dir "${PG_RULES}/diff_id")
 
 # --- Phase 3: the vendored grammar must stay byte-identical to upstream -----
 add_test(NAME cli.vendored_grammar_integrity

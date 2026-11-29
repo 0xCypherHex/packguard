@@ -14,6 +14,7 @@
 #include <packguard/analyzers/elf_analyzer.hpp>
 #include <packguard/analyzers/fs_analyzer.hpp>
 #include <packguard/core/file_io.hpp>
+#include <packguard/diff/diff_engine.hpp>
 #include <packguard/rules/scorer.hpp>
 #include <packguard/rules/toml_rule_loader.hpp>
 #include <packguard/sandbox/backend.hpp>
@@ -144,6 +145,56 @@ std::string gate_message(const std::vector<std::string>& gaps,
   return out;
 }
 
+// Phase 4C: failures of one side of a diff keep their error code (and so
+// their exit code) and name the package they concern.
+Error side_error(std::string_view side, const fs::path& path, Error e) {
+  e.message = std::string(side) + " '" + path.string().substr(0, 1024) + "': " + e.message;
+  return e;
+}
+
+std::string list_gaps(const std::vector<std::string>& gaps) {
+  std::string out;
+  for (std::size_t i = 0; i < gaps.size() && i < kMaxGapsInMessage; ++i) {
+    if (i != 0) {
+      out += ", ";
+    }
+    out += gaps[i];
+  }
+  if (gaps.size() > kMaxGapsInMessage) {
+    out += ", and " + std::to_string(gaps.size() - kMaxGapsInMessage) + " more";
+  }
+  return out;
+}
+
+std::string diff_gate_message(const std::vector<std::string>& baseline_gaps,
+                              const std::vector<std::string>& candidate_gaps,
+                              const std::vector<Finding>& baseline_findings,
+                              const std::vector<Finding>& candidate_findings) {
+  std::string out =
+      "package diff analysis is not available: install-time executable content could not be "
+      "fully analysed by this build, so the changes between the packages were NOT fully "
+      "verified and the candidate must be treated as unsafe. Not analysed:";
+  if (!candidate_gaps.empty()) {
+    out += " candidate (new) package: " + list_gaps(candidate_gaps) + ";";
+  }
+  if (!baseline_gaps.empty()) {
+    out += " baseline (old) package: " + list_gaps(baseline_gaps) + ";";
+  }
+  out += " Sandboxed container and script analysis of both packages completed (baseline: " +
+         summarize_findings(baseline_findings) +
+         "; candidate: " + summarize_findings(candidate_findings) + ").";
+  return out;
+}
+
+diff::PackageSnapshot to_snapshot(ContainerRun&& run) {
+  diff::PackageSnapshot s;
+  s.manifest = std::move(run.manifest);
+  s.findings = std::move(run.findings);
+  s.script_coverage = std::move(run.script_coverage);
+  s.elf_summaries = std::move(run.elf_summaries);
+  return s;
+}
+
 std::string script_description(const ingestion::ManifestEntry& e) {
   switch (e.stream) {
     case ingestion::EntryStream::DebControl:
@@ -210,11 +261,50 @@ Result<void> validate_script_coverage(const ingestion::PackageManifest& manifest
       return fail(ErrorCode::InternalProtocol,
                   "static-analysis worker: IPC protocol violation: malformed coverage record");
     }
-    if (c.status == analyzers::CoverageStatus::Analyzed &&
-        !analyzers::script_kind_of(manifest.entries[c.entry_index]).has_value()) {
+    const ingestion::ManifestEntry& e = manifest.entries[c.entry_index];
+    if (c.status == analyzers::CoverageStatus::Analyzed && !analyzers::script_kind_of(e).has_value()) {
       return fail(ErrorCode::InternalProtocol,
                   "static-analysis worker: IPC protocol violation: claims to have analysed a "
                   "script that is not a regular file");
+    }
+    // Phase 4B: no analyzer certifies an ELF member, and the Perl analyzer
+    // only judges Debian maintainer scripts that start with a #! line.
+    if (c.status == analyzers::CoverageStatus::Analyzed &&
+        e.content == ingestion::ContentKind::Elf) {
+      return fail(ErrorCode::InternalProtocol,
+                  "static-analysis worker: IPC protocol violation: claims to have analysed an "
+                  "ELF install-time script");
+    }
+    if (c.analyzer == analyzers::ScriptAnalyzer::Perl &&
+        (e.stream != ingestion::EntryStream::DebControl ||
+         e.content != ingestion::ContentKind::Script)) {
+      return fail(ErrorCode::InternalProtocol,
+                  "static-analysis worker: IPC protocol violation: Perl coverage for an entry "
+                  "that is not a Debian maintainer script with a #! line");
+    }
+  }
+  return ok();
+}
+
+Result<void> validate_elf_summaries(const ingestion::PackageManifest& manifest,
+                                    const std::vector<analyzers::ElfSummaryRecord>& summaries) {
+  if (summaries.size() != manifest.elf_candidates.size()) {
+    return fail(ErrorCode::InternalProtocol,
+                "static-analysis worker: IPC protocol violation: ELF summaries do not list every "
+                "ELF candidate exactly once");
+  }
+  for (std::size_t i = 0; i < summaries.size(); ++i) {
+    const analyzers::ElfSummaryRecord& r = summaries[i];
+    if (r.entry_index != manifest.elf_candidates[i]) {
+      return fail(ErrorCode::InternalProtocol,
+                  "static-analysis worker: IPC protocol violation: ELF summaries out of order");
+    }
+    if (auto problem = analyzers::elf_summary_problem(r, manifest.entries[r.entry_index]);
+        problem.has_value()) {
+      return fail(ErrorCode::InternalProtocol,
+                  "static-analysis worker: IPC protocol violation: inconsistent ELF summary for " +
+                      ingestion::display_path(manifest.entries[r.entry_index]).substr(0, 256) +
+                      ": " + *problem);
     }
   }
   return ok();
@@ -323,10 +413,15 @@ Result<void> validate_worker_findings(const std::vector<Finding>& findings,
         }
         continue;
       case Category::Diff:
-        break;
+        // Phase 4C: diff findings are produced by the supervisor's diff
+        // engine from two validated runs; a worker never produces them.
+        return fail(ErrorCode::InternalProtocol,
+                    "analysis worker reported a diff finding; only the supervisor compares "
+                    "packages");
     }
-    // Allowlist entries match on (rule_id, artifact_sha256): a finding may
-    // only be bound to the analysed artifact or one of its members.
+    // Unreachable for valid categories (validate_finding range-checks them),
+    // kept as a guard: a finding may only be bound to the analysed artifact
+    // or one of its members.
     if (f.artifact_sha256 != artifact && member_digests.count(f.artifact_sha256) == 0) {
       return fail(ErrorCode::InternalProtocol,
                   "analysis worker bound a finding to a digest that is neither the artifact "
@@ -486,6 +581,13 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
           return fail(ErrorCode::InternalProtocol,
                       "ingestion worker: IPC protocol violation: incomplete manifest");
         }
+        if (response->batched_findings != 0 || !response->script_coverage.empty() ||
+            !response->elf_summaries.empty()) {
+          worker->kill_and_reap();
+          return fail(ErrorCode::InternalProtocol,
+                      "ingestion worker: IPC protocol violation: analysis results from the "
+                      "ingestion worker");
+        }
         break;
       }
       if (frame->type != ipc::FrameType::ManifestHeader &&
@@ -595,6 +697,7 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
         findings.push_back(std::move(f));
       }
       run.script_coverage = std::move(response->script_coverage);
+      run.elf_summaries = std::move(response->elf_summaries);
       break;
     }
     if (auto r = worker->finish(); !r) {
@@ -604,6 +707,9 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
       return fail(std::move(r).error());
     }
     if (auto r = validate_script_coverage(manifest, run.script_coverage); !r) {
+      return fail(std::move(r).error());
+    }
+    if (auto r = validate_elf_summaries(manifest, run.elf_summaries); !r) {
       return fail(std::move(r).error());
     }
     run.findings = std::move(findings);
@@ -642,28 +748,54 @@ Result<orchestrator::AnalysisOutput> SandboxedAnalysisBackend::analyze(
     }
     case ArtifactKind::PackageDiff: {
       if (!artifact.baseline_path.has_value() || !artifact.baseline_sha256.has_value() ||
-          !artifact.package_kind.has_value()) {
+          !artifact.package_kind.has_value() ||
+          (*artifact.package_kind != ArtifactKind::DebPackage &&
+           *artifact.package_kind != ArtifactKind::ArchPackage)) {
         return fail(ErrorCode::InternalInvariant, "diff descriptor without a baseline");
       }
+      // Both packages go through the complete sandboxed analysis, one after
+      // the other, each with its own workspace and workers. Any failure of
+      // either run fails the diff closed; the message names the side.
       auto baseline = run_container_analysis(*artifact.package_kind, *artifact.baseline_path,
                                              *artifact.baseline_sha256, limits);
       if (!baseline) {
-        return fail(std::move(baseline).error());
+        return fail(side_error("baseline (old) package", *artifact.baseline_path,
+                               std::move(baseline).error()));
       }
       emit(baseline->warnings);
       auto candidate =
           run_container_analysis(*artifact.package_kind, artifact.path, artifact.sha256, limits);
       if (!candidate) {
-        return fail(std::move(candidate).error());
+        return fail(side_error("candidate (new) package", artifact.path,
+                               std::move(candidate).error()));
       }
       emit(candidate->warnings);
-      return fail(ErrorCode::InternalAnalyzerUnavailable,
-                  "package diff analysis is not available in this build; both packages passed "
-                  "sandboxed container ingestion (baseline: " +
-                      summarize_findings(baseline->findings) +
-                      "; candidate: " + summarize_findings(candidate->findings) +
-                      "), but the changes between them were NOT analysed and must not be "
-                      "treated as safe");
+
+      // The coverage gate applies to both packages.
+      const auto all_gaps = [](const ContainerRun& run) {
+        std::vector<std::string> gaps = coverage_gaps(run.manifest);
+        for (std::string& gap : script_coverage_gaps(run.manifest, run.script_coverage)) {
+          gaps.push_back(std::move(gap));
+        }
+        return gaps;
+      };
+      const std::vector<std::string> baseline_gaps = all_gaps(*baseline);
+      const std::vector<std::string> candidate_gaps = all_gaps(*candidate);
+      if (!baseline_gaps.empty() || !candidate_gaps.empty()) {
+        return fail(ErrorCode::InternalAnalyzerUnavailable,
+                    diff_gate_message(baseline_gaps, candidate_gaps, baseline->findings,
+                                      candidate->findings));
+      }
+
+      // AnalysisOutput::findings stays empty for a diff: both runs travel
+      // whole in AnalysisOutput::diff.
+      orchestrator::AnalysisOutput out;
+      out.package_name = candidate->manifest.metadata.name;
+      diff::SnapshotPair pair;
+      pair.baseline = to_snapshot(std::move(*baseline));
+      pair.candidate = to_snapshot(std::move(*candidate));
+      out.diff = std::move(pair);
+      return out;
     }
   }
   return fail(ErrorCode::InternalInvariant, "unknown artifact kind");

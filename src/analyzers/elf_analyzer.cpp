@@ -53,6 +53,92 @@ std::string_view to_string(ElfObjectKind kind) noexcept {
   return "malformed object";
 }
 
+std::string_view to_string(ElfWeakness weakness) noexcept {
+  switch (weakness) {
+    case ElfWeakness::Malformed:
+      return "malformed";
+    case ElfWeakness::Packed:
+      return "packed";
+    case ElfWeakness::ExecutableStack:
+      return "executable stack";
+    case ElfWeakness::WritableExecutable:
+      return "writable+executable segment";
+    case ElfWeakness::NoGnuStack:
+      return "no PT_GNU_STACK";
+    case ElfWeakness::DangerousSearchPath:
+      return "dangerous library search path";
+    case ElfWeakness::NoPie:
+      return "no PIE";
+    case ElfWeakness::NoRelro:
+      return "no RELRO";
+    case ElfWeakness::NoBindNow:
+      return "no BIND_NOW";
+  }
+  return "unknown weakness";
+}
+
+std::vector<std::string_view> elf_weakness_names(std::uint32_t weaknesses) {
+  std::vector<std::string_view> out;
+  for (std::size_t i = 0; i < kElfWeaknessCount; ++i) {
+    const std::uint32_t b = 1U << i;
+    if ((weaknesses & b) != 0) {
+      out.push_back(to_string(static_cast<ElfWeakness>(b)));
+    }
+  }
+  return out;
+}
+
+std::optional<std::string> elf_summary_problem(const ElfSummaryRecord& record,
+                                               const ManifestEntry& entry) {
+  if (static_cast<std::uint8_t>(record.kind) > kElfObjectKindMax) {
+    return "object kind out of range";
+  }
+  if ((record.weaknesses & ~kAllElfWeaknesses) != 0) {
+    return "unknown weakness bits";
+  }
+  if (entry.type != EntryType::Regular || entry.content != ingestion::ContentKind::Elf) {
+    return "the entry is not an ELF regular file";
+  }
+  if (record.userland != is_userland_kind(record.kind)) {
+    return "userland flag contradicts the object kind";
+  }
+  const bool malformed = record.kind == ElfObjectKind::Malformed;
+  if (malformed != ((record.weaknesses & bit(ElfWeakness::Malformed)) != 0) ||
+      (malformed && record.weaknesses != bit(ElfWeakness::Malformed))) {
+    return "malformed objects carry exactly the 'malformed' weakness";
+  }
+  if (!record.userland && (record.weaknesses & kElfHardeningWeaknesses) != 0) {
+    return "hardening weaknesses reported for an object the hardening rules do not apply to";
+  }
+  if ((record.weaknesses & bit(ElfWeakness::NoPie)) != 0 &&
+      record.kind != ElfObjectKind::Executable) {
+    return "'no PIE' reported for an object that is not an ET_EXEC executable";
+  }
+  if ((record.weaknesses & bit(ElfWeakness::NoBindNow)) != 0 &&
+      ((record.kind != ElfObjectKind::Executable && record.kind != ElfObjectKind::PieExecutable) ||
+       !entry_privilege(entry).has_value())) {
+    return "'no BIND_NOW' reported for an object that is not a privileged executable";
+  }
+  if ((record.weaknesses & bit(ElfWeakness::Packed)) != 0 && !record.userland &&
+      record.kind != ElfObjectKind::StaticImage) {
+    return "'packed' reported for an object the packer check does not apply to";
+  }
+  if (record.go && !record.userland && !malformed) {
+    return "Go objects are userland objects";
+  }
+  return std::nullopt;
+}
+
+ElfSummaryRecord to_record(std::uint32_t entry_index, const ElfSummary& summary) {
+  ElfSummaryRecord r;
+  r.entry_index = entry_index;
+  r.kind = summary.kind;
+  r.userland = summary.userland;
+  r.go = summary.go;
+  r.weaknesses = summary.weakness_bits;
+  return r;
+}
+
 namespace {
 
 // --- ELF constants (typed, so comparisons stay sign-correct) --------------------
@@ -967,7 +1053,7 @@ class ObjectAnalyzer {
     out_.add(kRuleElfMalformed, Severity::High, Confidence::High, 1.0, problem, kMalformedText);
     summary_.kind = ElfObjectKind::Malformed;
     summary_.userland = false;
-    summary_.weaknesses.push_back("malformed");
+    summary_.add(ElfWeakness::Malformed);
     ElfObjectResult r;
     r.findings = out_.take();
     r.summary = std::move(summary_);
@@ -1369,7 +1455,7 @@ class ObjectAnalyzer {
     if (indicators.empty()) {
       return ok();
     }
-    summary_.weaknesses.push_back("packed");
+    summary_.add(ElfWeakness::Packed);
     const bool strong = markers >= 2 || (markers >= 1 && entropy_hit);
     out_.add(kRuleElfPacker, Severity::High, strong ? Confidence::High : Confidence::Medium, 1.0,
              "packed executable: " + join(indicators, "; "), kPackerText);
@@ -1389,20 +1475,20 @@ class ObjectAnalyzer {
         explicit_hit = true;
         evidence.push_back("PT_GNU_STACK requests an executable stack (" + flags_text(p.flags) +
                            ")");
-        summary_.weaknesses.push_back("executable stack");
+        summary_.add(ElfWeakness::ExecutableStack);
       } else if (p.type == kPtLoad && (p.flags & kPfW) != 0 && (p.flags & kPfX) != 0) {
         explicit_hit = true;
         evidence.push_back("PT_LOAD #" + std::to_string(i) + " (" + std::to_string(p.filesz) +
                            " bytes at " + hex(p.offset) + ") is writable and executable (" +
                            flags_text(p.flags) + ")");
-        summary_.weaknesses.push_back("writable+executable segment");
+        summary_.add(ElfWeakness::WritableExecutable);
       }
     }
     if (!has_gnu_stack && dynamic_.present) {
       evidence.push_back(
           "no PT_GNU_STACK header: glibc then treats the stack as executable (thread stacks, "
           "dlopen) and several architectures default to an executable process stack");
-      summary_.weaknesses.push_back("no PT_GNU_STACK");
+      summary_.add(ElfWeakness::NoGnuStack);
     }
     if (evidence.empty()) {
       return;
@@ -1444,7 +1530,7 @@ class ObjectAnalyzer {
     if (evidence.empty()) {
       return;
     }
-    summary_.weaknesses.push_back("dangerous library search path");
+    summary_.add(ElfWeakness::DangerousSearchPath);
     out_.add(kRuleElfSearchPath, raise_if_privileged(Severity::High, Severity::Critical),
              Confidence::High, 1.0, join(evidence, "; "), kSearchPathText);
   }
@@ -1458,17 +1544,17 @@ class ObjectAnalyzer {
       evidence.push_back(
           "not a position-independent executable (ET_EXEC): its code is mapped "
           "at a fixed address");
-      summary_.weaknesses.push_back("no PIE");
+      summary_.add(ElfWeakness::NoPie);
     }
     if (dynamic_.present && !has_relro) {
       evidence.push_back("no PT_GNU_RELRO: relocation tables and the GOT stay writable");
-      summary_.weaknesses.push_back("no RELRO");
+      summary_.add(ElfWeakness::NoRelro);
     }
     const bool executable = layout_.type == kEtExec || layout_.interp.has_value();
     if (ctx_.privilege.has_value() && executable && dynamic_.present && has_relro &&
         !dynamic_.bind_now) {
       evidence.push_back("no BIND_NOW: only partial RELRO, the GOT stays writable");
-      summary_.weaknesses.push_back("no BIND_NOW");
+      summary_.add(ElfWeakness::NoBindNow);
     }
     if (evidence.empty()) {
       return;

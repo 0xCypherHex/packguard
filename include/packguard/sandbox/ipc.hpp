@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <packguard/analyzers/coverage.hpp>
+#include <packguard/analyzers/elf_summary.hpp>
 #include <packguard/core/artifact.hpp>
 #include <packguard/core/finding.hpp>
 #include <packguard/core/result.hpp>
@@ -57,7 +58,8 @@ inline constexpr std::size_t kMaxErrorMessageBytes = 8192;
 inline constexpr std::size_t kMaxDegradations = 32;
 inline constexpr std::size_t kMaxDegradationBytes = 1024;
 // 2: Phase 4A, entries carry an optional decoded file capability.
-inline constexpr std::uint32_t kManifestWireVersion = 2;
+// 3: Phase 4C, the header carries the package relations.
+inline constexpr std::uint32_t kManifestWireVersion = 3;
 // Findings travel in WorkerFindings frames of at most this many bytes.
 inline constexpr std::size_t kFindingsBatchBytes = std::size_t{4} * 1024U * 1024U;
 // Upper bound on findings from one static-analysis worker. Every analyzer
@@ -67,6 +69,9 @@ inline constexpr std::size_t kFindingsBatchBytes = std::size_t{4} * 1024U * 1024
 //   ELF        analyzers::kMaxElfFindings                        = 1024
 //   FS/supply  analyzers::kMaxFsFindings                         = 1024
 //                                                          total = 7424
+// Phase 4C: the diff engine runs in the supervisor and produces at most
+// diff::kMaxDiffFindings (768) findings of its own; the shares including the
+// diff share still add up to at most 8192 (checked in worker_roles.cpp).
 inline constexpr std::size_t kMaxWorkerFindings = 8192;
 inline constexpr std::uint32_t kRulePackWireVersion = 1;
 inline constexpr std::size_t kMaxRulePackWireBytes = std::size_t{8} * 1024U * 1024U;
@@ -171,6 +176,9 @@ struct WorkerResponse {
   // manifest.script_entries item.
   std::uint32_t batched_findings{0};
   std::vector<analyzers::ScriptCoverage> script_coverage;
+  // Phase 4C: one record per manifest.elf_candidates entry, in order
+  // (validated by sandbox::validate_elf_summaries).
+  std::vector<analyzers::ElfSummaryRecord> elf_summaries{};
 };
 
 [[nodiscard]] std::vector<std::byte> encode(const WorkerRequest& message);

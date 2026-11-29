@@ -1,0 +1,504 @@
+unit..PKGINFO parser 1 0.0100687
+unit.A clean .deb yields a complete manifest 1 0.262161
+unit.A clean package has no container findings 1 0.00985456
+unit.A diff without changes says so 1 0.00583779
+unit.A digest mismatch (artifact swapped after hashing) fails closed 1 0.246143
+unit.A fully hardened PIE, shared library, Go and Rust-style binaries are clean 1 0.00899875
+unit.A line starting with a backslash is not glued to the previous command 1 0.00800948
+unit.A scan never accepts diff data from the backend 1 0.00606045
+unit.A three-stage pipeline does not swallow the next redirected line 1 0.0114897
+unit.A well-formed finding validates 1 0.0112339
+unit.A workspace that does not match the manifest fails closed 1 0.00963127
+unit.APT input is validated strictly 1 0.0130497
+unit.APT protocol version 1 1 0.00858503
+unit.APT protocol versions 2 and 3 1 0.0129872
+unit.Adversarial nesting is bounded without recursion 1 0.055179
+unit.Allowlist entries are validated strictly 1 0.0117861
+unit.Allowlist exception is invalidated when the artifact changes 1 0.00947532
+unit.Allowlist requires both rule_id and sha256 to match 1 0.0110867
+unit.An ELF header needs valid class, encoding and version 1 0.0100021
+unit.Analyzer rule identifiers are reserved in declarative rule packs 1 0.0106053
+unit.Arch .PKGINFO relations are recorded 1 0.0111464
+unit.Arch packages: decompressor chosen by magic bytes 1 1.09526
+unit.Arch versions are ordered like libalpm 1 0.0107348
+unit.Atomic file writes 1 0.0095853
+unit.Attack surface: install-time scripts 1 0.0104419
+unit.Attack surface: privileges, world-writable entries and persistence 1 0.00914905
+unit.Backend failures always map to a security abort 1 0.011177
+unit.BadResultAccess message carries the original error 1 0.0100692
+unit.Bash grammar contract: every interpreted node type exists 1 0.0112901
+unit.Benign Debian Perl debconf scripts produce no findings 1 0.0153585
+unit.Benign fixtures produce no findings above LOW 1 0.0169779
+unit.Bounded reads 1 0.01013
+unit.Bounded regular expressions 1 0.0168024
+unit.Brace expansion and wrappers reveal the executed command 1 0.0132033
+unit.CONT-DEV-001: special files and escaping hardlinks 1 0.00985667
+unit.CONT-MAGIC-001: extension contradicts magic bytes 1 0.0115463
+unit.CONT-POLYGLOT-001: hidden and embedded executables 1 0.0131399
+unit.CONT-SHADOW-001: duplicate normalised paths 1 0.0118732
+unit.CONT-ZIPSLIP-001 in PKGBUILD build directories 1 0.00930548
+unit.CONT-ZIPSLIP-001: traversal, absolute names and escaping links 1 0.0133593
+unit.Classification: debug info, objects, foreign machines, 32-bit and big-endian 1 0.00935311
+unit.Clean analysis exits 0 only after the backend analysed it 1 0.0138406
+unit.Colour decision honours TTY, NO_COLOR and TERM 1 0.00889916
+unit.Command runners reached through references are reported 1 0.0163408
+unit.Commands are analysed as shell; computed programs are reported 1 0.0153414
+unit.Compression is derived from names only for comparison 1 0.00921615
+unit.Condensed images give the same findings as in-place parsing 1 0.0145894
+unit.Content classification of regular files 1 0.00881789
+unit.Context-aware systemd handling 1 0.016757
+unit.Coverage gaps list every install-time script 1 0.0113488
+unit.Coverage records carry their analyzer over IPC 1 0.00896274
+unit.Cumulative score raises verdicts but never the exit code 1 0.0134516
+unit.Custom rule packs drive declarative matching 1 0.0101755
+unit.Data piped into interpreters is analysed as nested shell code 1 0.0132707
+unit.Debian control parser 1 0.00936162
+unit.Debian relation fields are recorded, folded and normalised 1 0.0126029
+unit.Debian versions are ordered like dpkg 1 0.0103929
+unit.Declarative default rules 1 0.0151149
+unit.Decode-to-exec fails closed with PERL-OBF-001 1 0.0157171
+unit.Decoders and static output helpers 1 0.00983126
+unit.Decompression bombs abort in real time with CONT-BOMB-001 1 0.989663
+unit.Degradation policy: strict fails closed, others warn 1 0.0094679
+unit.Diff findings stay within their own budget 1 0.0140264
+unit.Diff rule identifiers are reserved 1 0.00526707
+unit.Display paths keep traversal visible 1 0.00603742
+unit.Dynamic Perl code is reported; constant eval strings are analysed as code 1 0.00956438
+unit.Dynamic strings are read through the loader's view of PT_LOAD segments 1 0.00581237
+unit.ELF findings are capped per rule, keeping the most severe 1 0.0148183
+unit.ELF hardening regressions come from the ELF summaries 1 0.00971716
+unit.ELF summaries travel in the worker response 1 0.010203
+unit.ELF summary records are checked for consistency 1 0.013313
+unit.ELF weakness bits mirror the summary strings 1 0.0100224
+unit.ELF-HARD-001: executable stack, missing PT_GNU_STACK, W+X segments 1 0.0107455
+unit.ELF-HARD-002: dangerous RPATH/RUNPATH entries and loaders 1 0.0112172
+unit.ELF-HARD-003: PIE, RELRO and BIND_NOW, with calibrated weights 1 0.00941376
+unit.ELF-MALFORM-001: truncated and inconsistent headers 1 0.00945191
+unit.ELF-PACK-001: UPX markers, sections and entropy heuristics 1 0.0144106
+unit.Effective policy resolution 1 0.0127479
+unit.Empty hook input means nothing to scan 1 0.0104439
+unit.Empty policy yields built-in defaults 1 0.00999553
+unit.Enum string round trips 1 0.0103685
+unit.Error::from_errno appends strerror text 1 0.0102185
+unit.Every error code maps to its category and exit code 1 0.0109667
+unit.Every non-bomb corpus fixture ingests into a valid manifest 1 0.248219
+unit.Evidence excerpts are printable and bounded 1 0.0055885
+unit.Exit code follows the most severe finding 1 0.0101883
+unit.Exit codes are the documented constants 1 0.00878721
+unit.Exit-code aggregation lets errors dominate findings 1 0.00852782
+unit.Explicitly permitted fallback drops to nobody irreversibly 0 0
+unit.FS-CAP-001: dangerous file capabilities 1 0.0106541
+unit.FS-PATH-001: APT and pacman hooks 1 0.0120692
+unit.FS-PATH-001: PAM stacks and services 1 0.00996902
+unit.FS-PATH-001: cron jobs are calibrated against the package's own programs 1 0.0123468
+unit.FS-PATH-001: loader, sudo, SSH and home directory drops 1 0.0110651
+unit.FS-PERM-001: setuid/setgid files and escalation to critical 1 0.0119759
+unit.FS-PERM-002 and FS-PERM-003: modes and ownership 1 0.010937
+unit.File capabilities decode every vfs_cap_data revision 1 0.00904846
+unit.File name extensions are used only to detect contradictions 1 0.0126583
+unit.File operations are derived and normalised 1 0.0110221
+unit.Filesystem findings are capped per rule, keeping the most severe 1 0.0137091
+unit.Filesystem rules ignore metadata, control files and build directories 1 0.0113725
+unit.Finding keys ignore what changes between builds, not what changes the finding 1 0.0109884
+unit.Finding-count limit 1 0.0510278
+unit.FindingBudget keeps the most severe findings in arrival order 1 0.0115474
+unit.Findings are bound to the script digest 1 0.0139919
+unit.Findings are classified as added, escalated, unchanged or resolved 1 0.0104983
+unit.Findings are ordered deterministically 1 0.0103142
+unit.Findings per rule are capped and summarised 1 0.0124322
+unit.Findings travel in bounded batches 1 0.0368452
+unit.Frames round-trip through packetisation at every size class 1 0.0808819
+unit.Frames travel over a SEQPACKET socketpair 1 0.0070404
+unit.Full valid policy is parsed exactly 1 0.00461281
+unit.Grammar gaps are bridged with lexically neutral repairs 1 0.0116758
+unit.Hasher refuses use after finalize 1 0.0102541
+unit.Hasher refuses use after move 1 0.0122291
+unit.Hashes differing in a single bit never match 1 0.00965854
+unit.High-entropy literals in Perl scripts are reported 1 0.0139836
+unit.Host isolation features can be probed 1 0.0110337
+unit.Identical packages differ in nothing 1 0.0109145
+unit.Install-time scripts are listed in the manifest 1 0.410115
+unit.Interactive flag reaches the verdict 1 0.0107139
+unit.Interpolated code in strings is analysed 1 0.0127451
+unit.Interpreter detection from the shebang 1 0.00924146
+unit.Invalid Arch packages fail closed 1 0.00890703
+unit.Invalid findings fail the whole assessment closed 1 0.0123563
+unit.Invisible Unicode is reported in analysed and unanalysable Perl scripts 1 0.0143492
+unit.JSON diff report conforms to schema 1.0 1 0.0152967
+unit.JSON error report conforms to the schema 1 0.0128132
+unit.JSON report conforms to schema 1.0 1 0.0125026
+unit.JSON report for an empty result conforms to the schema 1 0.0119926
+unit.JSON serialisation survives invalid UTF-8 from hostile packages 1 0.0129696
+unit.Limits are range-checked at both ends 1 0.0105152
+unit.LineIndex reports 1-based lines and code-point columns 1 0.0120364
+unit.Link targets resolve relative to the link's directory 1 0.0105438
+unit.Magic bytes identify every supported signature 1 0.00976574
+unit.Malformed TOML reports file, line and column 1 0.0130059
+unit.Malicious corpus scripts are detected 1 0.0172272
+unit.Manifest validation and IPC carry file capabilities 1 0.0122904
+unit.Manifest validation checks package relations 1 0.0104625
+unit.Manifest wire format v3 carries the relations 1 0.0110324
+unit.Manifests stream as a header plus bounded entry batches 1 0.058126
+unit.Member paths are normalised like an extractor would 1 0.0123955
+unit.Metadata, relations, identity and version order 1 0.00966559
+unit.Missing worker user fails closed by default 0 0
+unit.Model limits fail closed 1 0.011068
+unit.Nested code is parsed and modelled 1 0.0115315
+unit.Nesting is bounded 1 0.0128385
+unit.Network detector severities 1 0.0147356
+unit.Network modules and sockets are reported; with eval they are critical 1 0.014394
+unit.Node-count and time limits fail closed 1 0.0626447
+unit.Noisy scripts are capped, never rejected 1 0.0240024
+unit.Obfuscation detectors 1 0.0176072
+unit.Only added and escalated findings decide a diff's verdict and exit code 1 0.0121336
+unit.Oversized packets and passed descriptors are protocol errors 1 0.0104478
+unit.Oversized scripts and NUL bytes are rejected before parsing 1 0.0115405
+unit.PKGBUILD contexts 1 0.0147008
+unit.PKGBUILD directories are walked without following links 1 0.0106904
+unit.PKGBUILD directories exceeding the budget fail closed 1 0.0144523
+unit.PKGBUILD metadata extraction never evaluates shell 1 0.0100488
+unit.PKGBUILD staging and contexts 1 0.0113578
+unit.PKGBUILD targets are opened without following symlinks 1 0.0110845
+unit.Package and user name grammars 1 0.0101293
+unit.Package paths are classified by file name 1 0.011847
+unit.Package relationships are parsed from control, .PKGINFO and arrays 1 0.0117205
+unit.Package-scoped entries require a matching package name 1 0.0106885
+unit.Paths built with sprintf and File::Spec are folded 1 0.0145841
+unit.Perl analyzer rule ids are reserved 1 0.010104
+unit.Perl escape decoding 1 0.0101313
+unit.Perl findings are bound to the script digest and capped per rule 1 0.0218518
+unit.Perl interpolation yields literal text, variables and nested code regions 1 0.0103664
+unit.Perl lexer keeps quote-like keywords used as hash keys, methods and sub names 1 0.0110695
+unit.Perl lexer limits: token budget and bracket depth 1 0.0104514
+unit.Perl lexer never treats as inert what perl would execute 1 0.0145032
+unit.Perl lexer reads here-documents in order, including <<~ and print $fh <<EOF 1 0.0110752
+unit.Perl lexer refuses ambiguous or unsupported syntax 1 0.0102105
+unit.Perl lexer separates regular expressions from division 1 0.00978091
+unit.Perl lexer skips POD and stops at __END__ 1 0.0129434
+unit.Perl lexer tokenises variables, numbers, operators and quote-like constructs 1 0.0104898
+unit.Perl scripts are recognised by their #! line 1 0.010448
+unit.Persistence locations are classified 1 0.0100992
+unit.Pipelines and substitution ownership are recorded 1 0.0110116
+unit.Policy files are loaded with I/O safeguards 1 0.0132294
+unit.Profile threshold tables are monotonic 1 0.00983936
+unit.Profiles are ordered from permissive to strict 1 0.0122645
+unit.RAII parser parses, owns the tree and reports original text 1 0.0102837
+unit.Receiving honours deadlines and cancellation 1 0.211408
+unit.Refuses to 'drop' to a root identity 0 0
+unit.Relation text is bounded printable ASCII 1 0.00863464
+unit.Relations beyond the limit are cut and flagged 1 0.0136623
+unit.Result holds a value 1 0.00929165
+unit.Result holds an error 1 0.0130014
+unit.Result monadic operations 1 0.00927651
+unit.Result supports move-only payloads 1 0.0111184
+unit.Result with a custom error type 1 0.0103732
+unit.Result<void> 1 0.0117293
+unit.Rule directories load sorted, regular, non-hidden *.toml files 1 0.0443016
+unit.Rule id grammar 1 0.0106691
+unit.Rule ids match case-sensitively and exactly 1 0.00995142
+unit.Rule packs parse strictly 1 0.0126285
+unit.Rule packs reject duplicate and built-in identifiers 1 0.0131626
+unit.Rule packs round-trip over IPC and are re-validated 1 0.0135324
+unit.SARIF 2.1.0 report structure 1 0.00942007
+unit.SARIF URIs are percent-encoded 1 0.0125928
+unit.SARIF diff report uses baselineState 1 0.0116207
+unit.SARIF error report 1 0.010521
+unit.SARIF scan reports are unchanged by Phase 4C 1 0.012022
+unit.SHA-256 known-answer vectors 1 0.0118024
+unit.SUP-META-001 and SUP-SRC-001 in PKGBUILDs 1 0.0144367
+unit.SUP-META-001: unrelated packages claiming core packages 1 0.0105737
+unit.Sandbox reports and responses round-trip 1 0.0107849
+unit.Sandbox reports are verified by the supervisor 1 0.0100717
+unit.Schema validator rejects non-conforming documents 1 0.0156981
+unit.Score contributions combine severity, confidence and weight 1 0.00926477
+unit.Script classes and shipped paths from the manifest 1 0.0126019
+unit.Seccomp allowlists exclude dangerous system calls 1 0.00965583
+unit.Sha256Digest hex round trip and validation 1 0.0105193
+unit.Shannon entropy 1 0.0100375
+unit.Snapshots are re-validated in the supervisor 1 0.0128826
+unit.Source entries, hosts and shorteners 1 0.010619
+unit.Static evasions collapse to the real command name 1 0.0118494
+unit.Streaming SHA-256 equals one-shot hashing 1 0.0110594
+unit.Strict UTF-8 decoding 1 0.0102583
+unit.Structurally invalid Debian packages fail closed 1 0.249498
+unit.Successful scan hashes the artifact and applies the policy 1 0.00484299
+unit.Suppressed findings stay in the report with their reason 1 0.00929287
+unit.Target validation errors 1 0.0125395
+unit.Terminal diff report groups findings by delta 1 0.00834536
+unit.Terminal diff report neutralises hostile member names and evidence 1 0.0131169
+unit.Terminal error report 1 0.010719
+unit.Terminal report content without colour 1 0.00973007
+unit.Terminal report never forwards hostile escape sequences 1 0.012875
+unit.Terminal report notes prompt escalation 1 0.00998552
+unit.Terminal report uses colour only when enabled 1 0.0118274
+unit.Terminal sanitiser neutralises control and bidi characters 1 0.0090799
+unit.Terminal sanitiser truncates on character boundaries 1 0.0135615
+unit.The #! line must name the distribution's perl with static switches 1 0.0126234
+unit.The Phase 4A corpus produces exactly the expected findings in process 1 4.81628
+unit.The attack-surface lists are bounded 1 0.00645328
+unit.The corpus builder is reproducible 1 0.398869
+unit.The embedded default rule pack is valid and complete 1 0.0125627
+unit.The frame assembler rejects malformed packets 1 0.00585289
+unit.The most severe occurrences are paired first 1 0.0099844
+unit.The pipeline compares validated snapshots 1 0.00831398
+unit.The schema keeps scan and diff reports apart 1 0.0199915
+unit.The shipped default policy is valid 1 0.0110675
+unit.The supervisor accepts Perl coverage only for Debian #! maintainer scripts 1 0.0103376
+unit.The supervisor checks per-category digest binding and caps 1 0.0151406
+unit.The supervisor validates the ELF summaries 1 0.0116705
+unit.Third-party filter never skips targets of unknown origin 1 0.00974989
+unit.Trojan Source and hidden characters are located exactly 1 0.00995458
+unit.Unicode findings survive an unparsable script 1 0.0136695
+unit.UniqueFd closes and releases 1 0.0111332
+unit.Unknown keys are rejected everywhere 1 0.00856351
+unit.Unprivileged processes keep their identity but gain NO_NEW_PRIVS 1 0.0138736
+unit.Unreconcilable parses fail closed 1 0.0100886
+unit.Unverifiable Perl fails closed 1 0.0167389
+unit.Uppercase hashes are normalised 1 0.0108939
+unit.Variables follow scopes 1 0.0104224
+unit.Verdict and exit-code matrix across all profiles 1 0.0113775
+unit.Version order of two manifests 1 0.0114868
+unit.Wait statuses are described for operators 1 0.0100617
+unit.Without a Bash grammar, Perl scripts are only certified when they run nothing 1 0.0146481
+unit.Without a backend every scan fails closed with exit 2 1 0.0101465
+unit.Worker A decodes security.capability pax records 1 0.209093
+unit.Worker requests round-trip and are bounds-checked 1 0.00526434
+unit.Worker resource limits follow the policy 1 0.0102893
+unit.Worker responses carry the batch count and coverage 1 0.00883795
+unit.Workers never produce diff findings 1 0.0137322
+unit.Workspaces are private and removed without following symlinks 1 0.0127726
+unit.Writes to persistence paths are judged by the shared rule pack 1 0.0168993
+unit.Wrong types and invalid values are rejected 1 0.0125551
+unit.analyze_elfs verifies blobs and binds findings to member digests 1 0.0114
+unit.analyze_scripts dispatches Debian Perl maintainer scripts to the Perl analyzer 1 0.014877
+unit.analyze_scripts re-hashes blobs and reports coverage per entry 1 0.015346
+unit.children() is linear and carries field names 1 0.00987156
+unit.dangerous_search_path normalises like the kernel 1 0.011742
+unit.declared_subs finds sub names 1 0.00944977
+unit.diff sends both packages across the boundary 1 0.00996663
+unit.entry_privilege and is_installed_payload 1 0.0103183
+unit.histogram_entropy, elf_image_budget 1 0.0118635
+unit.identify_package trusts magic bytes, not the extension 1 0.0107316
+unit.pacman NeedsTargets input 1 0.0101816
+unit.resolve_user 1 0.0122297
+unit.scan-pkgbuild requires a regular PKGBUILD file 1 0.0109862
+unit.sha256_file hashes regular files and rejects others 1 0.0115122
+unit.skip_own_package exempts the package's own service 1 0.0140801
+unit.validate_manifest accepts a well-formed manifest 1 0.00990872
+unit.validate_manifest rejects every structural violation 1 0.0121418
+integration.A clean upgrade reports its attack surface and no findings 1 0.289974
+integration.A swapped artifact (digest mismatch) fails closed 1 0.253579
+integration.A worker runs fully sandboxed and reports what was applied 1 0.025237
+integration.Cancellation stops a running worker and fails closed 1 1.01286
+integration.Crashes, bad exits and silence are worker failures 1 0.0153171
+integration.Decompression bombs abort the scan with exit code 2 1 0.235035
+integration.Diff findings are allow-listed by the new member's digest 1 0.292612
+integration.Diff reports from real runs conform to the schema and to SARIF's shape 1 0.390831
+integration.ELF, filesystem and supply-chain threats are detected inside Worker B 1 0.416911
+integration.Every container threat class is detected through the sandbox 1 0.413665
+integration.Forbidden operations kill the worker and fail closed 1 0.0203716
+integration.Inside the sandbox only the workspace is reachable 1 0.0123274
+integration.Introduced risks are added findings and attack-surface items 1 0.395171
+integration.Landlock confines filesystem access to the granted descriptors 1 0.00937445
+integration.Member-digest allowlist entries survive repackaging but not script edits 1 0.281563
+integration.Namespaces: new user, network, IPC and UTS namespaces 1 0.0120563
+integration.Noisy Perl scripts stay within the finding caps without protocol errors 1 0.505611
+integration.Noisy packages stay within the Phase 4A finding caps 1 0.343838
+integration.Noisy scripts stay within the finding caps without protocol errors 1 0.447903
+integration.PKGBUILD directories are ingested and analysed in the sandbox 1 0.226381
+integration.Perl maintainer scripts are analysed inside Worker B with member-digest binding 1 0.375113
+integration.Perl maintainer scripts drive exact exit codes and member-digest allowlisting 1 0.356661
+integration.Phase 4A findings drive exact exit codes and member-digest allowlisting 1 0.445426
+integration.Pre-existing findings are unchanged; escalations are counted 1 0.29759
+integration.Resource limits are applied and cannot be raised again 1 0.0104062
+integration.Rule packs cross the sandbox boundary over IPC 1 0.249599
+integration.Script threats are detected inside Worker B and bound to the member digest 1 0.385273
+integration.Seccomp kills the process on any call outside the allowlist 1 3.14683
+integration.The coverage gate never reports unanalysed scripts as clean 1 0.342169
+integration.The coverage gate of either package fails the diff closed 1 0.332178
+integration.The pipeline runs end-to-end with exact exit codes 1 0.510961
+integration.The wall-clock timeout kills and reaps a hung worker 1 1.01272
+integration.Upgrade pairs give exact diff exit codes 1 0.561281
+integration.Without unprivileged user namespaces strict fails closed and balanced warns 0 0
+integration.Workers die with their supervisor (PDEATHSIG) 1 0.0137512
+integration.Workers report one ELF summary per ELF candidate 1 0.271422
+cli.help 1 0.0208747
+cli.version 1 0.0293924
+cli.scan_help 1 0.0243352
+cli.no_subcommand 1 0.0277455
+cli.unknown_flag 1 0.0235668
+cli.bad_format 1 0.026149
+cli.bad_profile 1 0.025626
+cli.verify_shipped_policy 1 0.0325059
+cli.verify_full_policy 1 0.0296273
+cli.verify_malformed_policy 1 0.0266509
+cli.verify_unknown_key_policy 1 0.0290727
+cli.verify_short_hash_policy 1 0.0265166
+cli.verify_missing_policy 1 0.0261451
+cli.scan_deb_fails_closed 1 0.0360443
+cli.scan_arch_fails_closed 1 0.037778
+cli.scan_json_error_document 1 0.037255
+cli.scan_sarif_error_document 1 0.0433273
+cli.scan_missing_file 1 0.030172
+cli.scan_unsupported_file 1 0.0297355
+cli.scan_bad_policy 1 0.026695
+cli.scan_pkgbuild_fails_closed 1 0.0449496
+cli.scan_pkgbuild_missing 1 0.0271881
+cli.diff_fails_closed 1 0.0382171
+cli.diff_mixed_kinds 1 0.0257012
+cli.hook_requires_flavor 1 0.0269912
+cli.hook_flavors_exclusive 1 0.0273821
+cli.hook_apt_fails_closed 1 0.0382555
+cli.hook_apt_empty 1 0.0253887
+cli.hook_apt_bad_input 1 0.024853
+cli.hook_pacman_names_unverifiable 1 0.0291478
+cli.corpus.clean_deb 1 0.0426034
+cli.corpus.clean_zstd_deb 1 0.0383919
+cli.corpus.clean_gzip_deb 1 0.0397071
+cli.corpus.clean_arch_zst 1 0.0405984
+cli.corpus.clean_arch_xz 1 0.0451261
+cli.corpus.clean_arch_gz 1 0.0446268
+cli.corpus.clean_arch_uncompressed 1 0.0430205
+cli.corpus.zipslip_deb 1 0.0423396
+cli.corpus.zipslip_arch 1 0.0431466
+cli.corpus.shadow_deb 1 0.0445484
+cli.corpus.shadow_arch 1 0.0415255
+cli.corpus.device_deb 1 0.0516664
+cli.corpus.device_arch 1 0.045415
+cli.corpus.disguised_elf_deb 1 0.0487045
+cli.corpus.disguised_elf_arch 1 0.0449984
+cli.corpus.polyglot_deb 1 0.0420478
+cli.corpus.mislabeled_arch 1 0.0450314
+cli.corpus.bomb_deb 1 0.0370419
+cli.corpus.bomb_arch 1 0.042955
+cli.corpus.elf_named_deb 1 0.0346148
+cli.corpus.postinst_analyzed 1 0.042575
+cli.corpus.install_analyzed 1 0.0443274
+cli.corpus.postinst_gate 1 0.0400481
+cli.corpus.install_gate 1 0.0469398
+cli.corpus.json_findings 1 0.0464363
+cli.corpus.sarif_findings 1 0.0418535
+cli.corpus.json_bomb 1 0.0441549
+cli.corpus.strict_profile 1 0.0400752
+cli.corpus.pkgbuild_clean 1 0.045165
+cli.corpus.pkgbuild_dir_gate 1 0.0441864
+cli.corpus.pkgbuild_file_gate 1 0.0493054
+cli.corpus.pkgbuild_escape 1 0.0414119
+cli.corpus.pkgbuild_symlinked 1 0.0270593
+cli.corpus.diff_gate 1 0.0624861
+cli.corpus.script_benign_postinst 1 0.0458885
+cli.corpus.script_benign_install 1 0.0406527
+cli.corpus.script_benign_pkgbuild 1 0.0452049
+cli.corpus.script_varsplit 1 0.0410936
+cli.corpus.script_ansic 1 0.0516522
+cli.corpus.script_base64 1 0.0429482
+cli.corpus.script_bidi 1 0.0407665
+cli.corpus.script_bidi_location 1 0.0428848
+cli.corpus.script_preload 1 0.0416736
+cli.corpus.script_sshkey 1 0.0421442
+cli.corpus.script_cron_install 1 0.0426733
+cli.corpus.script_pkgbuild_curl 1 0.0444495
+cli.corpus.script_sarif 1 0.0460009
+cli.corpus.script_allowlisted_member 1 0.0456937
+cli.verify_rules_default 1 0.0307576
+cli.verify_rules_dir 1 0.031155
+cli.verify_rules_invalid 1 0.0304971
+cli.verify_rules_unknown_key 1 0.0287063
+cli.verify_rules_builtin_id 1 0.0303002
+cli.verify_rules_missing_dir 1 0.0296338
+cli.corpus.rules_dir_custom_rule 1 0.0420671
+cli.corpus.rules_dir_invalid 1 0.02764
+cli.corpus.rules_dir_pkgbuild_invalid 1 0.0294145
+cli.corpus.elf_execstack 1 0.0433066
+cli.corpus.elf_wx 1 0.0500194
+cli.corpus.elf_rpath 1 0.0404648
+cli.corpus.elf_nopie 1 0.0403395
+cli.corpus.elf_upx 1 0.0518947
+cli.corpus.elf_truncated 1 0.0447738
+cli.corpus.elf_go 1 0.041937
+cli.corpus.elf_library 1 0.0449408
+cli.corpus.fs_setuid 1 0.0449411
+cli.corpus.fs_setuid_weak 1 0.0453056
+cli.corpus.fs_setgid_static_group 1 0.0441219
+cli.corpus.fs_world_writable 1 0.0431692
+cli.corpus.fs_owner 1 0.044405
+cli.corpus.fs_preload 1 0.0405517
+cli.corpus.fs_sudoers 1 0.0398011
+cli.corpus.fs_cron_backdoor 1 0.0421552
+cli.corpus.fs_cron_own 1 0.0414774
+cli.corpus.fs_ssh_key 1 0.0445921
+cli.corpus.fs_capability 1 0.0408539
+cli.corpus.fs_capability_netraw 1 0.0453286
+cli.corpus.fs_pacman_hook 1 0.043658
+cli.corpus.sup_meta_deb 1 0.045721
+cli.corpus.sup_meta_arch 1 0.0409062
+cli.corpus.sup_meta_family 1 0.0444436
+cli.corpus.sup_src_pkgbuild 1 0.0445678
+cli.corpus.sup_meta_pkgbuild 1 0.0397506
+cli.corpus.phase4_json 1 0.0398305
+cli.corpus.phase4_sarif 1 0.0406001
+cli.corpus.phase4_strict 1 0.0452104
+cli.corpus.elf_allowlisted_member 1 0.0502586
+cli.verify_rules_analyzer_ids 1 0.030353
+cli.verify_rules_analyzer_id_reused 1 0.0283903
+cli.corpus.perl_debconf 1 0.0454752
+cli.corpus.perl_debconf_json 1 0.0469336
+cli.corpus.perl_socket_eval 1 0.0500639
+cli.corpus.perl_socket_eval_exec 1 0.0423249
+cli.corpus.perl_preload 1 0.0454157
+cli.corpus.perl_preload_location 1 0.0418729
+cli.corpus.perl_curl 1 0.0444964
+cli.corpus.perl_bidi 1 0.0432961
+cli.corpus.perl_sarif 1 0.0409765
+cli.corpus.perl_packed_gate 1 0.0451235
+cli.corpus.perl_filter_gate 1 0.043271
+cli.corpus.perl_packed_json 1 0.0439046
+cli.corpus.perl_allowlisted_member 1 0.0479281
+cli.verify_rules_perl_ids 1 0.0278997
+cli.verify_rules_perl_id_reused 1 0.0303363
+cli.corpus.perl_diff_gate 1 0.0562691
+cli.diff.clean 1 0.0562084
+cli.diff.clean_upgrade 1 0.0579265
+cli.diff.clean_relations 1 0.0560509
+cli.diff.clean_no_findings 1 0.0586385
+cli.diff.download 1 0.0605309
+cli.diff.setuid 1 0.05959
+cli.diff.setuid_finding 1 0.0576225
+cli.diff.execstack 1 0.0585795
+cli.diff.execstack_surface 1 0.0567996
+cli.diff.nopie 1 0.0552385
+cli.diff.unchanged 1 0.0581929
+cli.diff.unchanged_elf 1 0.0548549
+cli.diff.unchanged_counts 1 0.0533461
+cli.diff.escalated 1 0.0549888
+cli.diff.resolved 1 0.0580467
+cli.diff.python_gate 1 0.0582715
+cli.diff.baseline_gate 1 0.0559207
+cli.diff.python_gate_json 1 0.0612216
+cli.diff.python_gate_sarif 1 0.0522164
+cli.diff.container_failure 1 0.0506119
+cli.diff.container_failure_side 1 0.0413305
+cli.diff.perl_rewrite 1 0.0507828
+cli.diff.persistence 1 0.0574488
+cli.diff.persistence_surface 1 0.059286
+cli.diff.renamed 1 0.0541465
+cli.diff.downgrade 1 0.060456
+cli.diff.arch 1 0.0548057
+cli.diff.arch_install 1 0.0571027
+cli.diff.identical 1 0.0559598
+cli.diff.mixed_kinds 1 0.0255916
+cli.diff.strict 1 0.0583125
+cli.diff.allowlisted 1 0.0591028
+cli.diff.json 1 0.0558818
+cli.diff.json_delta 1 0.054881
+cli.diff.json_unchanged 1 0.0540312
+cli.diff.json_surface 1 0.058367
+cli.diff.sarif 1 0.0549516
+cli.diff.sarif_unchanged 1 0.0572397
+cli.diff.sarif_updated 1 0.0575923
+cli.diff.sarif_absent 1 0.0603669
+cli.diff.missing_new 1 0.0321129
+cli.verify_rules_diff_ids 1 0.0305948
+cli.verify_rules_diff_id_reused 1 0.0327802
+cli.vendored_grammar_integrity 1 0.0306007
+---

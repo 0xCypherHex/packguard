@@ -133,7 +133,10 @@ namespace scripts {
 [[nodiscard]] std::string bidi_postinst();        // Trojan Source: U+202E / U+2066 / U+2069
 [[nodiscard]] std::string preload_postinst();     // >> /etc/ld.so.preload
 [[nodiscard]] std::string sshkey_postinst();      // >> ~/.ssh/authorized_keys
-[[nodiscard]] std::string perl_postinst();        // #!/usr/bin/perl (not a shell script)
+// Phase 4B: Perl maintainer scripts are analysed. perl_postinst() keeps its
+// role as "content the analyzers cannot verify": its code is hidden in packed
+// hex (eval pack 'H*'), so it stays a coverage gap (exit 2).
+[[nodiscard]] std::string perl_postinst();        // eval pack('H*', ...): fail closed
 [[nodiscard]] std::string benign_install();       // .INSTALL: systemd-sysusers, caches
 [[nodiscard]] std::string cron_install();         // .INSTALL: writes /etc/cron.d
 [[nodiscard]] std::string benign_pkgbuild();      // sha256sums/b2sums, build()/package()
@@ -142,6 +145,21 @@ namespace scripts {
 // Phase 4A supply chain.
 [[nodiscard]] std::string insecure_source_pkgbuild();  // http + raw IP + shortener + SKIP
 [[nodiscard]] std::string takeover_pkgbuild();         // provides/replaces sudo, conflicts bash
+// Phase 4B Perl maintainer scripts.
+[[nodiscard]] std::string perl_debconf_config();   // debconf config state machine: clean
+[[nodiscard]] std::string perl_benign_postinst();  // own config file, ldconfig, File::Copy: clean
+[[nodiscard]] std::string perl_socket_postinst();  // IO::Socket::INET + eval of what it reads
+[[nodiscard]] std::string perl_preload_postinst(); // open '>>' /etc/ld.so.preload (via variables)
+[[nodiscard]] std::string perl_curl_postinst();    // system("curl ... | sh")
+[[nodiscard]] std::string perl_bidi_postinst();    // Trojan Source inside an analysed Perl script
+[[nodiscard]] std::string perl_filter_postinst();  // source filter (Filter::cpp): fail closed
+// Phase 4C upgrade pairs (packguard diff).
+[[nodiscard]] std::string upgrade_postinst_v1();        // configure hook, no commands
+[[nodiscard]] std::string upgrade_postinst_v2();        // the same plus ldconfig
+[[nodiscard]] std::string upgrade_download_postinst();  // v2 plus wget ... && sh (download+exec)
+[[nodiscard]] std::string upgrade_fetch_postinst_v1();  // curl to a cache file (pre-existing)
+[[nodiscard]] std::string upgrade_fetch_postinst_v2();  // the same command two lines lower
+[[nodiscard]] std::string upgrade_python_postinst();    // #!/usr/bin/python3: coverage gap
 }  // namespace scripts
 
 // Phase 4A fixture payloads (shared by unit tests and the corpus).
@@ -154,11 +172,19 @@ namespace elf_fixtures {
 [[nodiscard]] std::string truncated();       // PT_LOAD beyond the end of the file
 [[nodiscard]] std::string go_static();       // static ET_EXEC with a Go build-id note
 [[nodiscard]] std::string shared_library();  // ET_DYN with DT_SONAME, no PT_INTERP
+// Phase 4C: same structure, different bytes (a rebuilt binary).
+[[nodiscard]] std::string hardened_v2();     // fully hardened PIE, other code filler
+[[nodiscard]] std::string exec_stack_v2();   // exec_stack() with other code filler
 }  // namespace elf_fixtures
 
 // The standard adversarial corpus (see tests/corpus/README.md). Every
 // fixture's package is named packguard-fixture.
 [[nodiscard]] std::vector<Fixture> standard_corpus();
+
+// Phase 4C: deterministic version-upgrade pairs for `packguard diff`
+// (upgrade-<case>-v1/-v2, see tests/corpus/README.md). Kept apart from
+// standard_corpus() because one fixture deliberately renames the package.
+[[nodiscard]] std::vector<Fixture> upgrade_corpus();
 
 // Phase 4A calibration fixture "family.deb": package sudo-ldap, which
 // legitimately replaces/provides/conflicts with sudo and ships a sudoers.d

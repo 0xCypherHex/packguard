@@ -11,6 +11,7 @@
 #include <packguard/analyzers/container_analyzer.hpp>
 #include <packguard/analyzers/elf_analyzer.hpp>
 #include <packguard/analyzers/fs_analyzer.hpp>
+#include <packguard/diff/diff_engine.hpp>
 #include <packguard/ingestion/ingest.hpp>
 #include <packguard/sandbox/backend.hpp>
 
@@ -23,6 +24,14 @@ static_assert(analyzers::kContainerRuleCount * analyzers::kMaxFindingsPerRule +
                       analyzers::kMaxFsFindings <=
                   ipc::kMaxWorkerFindings,
               "analyzer finding caps exceed ipc::kMaxWorkerFindings");
+// Phase 4C: the diff engine's share (supervisor side) keeps the documented
+// total within the same budget, so diff findings could move into a worker
+// without changing any cap.
+static_assert(analyzers::kContainerRuleCount * analyzers::kMaxFindingsPerRule +
+                      analyzers::kMaxScriptFindings + analyzers::kMaxElfFindings +
+                      analyzers::kMaxFsFindings + diff::kMaxDiffFindings <=
+                  ipc::kMaxWorkerFindings,
+              "analyzer and diff finding caps exceed ipc::kMaxWorkerFindings");
 
 namespace {
 
@@ -210,6 +219,12 @@ int static_analysis_worker_main(WorkerContext& ctx) {
   ipc::WorkerResponse response;
   response.batched_findings = static_cast<std::uint32_t>(findings->size());
   response.script_coverage = std::move(scripts->coverage);
+  // Phase 4C: the per-object ELF facts the diff engine compares across
+  // versions (the map is keyed by entry index, i.e. in elf_candidates order).
+  response.elf_summaries.reserve(elfs->summaries.size());
+  for (const auto& [index, summary] : elfs->summaries) {
+    response.elf_summaries.push_back(analyzers::to_record(index, summary));
+  }
   if (!ipc::send_frame(ctx.ipc_fd, ipc::FrameType::WorkerResponse, ipc::encode(response))) {
     return kWorkerExitProtocol;
   }
