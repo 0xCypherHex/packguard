@@ -1,7 +1,0 @@
-pkgname=packguard-fixture
-pkgver=1.0
-pkgrel=1
-build() {
-  if true; then
-    make
-}

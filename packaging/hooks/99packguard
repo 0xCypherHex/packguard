@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 PackGuard Contributors
+//
+// PackGuard APT integration. Install as /etc/apt/apt.conf.d/99packguard
+// (root:root, mode 0644).
+//
+// APT runs every DPkg::Pre-Install-Pkgs command after downloading the
+// packages and before dpkg unpacks anything, as root, with the transaction on
+// standard input. PackGuard audits each .deb with sandboxed, unprivileged
+// workers. An upgrade is compared with the cached .deb of the installed
+// version when that file is present and trusted (only what the new version
+// introduces counts); any other package is scanned in full. The decision
+// follows the policy verdict (/etc/packguard/policy.toml):
+//
+//   allow, warn   the installation proceeds (warnings are printed)
+//   prompt        PackGuard asks on /dev/tty; without a terminal
+//                 (unattended-upgrades, DEBIAN_FRONTEND=noninteractive,
+//                 --non-interactive) the package is refused
+//   block         the whole transaction is aborted
+//   error         a package that could not be analysed (exit 1 or 2) aborts
+//                 the whole transaction: it is never treated as clean
+//
+// A non-zero exit status makes APT stop before dpkg runs ("E: Sub-process
+// /usr/bin/packguard returned an error code (N)"). Nothing is installed then.
+//
+// Protocol version 3 gives PackGuard the installed version and architecture
+// of every package, which it needs to find the installed baseline. The
+// Version option is looked up under the command's first word, so the command
+// must start with the absolute path of the binary.
+//
+// Validate the effective configuration with:
+//     apt-config dump DPkg::Pre-Install-Pkgs DPkg::Tools::Options
+//     packguard verify-policy /etc/packguard/policy.toml
+
+DPkg::Pre-Install-Pkgs {
+  "/usr/bin/packguard scan-hook --apt";
+};
+
+DPkg::Tools::Options::/usr/bin/packguard::Version "3";

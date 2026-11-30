@@ -17,7 +17,6 @@
 
 #include <packguard/core/exit_codes.hpp>
 #include <packguard/core/file_io.hpp>
-#include <packguard/orchestrator/hook_input.hpp>
 #include <packguard/orchestrator/pipeline.hpp>
 #include <packguard/reporting/json_reporter.hpp>
 #include <packguard/reporting/sanitize.hpp>
@@ -25,10 +24,12 @@
 #include <packguard/reporting/terminal_reporter.hpp>
 #include <packguard/rules/policy_loader.hpp>
 #include <packguard/rules/toml_rule_loader.hpp>
-#include <packguard/sandbox/backend.hpp>
 #include <packguard/sandbox/cancellation.hpp>
 #include <packguard/sandbox/privdrop.hpp>
 #include <packguard/version.hpp>
+
+#include "cli/cli_support.hpp"
+#include "cli/scan_hook.hpp"
 
 namespace packguard::cli {
 namespace fs = std::filesystem;
@@ -48,27 +49,11 @@ constexpr std::string_view kExitCodeFooter =
     "  2   security fail-closed abort (malformed archive, decompression bomb,\n"
     "      worker crash, timeout, sandbox failure, analysis unavailable)";
 
-struct PolicyOptions {
-  std::string policy_path;
-  std::string profile;
-  std::string rules_dir;
-};
-
 struct OutputOptions {
   std::string format{"terminal"};
   std::string output_path;
   bool non_interactive{false};
 };
-
-void add_policy_options(CLI::App* cmd, PolicyOptions& opts) {
-  cmd->add_option("--policy", opts.policy_path,
-                  "Policy file (default: " + std::string(kDefaultPolicyPath) + ")");
-  cmd->add_option("--profile", opts.profile, "Override the policy profile")
-      ->check(CLI::IsMember({"permissive", "balanced", "strict"}));
-  cmd->add_option("--rules-dir", opts.rules_dir,
-                  "Directory of additional TOML script rule packs (default: " +
-                      std::string(kDefaultRulesDir) + ")");
-}
 
 void add_output_options(CLI::App* cmd, OutputOptions& opts) {
   cmd->add_option("--format", opts.format, "Report format")
@@ -78,46 +63,6 @@ void add_output_options(CLI::App* cmd, OutputOptions& opts) {
                   "Write the report to this file (atomically) instead of stdout");
   cmd->add_flag("--non-interactive", opts.non_interactive,
                 "Never prompt; a 'prompt' verdict becomes 'block'");
-}
-
-void print_error(const Error& error) {
-  std::cerr << "packguard: " << reporting::sanitize_for_terminal(error.describe(), 4096) << '\n';
-}
-
-Result<rules::Policy> resolve_policy(const PolicyOptions& opts) {
-  std::optional<fs::path> explicit_path;
-  if (!opts.policy_path.empty()) {
-    explicit_path = fs::path(opts.policy_path);
-  }
-  auto policy =
-      rules::load_effective_policy(explicit_path, fs::path(std::string(kDefaultPolicyPath)));
-  if (!policy) {
-    return policy;
-  }
-  if (!opts.profile.empty()) {
-    const auto profile = rules::parse_profile(opts.profile);
-    if (!profile) {
-      return fail(ErrorCode::CliInvalidArgument, "invalid profile '" + opts.profile + "'");
-    }
-    policy->profile = *profile;
-  }
-  return policy;
-}
-
-// Default rule pack plus the administrator rules directory (--rules-dir, or
-// the default directory when it exists). Loaded and validated here, in the
-// supervisor, because the analysis worker cannot read configuration.
-Result<std::shared_ptr<const rules::RulePack>> resolve_rules(const PolicyOptions& opts) {
-  std::optional<fs::path> explicit_dir;
-  if (!opts.rules_dir.empty()) {
-    explicit_dir = fs::path(opts.rules_dir);
-  }
-  auto pack =
-      rules::load_effective_rule_pack(explicit_dir, fs::path(std::string(kDefaultRulesDir)));
-  if (!pack) {
-    return fail(std::move(pack).error());
-  }
-  return std::make_shared<const rules::RulePack>(std::move(*pack));
 }
 
 Result<void> write_output(const OutputOptions& opts, std::string_view content) {
@@ -184,22 +129,6 @@ bool interactive_session(bool non_interactive) {
   return !non_interactive && ::isatty(STDIN_FILENO) == 1 && ::isatty(STDERR_FILENO) == 1;
 }
 
-// Every artifact is analysed by unprivileged, sandboxed workers (see
-// packguard/sandbox/backend.hpp). Sandbox degradations that the profile
-// tolerates are reported as explicit warnings on stderr.
-Pipeline make_pipeline(rules::Policy policy, std::shared_ptr<const rules::RulePack> rule_pack) {
-  sandbox::BackendConfig config;
-  config.profile = policy.profile;
-  config.sandbox = policy.sandbox;
-  config.rules = std::move(rule_pack);
-  auto backend = std::make_unique<sandbox::SandboxedAnalysisBackend>(
-      std::move(config), [](std::string_view warning) {
-        std::cerr << "packguard: warning: sandbox degraded: "
-                  << reporting::sanitize_for_terminal(warning, 2048) << '\n';
-      });
-  return Pipeline{std::move(policy), std::move(backend)};
-}
-
 // --- verify-policy ----------------------------------------------------------
 
 int cmd_verify_policy(const std::string& path) {
@@ -242,6 +171,36 @@ int cmd_verify_policy(const std::string& path) {
               << (p.sandbox.allow_nobody_fallback
                       ? "; workers would fall back to nobody/nogroup\n"
                       : "; scans started as root will fail closed until it is created\n");
+  }
+  return to_int(ExitCode::Clean);
+}
+
+// --- verify-allowlist ------------------------------------------------------
+
+int cmd_verify_allowlist(const std::string& path) {
+  auto entries = rules::load_allowlist_file(fs::path(path));
+  if (!entries) {
+    print_error(entries.error());
+    return to_int(exit_code_for(entries.error()));
+  }
+  std::ostringstream os;
+  os << "packguard: allowlist OK: " << reporting::sanitize_for_terminal(path, 1024) << '\n'
+     << "  schema_version   " << rules::kAllowlistSchemaVersion << '\n'
+     << "  allowlist        " << entries->size() << (entries->size() == 1 ? " entry" : " entries")
+     << '\n';
+  for (std::size_t i = 0; i < entries->size(); ++i) {
+    const rules::AllowlistEntry& e = (*entries)[i];
+    os << "    [" << i << "] " << e.rule_id << "  sha256=" << e.sha256.to_hex();
+    if (e.package_name.has_value()) {
+      os << "  package=" << *e.package_name;
+    }
+    os << "\n        reason: " << reporting::sanitize_for_terminal(e.reason, 1024) << '\n';
+  }
+  std::cout << os.str();
+  std::cout.flush();
+  if (!std::cout) {
+    print_error(Error{ErrorCode::IoWriteFailed, "failed to write to standard output"});
+    return to_int(ExitCode::OperationalError);
   }
   return to_int(ExitCode::Clean);
 }
@@ -317,98 +276,6 @@ int run_scan(const PolicyOptions& popts, const OutputOptions& oopts, ScanFn&& sc
   return emit(oopts, scan(pipeline, sopts));
 }
 
-// --- scan-hook --------------------------------------------------------------
-
-struct HookOptions {
-  bool apt{false};
-  bool pacman{false};
-  bool only_third_party{false};
-};
-
-int cmd_scan_hook(const PolicyOptions& popts, const HookOptions& hopts) {
-  if (hopts.apt == hopts.pacman) {
-    print_error(Error{ErrorCode::CliUsage, "scan-hook requires exactly one of --apt or --pacman"});
-    return to_int(ExitCode::OperationalError);
-  }
-  if (::isatty(STDIN_FILENO) == 1) {
-    print_error(Error{ErrorCode::CliUsage,
-                      "scan-hook reads its target list from standard input as written by the "
-                      "package manager; refusing to read from a terminal"});
-    return to_int(ExitCode::OperationalError);
-  }
-
-  sandbox::install_cancellation_handlers();
-  auto policy = resolve_policy(popts);
-  if (!policy) {
-    print_error(policy.error());
-    return to_int(exit_code_for(policy.error()));
-  }
-  auto rule_pack = resolve_rules(popts);
-  if (!rule_pack) {
-    print_error(rule_pack.error());
-    return to_int(exit_code_for(rule_pack.error()));
-  }
-
-  auto input = read_fd_bounded(STDIN_FILENO, orchestrator::kMaxHookInputBytes, "standard input");
-  if (!input) {
-    print_error(input.error());
-    return to_int(exit_code_for(input.error()));
-  }
-  const auto flavor = hopts.apt ? orchestrator::HookFlavor::Apt : orchestrator::HookFlavor::Pacman;
-  auto targets = orchestrator::parse_hook_input(*input, flavor);
-  if (!targets) {
-    print_error(targets.error());
-    return to_int(exit_code_for(targets.error()));
-  }
-
-  if (hopts.only_third_party) {
-    std::cerr << "packguard: note: the hook protocol does not carry repository origin; every "
-                 "target is treated as third-party\n";
-  }
-
-  Pipeline pipeline = make_pipeline(std::move(*policy), std::move(*rule_pack));
-  orchestrator::ScanOptions sopts;
-  sopts.interactive = false;  // hooks never prompt: 'prompt' resolves to 'block'
-
-  reporting::TerminalOptions topts;
-  topts.color = reporting::should_use_color(STDERR_FILENO);
-
-  ExitCode worst = ExitCode::Clean;
-  std::size_t scanned = 0;
-  std::size_t skipped = 0;
-  for (const orchestrator::HookTarget& target : *targets) {
-    if (!orchestrator::should_scan_target(target, hopts.only_third_party)) {
-      ++skipped;
-      continue;
-    }
-    ++scanned;
-    ScanResult result = [&]() -> ScanResult {
-      if (!target.package_path.has_value()) {
-        return Unexpected<reporting::ErrorReport>(reporting::ErrorReport{
-            Error{ErrorCode::CliUnsupportedArtifact,
-                  "pacman target '" + target.raw +
-                      "' is a package name; this build cannot map package names to cached "
-                      "package files, so the target cannot be verified"},
-            std::nullopt, pipeline.policy().source});
-      }
-      return pipeline.scan_package(*target.package_path, sopts);
-    }();
-
-    if (result.has_value()) {
-      reporting::render_terminal(std::cerr, *result, topts);
-      worst = worst_exit_code(worst, result->assessment.exit_code);
-    } else {
-      reporting::render_terminal_error(std::cerr, result.error(), topts);
-      worst = worst_exit_code(worst, result.error().exit_code());
-    }
-    std::cerr << '\n';
-  }
-
-  std::cerr << "packguard: scan-hook: " << scanned << " target(s) scanned, " << skipped
-            << " skipped; result: " << to_string(worst) << " (exit " << to_int(worst) << ")\n";
-  return to_int(worst);
-}
-
 }  // namespace
 
 int run(int argc, const char* const* argv) {
@@ -453,14 +320,10 @@ int run(int argc, const char* const* argv) {
   PolicyOptions hook_popts;
   HookOptions hook_opts;
   CLI::App* scan_hook = app.add_subcommand(
-      "scan-hook", "Package-manager hook mode: read targets from stdin and audit each one");
-  auto* apt_flag = scan_hook->add_flag("--apt", hook_opts.apt,
-                                       "Input follows APT's DPkg::Pre-Install-Pkgs protocol");
-  auto* pacman_flag = scan_hook->add_flag("--pacman", hook_opts.pacman,
-                                          "Input follows pacman's NeedsTargets hook protocol");
-  apt_flag->excludes(pacman_flag);
-  scan_hook->add_flag("--only-third-party", hook_opts.only_third_party,
-                      "Skip targets known to come from the distribution's own repositories");
+      "scan-hook",
+      "Package-manager hook mode: read the transaction from stdin, audit every package and "
+      "decide from the policy verdict");
+  add_hook_options(scan_hook, hook_opts);
   add_policy_options(scan_hook, hook_popts);
 
   // verify-policy
@@ -468,6 +331,13 @@ int run(int argc, const char* const* argv) {
   CLI::App* verify = app.add_subcommand("verify-policy",
                                         "Validate a policy file and print its effective settings");
   verify->add_option("file", verify_path, "Policy file to validate")->required();
+
+  // verify-allowlist
+  std::string verify_allowlist_path;
+  CLI::App* verify_allowlist =
+      app.add_subcommand("verify-allowlist", "Validate an allowlist file and print its entries");
+  verify_allowlist->add_option("file", verify_allowlist_path, "Allowlist file to validate")
+      ->required();
 
   // verify-rules
   std::string verify_rules_dir;
@@ -486,6 +356,9 @@ int run(int argc, const char* const* argv) {
 
   if (*verify) {
     return cmd_verify_policy(verify_path);
+  }
+  if (*verify_allowlist) {
+    return cmd_verify_allowlist(verify_allowlist_path);
   }
   if (*verify_rules) {
     return cmd_verify_rules(verify_rules_dir);

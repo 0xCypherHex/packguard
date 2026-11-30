@@ -7,7 +7,7 @@ PackGuard (`packguard`) audits packages for security problems **before they are 
 
 It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. When it is unsure, it fails closed: if an artifact could not be fully analysed, PackGuard never reports it as clean.
 
-## Status: Phase 4 complete (4C: `packguard diff` version comparison engine)
+## Status: Phase 5A complete (production APT and pacman hooks)
 
 | Component | State |
 |---|---|
@@ -27,6 +27,8 @@ It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. 
 | Supply-chain analyzer (PKGBUILD `source=()` integrity, `Replaces`/`Provides`/`Conflicts` over core packages) | ✅ Phase 4A |
 | Perl maintainer script analyzer (bounded non-executing lexer; dynamic code, commands, network, decode-to-exec; commands and file operations judged by the shell analyzer's rule pack) | ✅ Phase 4B |
 | `packguard diff <old> <new>`: two complete sandboxed analyses, finding delta (added/escalated/unchanged/resolved), attack-surface delta, ELF hardening regressions, package relations and version order; terminal, JSON and SARIF (`baselineState`) diff reports | ✅ Phase 4C |
+| Production hooks: verdict-driven `scan-hook --apt` (Pre-Install-Pkgs v1/v2/v3, upgrades compared with the trusted cached installed `.deb`) and `--pacman` (names resolved from `pacman -U`, the package cache and the local database), `/dev/tty` confirmation, `packaging/hooks/` templates | ✅ Phase 5A |
+| Administrator allowlist file (`/etc/packguard/allowlist.toml`, `--allowlist`, `verify-allowlist`); bounded, sanitised worker stderr in error messages | ✅ Phase 5A |
 
 Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, every ELF binary, file modes, owners and capabilities, and package metadata, and the result is a full verdict (exit 0/10/20/30). `packguard diff` runs that complete analysis for both package versions and judges what the new version introduces (see "Package diff" below).
 
@@ -62,7 +64,7 @@ packguard diff <old> <new>: the complete Worker A + Worker B run above for <old>
 
 Each worker is a `fork()` of the single-threaded supervisor. Before it reads any untrusted byte, it:
 
-1. resets signals, joins its own process group and sets `PR_SET_PDEATHSIG=SIGKILL`; keeps only stdio (`/dev/null`), the IPC socket and its descriptors;
+1. resets signals, joins its own process group and sets `PR_SET_PDEATHSIG=SIGKILL`; keeps only stdin/stdout (`/dev/null`), stderr (a non-blocking pipe the supervisor drains; at most 1 KiB of head and tail, reduced to printable ASCII, is attached to the error of a failed worker), the IPC socket and its descriptors;
 2. calls `drop_privileges_if_root()` to switch to `_packguard` (or nobody, if `allow_nobody_fallback = true`) and verifies the identity the workspace was prepared for; sets `NO_NEW_PRIVS`;
 3. enters new user, network, IPC and UTS namespaces (`uid_map`/`gid_map`, `setgroups` "deny"), then drops every capability;
 4. applies `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, `RLIMIT_CORE=0` and `RLIMIT_NPROC=0`;
@@ -311,11 +313,16 @@ packguard scan <path>            [--format terminal|json|sarif] [--policy FILE]
                                  [--rules-dir DIR] [--non-interactive] [--output FILE]
 packguard scan-pkgbuild <dir|PKGBUILD>  (same options)
 packguard diff <old> <new>       (same options)
-packguard scan-hook --apt|--pacman [--only-third-party] [--policy FILE] [--profile P]
-                                 [--rules-dir DIR]
+packguard scan-hook --apt|--pacman [--non-interactive] [--no-baseline]
+                                 [--cache-dir DIR]... [--dbpath DIR] [--only-third-party]
+                                 [--policy FILE] [--profile P] [--rules-dir DIR]
+                                 [--allowlist FILE]
 packguard verify-policy <file>
+packguard verify-allowlist <file>
 packguard verify-rules           [--rules-dir DIR]
 ```
+
+`scan`, `scan-pkgbuild` and `diff` also take `--allowlist FILE` (default: `/etc/packguard/allowlist.toml` when it exists).
 
 ### Exit codes
 
@@ -328,11 +335,36 @@ packguard verify-rules           [--rules-dir DIR]
 | `1` | Operational error (bad CLI usage, I/O failure, invalid or insecure policy or rule pack) |
 | `2` | Security fail-closed abort (malformed archive, decompression bomb, worker crash, timeout, sandbox failure, IPC protocol violation, content this build cannot analyse) |
 
-Only the most severe finding that is *not* suppressed by the allowlist sets the exit code; for `diff`, only the findings the new package introduces (added or escalated) count. When `scan-hook` checks several targets, the worst result wins. Errors rank above findings, so one unanalysable package cannot hide behind another package's clean result.
+Only the most severe finding that is *not* suppressed by the allowlist sets the exit code; for `diff`, only the findings the new package introduces (added or escalated) count.
+
+`scan-hook` reports a decision for the whole transaction instead (see "Package-manager hooks"): `0` when every package may be installed, `1`/`2` when a package could not be verified, and `10`/`20`/`30` when a package was refused (blocked, or confirmation declined): the highest severity among the refused packages, at least `10` even if only the risk score refused it. A refused transaction never exits 0, and a package whose verdict is `warn` does not stop it even though `scan` would exit 10.
 
 ### Profiles and verdicts
 
-Hooks act on the verdict (`allow`, `warn`, `prompt`, `block`), not on the exit code. Two things set it: the most severe active finding, and a cumulative risk score. The score can only make the verdict stricter, never more lenient. `config/policy.toml` documents the full table. In non-interactive runs, including every package-manager hook, `prompt` becomes `block`.
+Hooks act on the verdict (`allow`, `warn`, `prompt`, `block`), not on the exit code. Two things set it: the most severe active finding, and a cumulative risk score. The score can only make the verdict stricter, never more lenient. `config/policy.toml` documents the full table. In non-interactive runs (`--non-interactive`, and hooks without a usable terminal) `prompt` becomes `block`.
+
+## Package-manager hooks
+
+Install the templates from `packaging/hooks/` (Phase 5B packages them):
+
+```sh
+install -m 0644 packaging/hooks/99packguard        /etc/apt/apt.conf.d/99packguard
+install -m 0644 packaging/hooks/99-packguard.hook  /usr/share/libalpm/hooks/99-packguard.hook
+```
+
+APT runs `packguard scan-hook --apt` after downloading and before dpkg unpacks anything; pacman runs `packguard scan-hook --pacman` as a `PreTransaction` hook with `NeedsTargets` and `AbortOnFail`. Both run it as root. PackGuard then:
+
+1. validates `/etc/packguard/policy.toml`, `/etc/packguard/allowlist.toml` and `/etc/packguard/rules.d/*.toml` (as root: owned by root, not group- or world-writable) before it reads the transaction or starts any worker;
+2. reads the transaction: APT's `Pre-Install-Pkgs` protocol 1, 2 or 3 (the template selects 3, which names the installed version and architecture of every package; `**CONFIGURE**` and `**REMOVE**` actions need no audit; `**ERROR**` fails closed) or pacman's package names;
+3. finds each package file and, for an upgrade, the cached file of the installed version:
+   * APT: `<archives>/<name>_<version>_<arch>.deb` with APT's own escaping (an epoch `1:2.0` is stored as `1%3a2.0`); the archive directory comes from `--cache-dir`, otherwise from APT's `Dir::Cache::Archives`, otherwise `/var/cache/apt/archives`;
+   * pacman: package files named on the parent `pacman -U` command line (local and AUR builds), otherwise the cached `<name>-<version>-<arch>.pkg.tar.*` newer than the installed version (`<dbpath>/local`); a name that resolves to no file, or to more than 8, fails closed (exit 1);
+4. analyses every file with sandboxed workers: an upgrade is compared with the installed version's cached file **only** when that file is a root-owned, non-writable regular file in a root-owned, non-writable directory, analyses completely, and is exactly the installed package, version and architecture; anything else (missing, untrusted, corrupt, unanalysable, a different version, byte-identical, a renamed candidate, `--no-baseline`) means a full scan of the new package, never "clean". The file must contain the package the package manager names (exit 2 otherwise);
+5. decides from the verdicts: `allow`/`warn` proceed, `block` or any analysis failure aborts the whole transaction at once, and `prompt` asks once on `/dev/tty` ("y"/"yes" only; type-ahead is discarded; 120 s timeout; refused without a terminal, under `--non-interactive` or `DEBIAN_FRONTEND=noninteractive`).
+
+Each package gets a one-line result (`ALLOW`, `WARN`, `PROMPT`, `BLOCK`, `ERROR`, with "compared with the installed version …" or "full scan (…)"); the full report is printed for every package that is not allowed.
+
+**Trusting the baseline.** In a comparison, a finding present in both versions does not count (see "What a diff verdict means" in `SECURITY.md`). The hooks only compare against a file the package manager itself downloaded and verified into its root-owned cache, and only when its analysed metadata is exactly the installed version. Use `--no-baseline` to scan every package in full.
 
 ### Hash-pinned allowlist
 
@@ -343,6 +375,8 @@ sha256       = "<64 hex chars: SHA-256 of the exact artifact>"
 package_name = "vendor-agent"          # optional, narrows the entry further
 reason       = "Reviewed by secops (TICKET-1234)."
 ```
+
+Exceptions can live in the policy or, preferably, in the separate administrator allowlist `/etc/packguard/allowlist.toml` (`schema_version = 1` plus `[[allowlist]]` entries; `config/allowlist.toml` documents it; validate with `packguard verify-allowlist`). The two are combined and may not repeat an entry. As root the allowlist file must be owned by root and not group- or world-writable; a user who cannot read a 0640/0600 allowlist scans without it (a warning says so).
 
 An entry suppresses a finding only if **both** `rule_id` and the full `sha256` match. Rebuilding or tampering with the artifact changes its hash, so the exception stops applying automatically. Suppressed findings are never deleted: every report lists them with their reason.
 
@@ -378,9 +412,12 @@ include/packguard/analyzers/     Container integrity analyzer; Bash AST wrapper,
 include/packguard/diff/          Package diff engine (finding delta, attack surface, DIFF-* rules),
                                  dpkg/libalpm version ordering
 include/packguard/reporting/     Terminal / JSON / SARIF reporters, sanitiser
-include/packguard/orchestrator/  Scan pipeline, hook input parsing
+include/packguard/orchestrator/  Scan pipeline, hook input parsing, package caches and
+                                 baselines, hook decisions and the /dev/tty prompt
 src/                             Implementations, CLI (src/cli), main
 config/policy.toml               Documented default policy
+config/allowlist.toml            Documented (empty) administrator allowlist
+packaging/hooks/                 APT (99packguard) and pacman (99-packguard.hook) hook templates
 rules/default/ast_rules.toml     Default script rule pack (embedded at build time)
 third_party/tree-sitter-bash/    Vendored grammar fallback (MIT, byte-identical upstream v0.23.3)
 schema/                          JSON report schema

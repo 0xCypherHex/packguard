@@ -1317,6 +1317,77 @@ std::vector<Fixture> upgrade_corpus() {
   return out;
 }
 
+std::vector<Fixture> hook_corpus() {
+  std::vector<Fixture> out;
+  const auto upgrades = upgrade_corpus();
+  const auto bytes_of = [&upgrades](const std::string& name) {
+    for (const Fixture& f : upgrades) {
+      if (f.name == name) {
+        return f.bytes;
+      }
+    }
+    return std::string();
+  };
+  // The pre-existing-finding package of upgrade_corpus() (an executable-
+  // stack binary and a postinst download) under another name or version.
+  const auto unchanged = [](const std::string& name, const std::string& version, bool v2) {
+    DebSpec spec;
+    spec.control = {
+        dir("./", 0755),
+        file("./control", control_file(name, version) + "Depends: libc6 (>= 2.34)\n"),
+        file("./postinst",
+             v2 ? scripts::upgrade_fetch_postinst_v2() : scripts::upgrade_fetch_postinst_v1(),
+             0755)};
+    spec.data = {dir("./", 0755),
+                 dir("./usr/", 0755),
+                 dir("./usr/bin/", 0755),
+                 file("./usr/bin/hello",
+                      v2 ? elf_fixtures::exec_stack_v2() : elf_fixtures::exec_stack(), 0755),
+                 dir("./usr/share/", 0755),
+                 dir("./usr/share/doc/", 0755),
+                 dir("./usr/share/doc/hello/", 0755),
+                 file("./usr/share/doc/hello/README",
+                      v2 ? "Hello, world (version 2).\n" : "Hello, world.\n")};
+    return build_deb(spec);
+  };
+  // APT archive cache: the installed version of the upgrade fixtures, under
+  // the names APT gives downloaded packages (an epoch's ':' is "%3a").
+  out.push_back(
+      {"hook/apt-cache/packguard-fixture_1.0-1_amd64.deb", bytes_of("upgrade-unchanged-v1.deb")});
+  out.push_back({"hook/apt-cache/packguard-epoch_1%3a1.0-1_amd64.deb",
+                 unchanged("packguard-epoch", "1:1.0-1", false)});
+  out.push_back({"hook/candidates/packguard-epoch_1%3a2.0-1_amd64.deb",
+                 unchanged("packguard-epoch", "1:2.0-1", true)});
+  // A cached file whose name claims 1.0-1 but whose control says 9.9-1.
+  out.push_back({"hook/apt-cache-mismatch/packguard-fixture_1.0-1_amd64.deb",
+                 unchanged("packguard-fixture", "9.9-1", false)});
+  // The right file, but group-writable (packguard_corpus_gen sets 0664).
+  out.push_back({"hook/apt-cache-insecure/packguard-fixture_1.0-1_amd64.deb",
+                 bytes_of("upgrade-unchanged-v1.deb")});
+
+  // pacman: a package cache (installed 1.0-1, malicious 2.0-1), the local
+  // database entry of 1.0-1, and two local builds for `pacman -U`.
+  out.push_back({"hook/pacman-cache/packguard-fixture-1.0-1-x86_64.pkg.tar.zst",
+                 bytes_of("upgrade-clean-v1.pkg.tar.zst")});
+  out.push_back({"hook/pacman-cache/packguard-fixture-2.0-1-x86_64.pkg.tar.zst",
+                 bytes_of("upgrade-install-v2.pkg.tar.zst")});
+  out.push_back({"hook/pacman-db/local/packguard-fixture-1.0-1/desc",
+                 "%NAME%\npackguard-fixture\n\n%VERSION%\n1.0-1\n"});
+  const auto arch_pkg = [](const std::string& name, const std::string& version) {
+    return build_arch({file(".PKGINFO", pkginfo(name, version) + "depend = glibc\n"),
+                       file(".BUILDINFO", "format = 2\npkgname = " + name + "\n"),
+                       file(".MTREE", "#mtree\n"), dir("usr/", 0755), dir("usr/bin/", 0755),
+                       file("usr/bin/hello", elf_fixtures::hardened_v2(), 0755)},
+                      Codec::Zstd);
+  };
+  out.push_back({"hook/pacman-local/packguard-fixture-3.0-1-x86_64.pkg.tar.zst",
+                 arch_pkg("packguard-fixture", "3.0-1")});
+  // Its file name claims packguard-fixture; it contains packguard-other.
+  out.push_back({"hook/pacman-local/packguard-fixture-4.0-1-x86_64.pkg.tar.zst",
+                 arch_pkg("packguard-other", "4.0-1")});
+  return out;
+}
+
 Fixture family_fixture() {
   DebSpec spec;
   spec.control = {dir("./", 0755),

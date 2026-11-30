@@ -44,6 +44,13 @@ struct ArtifactDescriptor {
   std::optional<std::filesystem::path> baseline_path;
   std::optional<Sha256Digest> baseline_sha256;
   std::optional<ArtifactKind> package_kind;
+  // Phase 5A (hooks): the baseline is an optimisation, not a requirement.
+  // When it cannot be analysed or has coverage gaps the backend still
+  // analyses the candidate and returns it as a scan (findings and
+  // package_name, no `diff`) with AnalysisOutput::baseline_unusable set.
+  // Candidate failures keep failing the request. Never set by `packguard
+  // diff`, which fails closed on either side.
+  bool baseline_optional{false};
 };
 
 struct AnalysisOutput {
@@ -54,6 +61,10 @@ struct AnalysisOutput {
   // PackageDiff only (Phase 4C): both complete package analyses. The
   // pipeline re-validates them and runs the supervisor-side diff engine.
   std::optional<diff::SnapshotPair> diff{};
+  // Phase 5A: only for a PackageDiff with baseline_optional, and then only
+  // without `diff`: why the baseline was not used. `findings` and
+  // `package_name` are then the candidate's scan results.
+  std::optional<std::string> baseline_unusable{};
 };
 
 // Boundary to the analysis engine. Implementations must perform all parsing
@@ -78,6 +89,23 @@ struct ScanOptions {
 };
 
 using ScanResult = Result<reporting::ScanReport, reporting::ErrorReport>;
+
+// Phase 5A (package-manager hooks): the installed version that a candidate
+// package replaces, as a cached package file. The hook only offers a file
+// that passed its trust checks (orchestrator/package_cache.hpp).
+struct UpgradeBaseline {
+  std::filesystem::path path;               // cached package file of the installed version
+  std::string package;                      // the package name both files must carry
+  std::string version;                      // the installed version, epoch included
+  std::optional<std::string> architecture;  // the installed architecture, when known
+};
+
+struct UpgradeResult {
+  ScanResult result;
+  // Set when a baseline was offered but not used; `result` is then a full
+  // scan of the candidate, never a diff.
+  std::optional<std::string> baseline_fallback;
+};
 
 // Classifies a package path by file name. CliUnsupportedArtifact otherwise.
 [[nodiscard]] Result<ArtifactKind> classify_package_path(const std::filesystem::path& path);
@@ -106,11 +134,31 @@ class Pipeline {
   [[nodiscard]] ScanResult diff(const std::filesystem::path& old_path,
                                 const std::filesystem::path& new_path, const ScanOptions& options);
 
+  // Phase 5A, `packguard scan-hook`: audits the package file `candidate`.
+  // Without a baseline this is scan_package(). With one, the candidate is
+  // compared with it (diff semantics: only what the candidate introduces
+  // decides the verdict) — but only when the baseline is a package of the
+  // same kind with a different digest, analyses completely (no failure, no
+  // coverage gap) and is exactly the expected package, version and
+  // architecture, and the candidate carries the same package name.
+  // Otherwise the result is a full scan of the candidate and
+  // baseline_fallback says why. Candidate failures always fail closed.
+  [[nodiscard]] UpgradeResult scan_upgrade(const std::filesystem::path& candidate,
+                                           const std::optional<UpgradeBaseline>& baseline,
+                                           const ScanOptions& options);
+
  private:
   [[nodiscard]] ScanResult run(const ArtifactDescriptor& artifact, reporting::TargetInfo target,
                                const ScanOptions& options);
+  [[nodiscard]] ScanResult finish_scan(std::vector<Finding> findings,
+                                       std::optional<std::string> package_name,
+                                       reporting::TargetInfo target, const ScanOptions& options);
   [[nodiscard]] ScanResult finish_diff(const ArtifactDescriptor& artifact, AnalysisOutput output,
                                        reporting::TargetInfo target, const ScanOptions& options);
+  [[nodiscard]] UpgradeResult finish_upgrade(const ArtifactDescriptor& artifact,
+                                             const UpgradeBaseline& baseline, AnalysisOutput output,
+                                             reporting::TargetInfo target,
+                                             const ScanOptions& options);
   [[nodiscard]] reporting::ErrorReport make_error(
       Error error, std::optional<reporting::TargetInfo> target) const;
 

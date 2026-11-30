@@ -186,6 +186,14 @@ namespace elf_fixtures {
 // standard_corpus() because one fixture deliberately renames the package.
 [[nodiscard]] std::vector<Fixture> upgrade_corpus();
 
+// Phase 5A: package-manager hook fixtures, named with relative paths under
+// "hook/": an APT archive cache holding the installed version of the
+// upgrade fixtures (plus an epoch pair, a cached file with the wrong version
+// and a group-writable one), a pacman cache, a pacman local database entry
+// and two local builds for `pacman -U` (one whose file name lies about its
+// package). See tests/corpus/README.md.
+[[nodiscard]] std::vector<Fixture> hook_corpus();
+
 // Phase 4A calibration fixture "family.deb": package sudo-ldap, which
 // legitimately replaces/provides/conflicts with sudo and ships a sudoers.d
 // README (no findings expected).

@@ -537,6 +537,8 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
 
   // --- Worker A: ingestion -------------------------------------------------------
   ingestion::PackageManifest manifest;
+  // Phase 5A: Worker A's stderr, for errors found after it has exited.
+  std::string ingestion_stderr;
   {
     WorkerSpec spec = base;
     spec.role = ipc::WorkerRole::Ingestion;
@@ -554,7 +556,8 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
     }
     auto warnings = check_sandbox_report(*report, spec.role, config_.profile, *identity);
     if (!warnings) {
-      return fail(std::move(warnings).error());
+      worker->kill_and_reap();
+      return fail(worker->annotate(std::move(warnings).error()));
     }
     run.warnings.insert(run.warnings.end(), warnings->begin(), warnings->end());
     if (auto r = worker->send(ipc::FrameType::WorkerRequest, ipc::encode(request)); !r) {
@@ -570,36 +573,38 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
         auto response = ipc::decode_worker_response(frame->payload);
         if (!response) {
           worker->kill_and_reap();
-          return fail(std::move(response).error());
+          return fail(worker->annotate(std::move(response).error()));
         }
         if (response->error.has_value()) {
           static_cast<void>(worker->finish());
-          return fail(std::move(*response->error));
+          return fail(worker->annotate(std::move(*response->error)));
         }
         if (!response->findings.empty() || !decoder.complete()) {
           worker->kill_and_reap();
-          return fail(ErrorCode::InternalProtocol,
-                      "ingestion worker: IPC protocol violation: incomplete manifest");
+          return fail(worker->annotate(
+              Error{ErrorCode::InternalProtocol,
+                    "ingestion worker: IPC protocol violation: incomplete manifest"}));
         }
         if (response->batched_findings != 0 || !response->script_coverage.empty() ||
             !response->elf_summaries.empty()) {
           worker->kill_and_reap();
-          return fail(ErrorCode::InternalProtocol,
-                      "ingestion worker: IPC protocol violation: analysis results from the "
-                      "ingestion worker");
+          return fail(worker->annotate(
+              Error{ErrorCode::InternalProtocol,
+                    "ingestion worker: IPC protocol violation: analysis results from the "
+                    "ingestion worker"}));
         }
         break;
       }
       if (frame->type != ipc::FrameType::ManifestHeader &&
           frame->type != ipc::FrameType::ManifestEntries) {
         worker->kill_and_reap();
-        return fail(ErrorCode::InternalProtocol,
-                    "ingestion worker: IPC protocol violation: unexpected " +
-                        std::string(ipc::to_string(frame->type)) + " frame");
+        return fail(worker->annotate(Error{
+            ErrorCode::InternalProtocol, "ingestion worker: IPC protocol violation: unexpected " +
+                                             std::string(ipc::to_string(frame->type)) + " frame"}));
       }
       if (auto r = decoder.feed(*frame); !r) {
         worker->kill_and_reap();
-        return fail(std::move(r).error());
+        return fail(worker->annotate(std::move(r).error()));
       }
     }
     if (auto r = worker->finish(); !r) {
@@ -607,16 +612,24 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
     }
     auto decoded = decoder.take();
     if (!decoded) {
-      return fail(std::move(decoded).error());
+      return fail(worker->annotate(std::move(decoded).error()));
     }
     manifest = std::move(*decoded);
+    ingestion_stderr = describe_worker_stderr(role_name(spec.role), worker->stderr_capture());
   }
+  const auto with_ingestion_stderr = [&ingestion_stderr](Error e) {
+    if (!ingestion_stderr.empty()) {
+      e.message += " [" + ingestion_stderr + "]";
+    }
+    return e;
+  };
   if (auto r = ingestion::validate_manifest(manifest, limits.max_extracted_bytes); !r) {
-    return fail(std::move(r).error());
+    return fail(with_ingestion_stderr(std::move(r).error()));
   }
   if (manifest.format != format_for(kind) || manifest.artifact_sha256 != expected_sha256) {
-    return fail(ErrorCode::InternalProtocol,
-                "ingestion worker returned a manifest for a different artifact");
+    return fail(with_ingestion_stderr(
+        Error{ErrorCode::InternalProtocol,
+              "ingestion worker returned a manifest for a different artifact"}));
   }
   opened->fd.reset();  // Worker B never sees the original artifact
 
@@ -636,7 +649,8 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
     }
     auto warnings = check_sandbox_report(*report, spec.role, config_.profile, *identity);
     if (!warnings) {
-      return fail(std::move(warnings).error());
+      worker->kill_and_reap();
+      return fail(worker->annotate(std::move(warnings).error()));
     }
     run.warnings.insert(run.warnings.end(), warnings->begin(), warnings->end());
     ipc::WorkerRequest analysis_request = request;
@@ -664,7 +678,7 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
             ipc::decode_findings_batch(frame->payload, ipc::kMaxWorkerFindings - findings.size());
         if (!batch) {
           worker->kill_and_reap();
-          return fail(std::move(batch).error());
+          return fail(worker->annotate(std::move(batch).error()));
         }
         batched += static_cast<std::uint32_t>(batch->size());
         for (Finding& f : *batch) {
@@ -674,24 +688,26 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
       }
       if (frame->type != ipc::FrameType::WorkerResponse) {
         worker->kill_and_reap();
-        return fail(ErrorCode::InternalProtocol,
-                    "static-analysis worker: IPC protocol violation: unexpected " +
-                        std::string(ipc::to_string(frame->type)) + " frame");
+        return fail(
+            worker->annotate(Error{ErrorCode::InternalProtocol,
+                                   "static-analysis worker: IPC protocol violation: unexpected " +
+                                       std::string(ipc::to_string(frame->type)) + " frame"}));
       }
       auto response = ipc::decode_worker_response(frame->payload);
       if (!response) {
         worker->kill_and_reap();
-        return fail(std::move(response).error());
+        return fail(worker->annotate(std::move(response).error()));
       }
       if (response->error.has_value()) {
         static_cast<void>(worker->finish());
-        return fail(std::move(*response->error));
+        return fail(worker->annotate(std::move(*response->error)));
       }
       if (response->batched_findings != batched ||
           findings.size() + response->findings.size() > ipc::kMaxWorkerFindings) {
         worker->kill_and_reap();
-        return fail(ErrorCode::InternalProtocol,
-                    "static-analysis worker: IPC protocol violation: finding count mismatch");
+        return fail(worker->annotate(
+            Error{ErrorCode::InternalProtocol,
+                  "static-analysis worker: IPC protocol violation: finding count mismatch"}));
       }
       for (Finding& f : response->findings) {
         findings.push_back(std::move(f));
@@ -704,13 +720,13 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
       return fail(std::move(r).error());
     }
     if (auto r = validate_worker_findings(findings, manifest, expected_sha256); !r) {
-      return fail(std::move(r).error());
+      return fail(worker->annotate(std::move(r).error()));
     }
     if (auto r = validate_script_coverage(manifest, run.script_coverage); !r) {
-      return fail(std::move(r).error());
+      return fail(worker->annotate(std::move(r).error()));
     }
     if (auto r = validate_elf_summaries(manifest, run.elf_summaries); !r) {
-      return fail(std::move(r).error());
+      return fail(worker->annotate(std::move(r).error()));
     }
     run.findings = std::move(findings);
   }
@@ -721,6 +737,59 @@ Result<ContainerRun> SandboxedAnalysisBackend::run_container_analysis(
   }
   run.manifest = std::move(manifest);
   return run;
+}
+
+Result<orchestrator::AnalysisOutput> SandboxedAnalysisBackend::analyze_upgrade(
+    const orchestrator::ArtifactDescriptor& artifact, const rules::Limits& limits) {
+  // Phase 5A, package-manager hooks: the baseline (the installed version's
+  // cached file) only narrows the verdict to what the candidate introduces.
+  // If it cannot be used, the candidate is analysed exactly as by a scan.
+  // Cancellation is never absorbed.
+  std::optional<std::string> unusable;
+  auto baseline = run_container_analysis(*artifact.package_kind, *artifact.baseline_path,
+                                         *artifact.baseline_sha256, limits);
+  if (!baseline) {
+    if (baseline.error().code == ErrorCode::SandboxInterrupted || cancellation_requested()) {
+      return fail(std::move(baseline).error());
+    }
+    unusable = "its analysis failed: " + baseline.error().describe().substr(0, 1024);
+  } else {
+    emit(baseline->warnings);
+    std::vector<std::string> gaps = coverage_gaps(baseline->manifest);
+    for (std::string& gap : script_coverage_gaps(baseline->manifest, baseline->script_coverage)) {
+      gaps.push_back(std::move(gap));
+    }
+    if (!gaps.empty()) {
+      unusable = "it has install-time content this build cannot verify: " + list_gaps(gaps);
+    }
+  }
+
+  auto candidate =
+      run_container_analysis(*artifact.package_kind, artifact.path, artifact.sha256, limits);
+  if (!candidate) {
+    return fail(std::move(candidate).error());
+  }
+  emit(candidate->warnings);
+  std::vector<std::string> gaps = coverage_gaps(candidate->manifest);
+  for (std::string& gap : script_coverage_gaps(candidate->manifest, candidate->script_coverage)) {
+    gaps.push_back(std::move(gap));
+  }
+  if (!gaps.empty()) {
+    return fail(ErrorCode::InternalAnalyzerUnavailable, gate_message(gaps, candidate->findings));
+  }
+
+  orchestrator::AnalysisOutput out;
+  out.package_name = candidate->manifest.metadata.name;
+  if (unusable.has_value()) {
+    out.findings = std::move(candidate->findings);
+    out.baseline_unusable = std::move(unusable);
+    return out;
+  }
+  diff::SnapshotPair pair;
+  pair.baseline = to_snapshot(std::move(*baseline));
+  pair.candidate = to_snapshot(std::move(*candidate));
+  out.diff = std::move(pair);
+  return out;
 }
 
 Result<orchestrator::AnalysisOutput> SandboxedAnalysisBackend::analyze(
@@ -753,6 +822,16 @@ Result<orchestrator::AnalysisOutput> SandboxedAnalysisBackend::analyze(
            *artifact.package_kind != ArtifactKind::ArchPackage)) {
         return fail(ErrorCode::InternalInvariant, "diff descriptor without a baseline");
       }
+      const auto all_gaps = [](const ContainerRun& run) {
+        std::vector<std::string> gaps = coverage_gaps(run.manifest);
+        for (std::string& gap : script_coverage_gaps(run.manifest, run.script_coverage)) {
+          gaps.push_back(std::move(gap));
+        }
+        return gaps;
+      };
+      if (artifact.baseline_optional) {
+        return analyze_upgrade(artifact, limits);
+      }
       // Both packages go through the complete sandboxed analysis, one after
       // the other, each with its own workspace and workers. Any failure of
       // either run fails the diff closed; the message names the side.
@@ -772,13 +851,6 @@ Result<orchestrator::AnalysisOutput> SandboxedAnalysisBackend::analyze(
       emit(candidate->warnings);
 
       // The coverage gate applies to both packages.
-      const auto all_gaps = [](const ContainerRun& run) {
-        std::vector<std::string> gaps = coverage_gaps(run.manifest);
-        for (std::string& gap : script_coverage_gaps(run.manifest, run.script_coverage)) {
-          gaps.push_back(std::move(gap));
-        }
-        return gaps;
-      };
       const std::vector<std::string> baseline_gaps = all_gaps(*baseline);
       const std::vector<std::string> candidate_gaps = all_gaps(*candidate);
       if (!baseline_gaps.empty() || !candidate_gaps.empty()) {

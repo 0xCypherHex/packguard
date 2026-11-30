@@ -68,6 +68,20 @@ set(PACKGUARD_DEFAULT_POLICY_PATH
 set(PACKGUARD_DEFAULT_RULES_DIR
     "/etc/packguard/rules.d"
     CACHE STRING "Directory of administrator TOML rule packs consulted when --rules-dir is not given")
+# Phase 5A: hash-pinned exceptions kept apart from the policy.
+set(PACKGUARD_DEFAULT_ALLOWLIST_PATH
+    "/etc/packguard/allowlist.toml"
+    CACHE STRING "Default allowlist file consulted when --allowlist is not given")
+# Phase 5A: package caches and the pacman database used by scan-hook.
+set(PACKGUARD_DEFAULT_APT_CACHE_DIR
+    "/var/cache/apt/archives"
+    CACHE STRING "APT archive cache searched for installed baselines (scan-hook --apt)")
+set(PACKGUARD_DEFAULT_PACMAN_CACHE_DIR
+    "/var/cache/pacman/pkg"
+    CACHE STRING "pacman package cache searched by scan-hook --pacman")
+set(PACKGUARD_DEFAULT_PACMAN_DBPATH
+    "/var/lib/pacman"
+    CACHE STRING "pacman database directory (installed versions in <dbpath>/local)")
 configure_file("${PROJECT_SOURCE_DIR}/include/packguard/version.hpp.in"
                "${PACKGUARD_GENERATED_INCLUDE_DIR}/packguard/version.hpp" @ONLY)
 
@@ -133,6 +147,7 @@ add_library(
   src/sandbox/seccomp.cpp
   src/sandbox/workspace.cpp
   src/sandbox/sandbox_setup.cpp
+  src/sandbox/worker_stderr.cpp
   src/sandbox/worker_manager.cpp
   src/sandbox/worker_roles.cpp
   src/sandbox/backend.cpp
@@ -144,6 +159,10 @@ add_library(
   src/reporting/sarif_reporter.cpp
   src/orchestrator/pipeline.cpp
   src/orchestrator/hook_input.cpp
+  src/orchestrator/package_cache.cpp
+  src/orchestrator/hook_decision.cpp
+  src/cli/cli_support.cpp
+  src/cli/scan_hook.cpp
   src/cli/cli.cpp)
 add_library(packguard::lib ALIAS packguard_lib)
 

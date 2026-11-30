@@ -8,8 +8,20 @@
 #     packguard verify-policy /etc/packguard/policy.toml
 #
 # Parsing is strict: unknown keys, wrong types and out-of-range values are
-# errors (exit code 1). They are never ignored. When PackGuard runs as root,
-# this file must be owned by root and must not be group- or world-writable.
+# errors (exit code 1). They are never ignored.
+#
+# Permissions. The APT and pacman hooks run PackGuard as root. As root this
+# file, /etc/packguard/allowlist.toml and every /etc/packguard/rules.d/*.toml
+# must be owned by root and must not be group- or world-writable (use mode
+# 0644, 0640 or 0600), and /etc/packguard must not be world-writable. These
+# checks run before any sandboxed worker is started; a violation stops the
+# run with exit code 1.
+#
+# Related files:
+#   /etc/packguard/allowlist.toml   hash-pinned exceptions (packguard verify-allowlist)
+#   /etc/packguard/rules.d/*.toml   organisation script rules (packguard verify-rules)
+#   /etc/apt/apt.conf.d/99packguard              APT hook (packaging/hooks/)
+#   /usr/share/libalpm/hooks/99-packguard.hook   pacman hook (packaging/hooks/)
 
 # Schema version of this file. Only 1 is currently defined.
 schema_version = 1
@@ -42,7 +54,46 @@ schema_version = 1
 # or the kernel lacks Landlock, "strict" refuses to scan (exit code 2), while
 # "balanced" and "permissive" continue and print "sandbox degraded" warnings.
 # Privilege drop, seccomp and resource limits are always mandatory.
+#
+# Package-manager hooks (packguard scan-hook --apt / --pacman) act on the
+# verdict of each package, not on its exit code:
+#
+#   verdict   the transaction ...
+#   allow     proceeds
+#   warn      proceeds; the findings are printed
+#   prompt    proceeds only after "y" on /dev/tty; without a terminal
+#             (unattended-upgrades, DEBIAN_FRONTEND=noninteractive,
+#             --non-interactive) it is refused
+#   block     is aborted at once, before anything is installed
+#
+# A package that cannot be analysed (malformed, decompression bomb, worker
+# crash, timeout, unanalysable install script) aborts the transaction too
+# (exit 1 or 2); it is never treated as clean. An upgrade is compared with the
+# cached package of the installed version when that file is present and
+# trusted, so only what the new version introduces decides its verdict;
+# otherwise it is scanned in full.
+#
+# Default: balanced. Routine security updates keep flowing; new installs and
+# upgrades that add HIGH findings need a human; CRITICAL ones are blocked.
 profile = "balanced"
+
+# Strict alternative for hardened hosts, build servers and CI runners: LOW
+# findings already warn, MEDIUM ones need confirmation (and are therefore
+# blocked in unattended runs), HIGH and CRITICAL ones are blocked, and
+# missing sandbox features (user namespaces, Landlock) stop the scan instead
+# of degrading it. To use it, replace the line above with:
+#
+# profile = "strict"
+#
+# and consider tighter limits, for example:
+#
+#   [limits]
+#   max_extracted_bytes = 1073741824   # 1 GiB
+#   max_compression_ratio = 50
+#   worker_timeout_sec = 60
+#   max_memory_mb = 768
+#
+# The profile of a single run can also be chosen with --profile.
 
 # ---------------------------------------------------------------------------
 [limits]
@@ -81,6 +132,10 @@ allow_nobody_fallback = false
 
 # ---------------------------------------------------------------------------
 # Hash-pinned exceptions.
+#
+# Prefer /etc/packguard/allowlist.toml for exceptions (same entry format, kept
+# apart from the settings above; see that file). Entries here and there are
+# combined, and the same entry may not appear in both.
 #
 # Each [[allowlist]] entry suppresses ONE rule for ONE exact artifact. It
 # applies only when BOTH conditions hold:

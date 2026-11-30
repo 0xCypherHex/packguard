@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 PackGuard Contributors
 
+#include <algorithm>
+#include <cctype>
 #include <string>
 
 #include <packguard/core/artifact.hpp>
@@ -14,6 +16,7 @@ namespace {
 constexpr std::size_t kMaxPathLength = 4096;
 constexpr std::string_view kConfigure = "**CONFIGURE**";
 constexpr std::string_view kRemove = "**REMOVE**";
+constexpr std::string_view kAptError = "**ERROR**";
 
 std::vector<std::string_view> split_lines(std::string_view input) {
   std::vector<std::string_view> lines;
@@ -49,7 +52,7 @@ Result<HookTarget> package_file_target(std::string_view raw, ArtifactKind expect
   if (raw.size() > kMaxPathLength) {
     return bad_line(line_no, "path exceeds 4096 bytes");
   }
-  if (raw.front() != '/') {
+  if (raw.empty() || raw.front() != '/') {
     return bad_line(line_no, "package path must be absolute");
   }
   const std::filesystem::path path{std::string(raw)};
@@ -70,10 +73,161 @@ std::string_view last_field(std::string_view line) noexcept {
   return sp == std::string_view::npos ? line : line.substr(sp + 1);
 }
 
-Result<std::vector<HookTarget>> parse_apt(const std::vector<std::string_view>& lines) {
-  std::vector<HookTarget> targets;
+// Splits off the first `count` single-space-separated fields; the remainder
+// (which may itself contain spaces: a path) is returned in `rest`.
+bool take_fields(std::string_view line, std::size_t count, std::vector<std::string_view>& out,
+                 std::string_view& rest) {
+  out.clear();
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto sp = line.find(' ');
+    if (sp == std::string_view::npos || sp == 0) {
+      return false;
+    }
+    out.push_back(line.substr(0, sp));
+    line.remove_prefix(sp + 1);
+  }
+  rest = line;
+  return !rest.empty();
+}
+
+bool is_multiarch(std::string_view s) noexcept {
+  return s == "none" || s == "same" || s == "foreign" || s == "allowed";
+}
+
+std::optional<std::string> optional_field(std::string_view s) {
+  if (s == "-") {
+    return std::nullopt;
+  }
+  return std::string(s);
+}
+
+// The structured layout of a v2/v3 line. nullopt when the line does not
+// follow it exactly (the caller then applies the last-field rule).
+std::optional<std::pair<AptRecord, std::string_view>> parse_record(std::string_view line,
+                                                                   unsigned version) {
+  std::vector<std::string_view> f;
+  std::string_view action;
+  if (!take_fields(line, version == 2 ? 4 : 8, f, action)) {
+    return std::nullopt;
+  }
+  AptRecord r;
+  // Name, optionally ":arch"-qualified.
+  std::string_view name = f[0];
+  if (const auto colon = name.find(':'); colon != std::string_view::npos) {
+    const std::string_view qual = name.substr(colon + 1);
+    if (!is_valid_hook_architecture(qual)) {
+      return std::nullopt;
+    }
+    r.qualifier = std::string(qual);
+    name = name.substr(0, colon);
+  }
+  if (!rules::is_valid_package_name(name)) {
+    return std::nullopt;
+  }
+  r.package = std::string(name);
+
+  const auto version_ok = [](std::string_view v) { return v == "-" || is_valid_hook_version(v); };
+  const auto arch_ok = [](std::string_view a) { return a == "-" || is_valid_hook_architecture(a); };
+  std::string_view op;
+  if (version == 2) {
+    if (!version_ok(f[1]) || !version_ok(f[3])) {
+      return std::nullopt;
+    }
+    r.old_version = optional_field(f[1]);
+    op = f[2];
+    r.new_version = optional_field(f[3]);
+  } else {
+    if (!version_ok(f[1]) || !arch_ok(f[2]) || !is_multiarch(f[3]) || !version_ok(f[5]) ||
+        !arch_ok(f[6]) || !is_multiarch(f[7])) {
+      return std::nullopt;
+    }
+    // "- - none" stands for "no version": the three fields agree.
+    if ((f[1] == "-") != (f[2] == "-") || (f[5] == "-") != (f[6] == "-")) {
+      return std::nullopt;
+    }
+    r.old_version = optional_field(f[1]);
+    r.old_architecture = optional_field(f[2]);
+    if (r.old_version.has_value()) {
+      r.old_multiarch = std::string(f[3]);
+    }
+    op = f[4];
+    r.new_version = optional_field(f[5]);
+    r.new_architecture = optional_field(f[6]);
+    if (r.new_version.has_value()) {
+      r.new_multiarch = std::string(f[7]);
+    }
+  }
+  if (op != "<" && op != "=" && op != ">") {
+    return std::nullopt;
+  }
+  r.comparison = op.front();
+  if (action == kConfigure) {
+    r.action = AptAction::Configure;
+  } else if (action == kRemove) {
+    r.action = AptAction::Remove;
+  } else {
+    r.action = AptAction::Install;
+    // An install action names the version it installs.
+    if (!r.new_version.has_value() && action != kAptError) {
+      return std::nullopt;
+    }
+  }
+  return std::pair{std::move(r), action};
+}
+
+std::string lower(std::string_view s) {
+  std::string out(s);
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return out;
+}
+
+// APT's Configuration::FindDir() for Dir::Cache::Archives, restricted to
+// plain absolute results: relative values are joined to their parent's
+// value; anything else ("~/", "./", "../", a relative result) is ignored
+// and the default applies.
+std::optional<std::filesystem::path> archive_dir_from_config(
+    const std::optional<std::string>& rootdir, const std::optional<std::string>& dir,
+    const std::optional<std::string>& cache, const std::optional<std::string>& archives) {
+  const auto suspicious = [](const std::string& v) {
+    return v.empty() || v.find("..") != std::string::npos || v.starts_with("~") ||
+           v.starts_with("./") || v.find("//") != std::string::npos;
+  };
+  std::string value = archives.value_or("archives/");
+  for (const auto* parent : {&cache, &dir}) {
+    if (suspicious(value)) {
+      return std::nullopt;
+    }
+    if (value.front() == '/') {
+      break;
+    }
+    const std::string base =
+        parent->has_value() ? **parent : (parent == &cache ? "var/cache/apt/" : "/");
+    if (base.empty()) {
+      continue;
+    }
+    value = base + (base.back() == '/' ? "" : "/") + value;
+  }
+  if (suspicious(value) || value.front() != '/') {
+    return std::nullopt;
+  }
+  if (rootdir.has_value() && !rootdir->empty()) {
+    if (suspicious(*rootdir) || rootdir->front() != '/') {
+      return std::nullopt;
+    }
+    value = *rootdir + value;
+  }
+  if (value.size() > kMaxPathLength) {
+    return std::nullopt;
+  }
+  return std::filesystem::path(value).lexically_normal();
+}
+
+Result<HookTransaction> parse_apt(const std::vector<std::string_view>& lines) {
+  HookTransaction tx;
+  tx.flavor = HookFlavor::Apt;
+  tx.apt_protocol = 1;
   std::size_t first_package_line = 0;
-  bool versioned = false;
 
   if (!lines.empty() && lines.front().starts_with("VERSION ")) {
     const std::string_view version = lines.front().substr(8);
@@ -81,16 +235,41 @@ Result<std::vector<HookTarget>> parse_apt(const std::vector<std::string_view>& l
       return bad_line(1, "unsupported APT hook protocol version '" +
                              std::string(version.substr(0, 16)) + "' (supported: 1, 2, 3)");
     }
-    versioned = true;
-    // Configuration dump follows until the first empty line.
+    tx.apt_protocol = version == "2" ? 2U : 3U;
+    // Configuration dump until the first empty line.
+    std::optional<std::string> rootdir;
+    std::optional<std::string> dir;
+    std::optional<std::string> cache;
+    std::optional<std::string> archives;
     std::size_t i = 1;
     while (i < lines.size() && !lines[i].empty()) {
+      const std::string_view line = lines[i];
+      if (const auto eq = line.find('='); eq != std::string_view::npos) {
+        const std::string key = lower(line.substr(0, eq));
+        const auto value = apt_unquote(line.substr(eq + 1));
+        if (value.has_value() && !has_control_characters(*value)) {
+          if (key == "apt::architecture" && is_valid_hook_architecture(*value)) {
+            tx.apt_native_architecture = *value;
+          } else if (key == "rootdir") {
+            rootdir = *value;
+          } else if (key == "dir") {
+            dir = *value;
+          } else if (key == "dir::cache") {
+            cache = *value;
+          } else if (key == "dir::cache::archives") {
+            archives = *value;
+          }
+        }
+      }
       ++i;
     }
     if (i == lines.size()) {
       return bad_line(lines.size(), "APT hook configuration section is not terminated");
     }
     first_package_line = i + 1;
+    if (dir.has_value() || cache.has_value() || archives.has_value() || rootdir.has_value()) {
+      tx.apt_archive_dir = archive_dir_from_config(rootdir, dir, cache, archives);
+    }
   }
 
   for (std::size_t i = first_package_line; i < lines.size(); ++i) {
@@ -102,9 +281,29 @@ Result<std::vector<HookTarget>> parse_apt(const std::vector<std::string_view>& l
     if (has_control_characters(line)) {
       return bad_line(line_no, "contains control characters");
     }
-    const std::string_view target = versioned ? last_field(line) : line;
-    if (target == kConfigure || target == kRemove) {
+    std::optional<AptRecord> record;
+    std::string_view target = line;
+    if (tx.apt_protocol >= 2) {
+      if (auto parsed = parse_record(line, tx.apt_protocol); parsed.has_value()) {
+        record = std::move(parsed->first);
+        target = parsed->second;
+      } else {
+        target = last_field(line);
+        ++tx.unstructured_records;
+      }
+    }
+    if (target == kConfigure) {
+      ++tx.configure_actions;
       continue;
+    }
+    if (target == kRemove) {
+      ++tx.remove_actions;
+      continue;
+    }
+    if (target == kAptError) {
+      return bad_line(line_no,
+                      "APT reported an install action without a package file (**ERROR**); "
+                      "the package cannot be verified");
     }
     if (target.empty()) {
       return bad_line(line_no, "empty package field");
@@ -113,16 +312,18 @@ Result<std::vector<HookTarget>> parse_apt(const std::vector<std::string_view>& l
     if (!parsed) {
       return fail(std::move(parsed).error());
     }
-    targets.push_back(std::move(*parsed));
-    if (targets.size() > kMaxHookTargets) {
+    parsed->apt = std::move(record);
+    tx.targets.push_back(std::move(*parsed));
+    if (tx.targets.size() > kMaxHookTargets) {
       return fail(ErrorCode::CliInvalidArgument, "too many hook targets");
     }
   }
-  return targets;
+  return tx;
 }
 
-Result<std::vector<HookTarget>> parse_pacman(const std::vector<std::string_view>& lines) {
-  std::vector<HookTarget> targets;
+Result<HookTransaction> parse_pacman(const std::vector<std::string_view>& lines) {
+  HookTransaction tx;
+  tx.flavor = HookFlavor::Pacman;
   for (std::size_t i = 0; i < lines.size(); ++i) {
     const std::string_view line = lines[i];
     const std::size_t line_no = i + 1;
@@ -137,23 +338,63 @@ Result<std::vector<HookTarget>> parse_pacman(const std::vector<std::string_view>
       if (!parsed) {
         return fail(std::move(parsed).error());
       }
-      targets.push_back(std::move(*parsed));
+      tx.targets.push_back(std::move(*parsed));
     } else {
       if (!rules::is_valid_package_name(line)) {
         return bad_line(line_no, "not a valid pacman package name");
       }
-      targets.push_back(HookTarget{std::string(line), std::nullopt, std::nullopt});
+      HookTarget t{std::string(line), std::nullopt, std::nullopt};
+      t.package_name = std::string(line);
+      tx.targets.push_back(std::move(t));
     }
-    if (targets.size() > kMaxHookTargets) {
+    if (tx.targets.size() > kMaxHookTargets) {
       return fail(ErrorCode::CliInvalidArgument, "too many hook targets");
     }
   }
-  return targets;
+  return tx;
 }
 
 }  // namespace
 
-Result<std::vector<HookTarget>> parse_hook_input(std::string_view input, HookFlavor flavor) {
+bool is_valid_hook_version(std::string_view version) noexcept {
+  if (version.empty() || version.size() > kMaxHookVersionBytes) {
+    return false;
+  }
+  return std::all_of(version.begin(), version.end(), [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+           c == '+' || c == '~' || c == ':' || c == '-';
+  });
+}
+
+bool is_valid_hook_architecture(std::string_view arch) noexcept {
+  if (arch.empty() || arch.size() > kMaxHookArchitectureBytes) {
+    return false;
+  }
+  return std::all_of(arch.begin(), arch.end(), [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+  });
+}
+
+std::optional<std::string> apt_unquote(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    if (text[i] != '%') {
+      out += text[i];
+      continue;
+    }
+    if (i + 2 >= text.size() || !std::isxdigit(static_cast<unsigned char>(text[i + 1])) ||
+        !std::isxdigit(static_cast<unsigned char>(text[i + 2]))) {
+      return std::nullopt;
+    }
+    const auto hex = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+    out += static_cast<char>(hex(text[i + 1]) * 16 + hex(text[i + 2]));
+    i += 2;
+  }
+  return out;
+}
+
+Result<HookTransaction> parse_hook_transaction(std::string_view input, HookFlavor flavor) {
   if (input.size() > kMaxHookInputBytes) {
     return fail(ErrorCode::IoTooLarge,
                 "hook input exceeds " + std::to_string(kMaxHookInputBytes) + " bytes");
@@ -169,6 +410,14 @@ Result<std::vector<HookTarget>> parse_hook_input(std::string_view input, HookFla
       return parse_pacman(lines);
   }
   return fail(ErrorCode::InternalInvariant, "unknown hook flavor");
+}
+
+Result<std::vector<HookTarget>> parse_hook_input(std::string_view input, HookFlavor flavor) {
+  auto tx = parse_hook_transaction(input, flavor);
+  if (!tx) {
+    return fail(std::move(tx).error());
+  }
+  return std::move(tx->targets);
 }
 
 bool should_scan_target(const HookTarget& target, bool only_third_party) noexcept {

@@ -61,11 +61,23 @@ add_executable(
   unit/test_diff_engine.cpp
   unit/test_diff_reporters.cpp
   unit/test_diff_plumbing.cpp
+  # Phase 5A: worker stderr capture, hook protocol, package caches, hook
+  # decisions, the separate allowlist file and the hook templates
+  unit/test_worker_stderr.cpp
+  unit/test_hook_protocol.cpp
+  unit/test_package_cache.cpp
+  unit/test_hook_decision.cpp
+  unit/test_allowlist_file.cpp
+  unit/test_hook_templates.cpp
+  unit/test_hook_config.cpp
+  unit/test_upgrade_pipeline.cpp
   # Exit-code normalisation: a failure is never reported as CTest's skip code 4.
   unit/catch_main.cpp)
 
 target_compile_definitions(packguard_unit_tests
                            PRIVATE PACKGUARD_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# Phase 5A: the hook's configuration resolution (src/cli/cli_support.hpp).
+target_include_directories(packguard_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(packguard_unit_tests PRIVATE packguard_lib packguard_corpus Catch2::Catch2
                                                    packguard_build_options)
 
@@ -98,12 +110,21 @@ add_executable(
   integration/test_backend.cpp
   # Phase 4C: packguard diff end to end
   integration/test_diff.cpp
+  # Phase 5A: worker stderr capture with real workers; hooks end to end
+  integration/test_worker_stderr.cpp
+  integration/test_hooks.cpp
   unit/catch_main.cpp)
 target_include_directories(packguard_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unit")
 target_compile_definitions(packguard_integration_tests
                            PRIVATE PACKGUARD_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(packguard_integration_tests PRIVATE packguard_lib packguard_corpus
                                                           Catch2::Catch2 packguard_build_options)
+# openpty() (Phase 5A prompt tests): in libc since glibc 2.34, libutil before.
+include(CheckSymbolExists)
+check_symbol_exists(openpty "pty.h" PACKGUARD_LIBC_HAS_OPENPTY)
+if(NOT PACKGUARD_LIBC_HAS_OPENPTY)
+  target_link_libraries(packguard_integration_tests PRIVATE util)
+endif()
 catch_discover_tests(
   packguard_integration_tests
   TEST_PREFIX "integration."
@@ -145,14 +166,20 @@ file(WRITE "${PG_FIXTURES}/pacman_names.txt" "linux\n")
 set(PG_EXPECT "${CMAKE_CURRENT_SOURCE_DIR}/cli/expect_exit.cmake")
 set(PG_DATA "${CMAKE_CURRENT_SOURCE_DIR}/data")
 
-# packguard_cli_test(<name> <expected-exit> [STDIN <file>] [STDOUT_REGEX <re>] ARGS <args...>)
+# packguard_cli_test(<name> <expected-exit> [STDIN <file>] [STDOUT_REGEX <re>]
+#                    [RUNNER <program>] ARGS <args...>)
+# RUNNER (Phase 5A) runs another program than packguard with ARGS, e.g. the
+# fake pacman parent of a hook.
 function(packguard_cli_test name expected)
-  cmake_parse_arguments(PARSE_ARGV 2 T "" "STDIN;STDOUT_REGEX;STDERR_REGEX" "ARGS")
+  cmake_parse_arguments(PARSE_ARGV 2 T "" "STDIN;STDOUT_REGEX;STDERR_REGEX;RUNNER" "ARGS")
   string(REPLACE ";" "|" joined_args "${T_ARGS}")
+  if(NOT T_RUNNER)
+    set(T_RUNNER "$<TARGET_FILE:packguard>")
+  endif()
   add_test(
     NAME "cli.${name}"
     COMMAND
-      ${CMAKE_COMMAND} "-DPACKGUARD=$<TARGET_FILE:packguard>" "-DEXPECTED=${expected}"
+      ${CMAKE_COMMAND} "-DPACKGUARD=${T_RUNNER}" "-DEXPECTED=${expected}"
       "-DARGS=${joined_args}" "-DSTDIN=${T_STDIN}" "-DSTDOUT_REGEX=${T_STDOUT_REGEX}"
       "-DSTDERR_REGEX=${T_STDERR_REGEX}" -P "${PG_EXPECT}")
   set_tests_properties("cli.${name}" PROPERTIES ENVIRONMENT "NO_COLOR=1")
@@ -530,3 +557,176 @@ packguard_cli_test(verify_rules_diff_id_reused 1 STDERR_REGEX "DIFF-ELF-001"
 add_test(NAME cli.vendored_grammar_integrity
          COMMAND ${CMAKE_COMMAND} "-DGRAMMAR_DIR=${PROJECT_SOURCE_DIR}/third_party/tree-sitter-bash"
                  -P "${CMAKE_CURRENT_SOURCE_DIR}/cli/vendored_grammar.cmake")
+
+# --- Phase 5A: verdict-driven package-manager hooks ---------------------------------------
+# Every hook test feeds a transaction on stdin exactly as APT (Pre-Install-Pkgs
+# protocol 1/2/3) or pacman (NeedsTargets) writes it, and checks the exit code
+# the package manager acts on: 0 proceed, 1/2 unverifiable, 10/20/30 refused.
+set(PG_HOOK "${PG_CORPUS}/hook")
+set(PG_TX "${CMAKE_CURRENT_BINARY_DIR}/hook-transactions")
+file(MAKE_DIRECTORY "${PG_TX}")
+set(PG_APT_V3 "VERSION 3\nAPT::Architecture=amd64\nDPkg::Tools::Options::/usr/bin/packguard::Version=3\n\n")
+set(PG_APT_V2 "VERSION 2\nAPT::Architecture=amd64\n\n")
+set(PG_UPGRADE_V3 "packguard-fixture 1.0-1 amd64 none < 2.0-1 amd64 none")
+file(WRITE "${PG_TX}/apt-fresh-clean.txt"
+     "${PG_APT_V3}packguard-fixture - - none < 2.0-1 amd64 none ${PG_CORPUS}/upgrade-clean-v2.deb\n")
+file(WRITE "${PG_TX}/apt-fresh-malicious.txt"
+     "${PG_APT_V3}packguard-fixture - - none < 2.0-1 amd64 none ${PG_CORPUS}/upgrade-download-v2.deb\n")
+file(WRITE "${PG_TX}/apt-upgrade-preexisting.txt"
+     "${PG_APT_V3}${PG_UPGRADE_V3} ${PG_CORPUS}/upgrade-unchanged-v2.deb\n"
+     "oldpkg 1.0 amd64 none > - - none **REMOVE**\n"
+     "packguard-fixture 1.0-1 amd64 none < 2.0-1 amd64 none **CONFIGURE**\n")
+file(WRITE "${PG_TX}/apt-upgrade-new-risk.txt"
+     "${PG_APT_V3}${PG_UPGRADE_V3} ${PG_CORPUS}/upgrade-escalated-v2.deb\n")
+file(WRITE "${PG_TX}/apt-epoch.txt"
+     "${PG_APT_V3}packguard-epoch 1:1.0-1 amd64 none < 1:2.0-1 amd64 none "
+     "${PG_HOOK}/candidates/packguard-epoch_1%3a2.0-1_amd64.deb\n")
+file(WRITE "${PG_TX}/apt-v2-upgrade.txt"
+     "${PG_APT_V2}packguard-fixture 1.0-1 < 2.0-1 ${PG_CORPUS}/upgrade-unchanged-v2.deb\n")
+file(WRITE "${PG_TX}/apt-v2-batch.txt"
+     "${PG_APT_V2}packguard-fixture - < 2.0-1 ${PG_CORPUS}/upgrade-clean-v2.deb\n"
+     "packguard-fixture - < 2.0-1 ${PG_CORPUS}/upgrade-download-v2.deb\n"
+     "packguard-fixture - < 1.0-1 ${PG_CORPUS}/clean.deb\n")
+file(WRITE "${PG_TX}/apt-v1-upgrade.txt" "${PG_CORPUS}/upgrade-unchanged-v2.deb\n")
+file(WRITE "${PG_TX}/apt-warn.txt"
+     "${PG_APT_V3}packguard-fixture - - none < 1.0-1 amd64 none ${PG_CORPUS}/elf-execstack.deb\n")
+file(WRITE "${PG_TX}/apt-prompt.txt"
+     "${PG_APT_V3}packguard-fixture - - none < 1.0-1 amd64 none ${PG_CORPUS}/setuid.deb\n")
+file(WRITE "${PG_TX}/apt-configure-remove.txt"
+     "${PG_APT_V3}oldpkg 1.0 amd64 none > - - none **REMOVE**\n"
+     "libfoo - - none < 2.0 amd64 same **CONFIGURE**\n")
+file(WRITE "${PG_TX}/apt-error.txt"
+     "${PG_APT_V3}packguard-fixture - - none < 2.0-1 amd64 none **ERROR**\n")
+file(WRITE "${PG_TX}/apt-identity.txt"
+     "${PG_APT_V3}other-name - - none < 2.0-1 amd64 none ${PG_CORPUS}/upgrade-clean-v2.deb\n")
+file(WRITE "${PG_TX}/apt-config-cache.txt"
+     "VERSION 3\nAPT::Architecture=amd64\nDir=/\nDir::Cache=var/cache/apt/\n"
+     "Dir::Cache::archives=${PG_HOOK}/apt-cache/\n\n"
+     "${PG_UPGRADE_V3} ${PG_CORPUS}/upgrade-unchanged-v2.deb\n")
+file(WRITE "${PG_TX}/pacman-clean.txt"
+     "${PG_CORPUS}/clean.pkg.tar.zst\n${PG_CORPUS}/clean.pkg.tar.xz\n")
+file(WRITE "${PG_TX}/pacman-malicious.txt"
+     "${PG_CORPUS}/clean.pkg.tar.zst\n${PG_CORPUS}/capability.pkg.tar.zst\n")
+file(WRITE "${PG_TX}/pacman-name.txt" "packguard-fixture\n")
+file(WRITE "${PG_TX}/pacman-unknown.txt" "no-such-package\n")
+
+# packguard_hook_test(<name> <expected-exit> <transaction> [STDERR_REGEX re]
+#                     [FLAVOR apt|pacman] [EXTRA args...])
+function(packguard_hook_test name expected transaction)
+  cmake_parse_arguments(PARSE_ARGV 3 T "" "STDERR_REGEX;FLAVOR" "EXTRA")
+  if(NOT T_FLAVOR)
+    set(T_FLAVOR apt)
+  endif()
+  packguard_cli_test(
+    "hook.${name}" ${expected} STDIN "${PG_TX}/${transaction}" STDERR_REGEX "${T_STDERR_REGEX}"
+    ARGS scan-hook --${T_FLAVOR} --non-interactive --policy "${PG_SANDBOX_POLICY}" ${T_EXTRA}
+         ${T_UNPARSED_ARGUMENTS})
+  set_tests_properties("cli.hook.${name}" PROPERTIES REQUIRED_FILES "${PG_CORPUS}/.stamp")
+endfunction()
+
+set(PG_APT_CACHE --cache-dir "${PG_HOOK}/apt-cache")
+# APT: fresh installs are scanned in full; verdict allow proceeds, block aborts.
+packguard_hook_test(apt_fresh_clean 0 apt-fresh-clean.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "ALLOW  packguard-fixture 2\\.0-1: full scan \\(fresh install\\)")
+packguard_hook_test(apt_fresh_malicious 30 apt-fresh-malicious.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "BLOCK  packguard-fixture 2\\.0-1.*decision: ABORT")
+# APT: an upgrade is compared with the cached installed version, so the
+# distribution's pre-existing findings do not block it ...
+packguard_hook_test(apt_upgrade_preexisting 0 apt-upgrade-preexisting.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "compared with the installed version 1\\.0-1: no introduced findings, 2 pre-existing")
+packguard_hook_test(apt_upgrade_counts 0 apt-upgrade-preexisting.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "1 package\\(s\\) to install, 1 to configure, 1 to remove")
+# ... while a new risk in the upgrade still aborts the transaction.
+packguard_hook_test(apt_upgrade_new_risk 30 apt-upgrade-new-risk.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "BLOCK  packguard-fixture 2\\.0-1: compared with the installed")
+# Without a usable baseline the upgrade is scanned in full (never "clean").
+packguard_hook_test(apt_missing_baseline 20 apt-upgrade-preexisting.txt
+                    EXTRA --cache-dir "${PG_HOOK}/empty-cache"
+                    STDERR_REGEX "full scan \\(no cached copy of the installed version 1\\.0-1")
+packguard_hook_test(apt_mismatched_baseline 20 apt-upgrade-preexisting.txt
+                    EXTRA --cache-dir "${PG_HOOK}/apt-cache-mismatch"
+                    STDERR_REGEX "is version '9\\.9-1', not the installed version '1\\.0-1'")
+packguard_hook_test(apt_insecure_baseline 20 apt-upgrade-preexisting.txt
+                    EXTRA --cache-dir "${PG_HOOK}/apt-cache-insecure"
+                    STDERR_REGEX "is not trusted: it is group- or world-writable")
+packguard_hook_test(apt_no_baseline 20 apt-upgrade-preexisting.txt ${PG_APT_CACHE} --no-baseline
+                    STDERR_REGEX "baseline comparison is disabled")
+packguard_hook_test(apt_epoch 0 apt-epoch.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "packguard-epoch 1:2\\.0-1: compared with the installed version 1:1\\.0-1")
+packguard_hook_test(apt_v2_upgrade 0 apt-v2-upgrade.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "protocol 2.*compared with the installed version 1\\.0-1")
+packguard_hook_test(apt_v1_full_scan 20 apt-v1-upgrade.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "protocol version 1 names no installed version")
+packguard_hook_test(apt_cache_from_config 0 apt-config-cache.txt
+                    STDERR_REGEX "compared with the installed version 1\\.0-1")
+# A batch with one malicious package: the whole transaction is aborted at once.
+packguard_hook_test(apt_batch_abort 30 apt-v2-batch.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "1 not analysed after the abort; decision: ABORT")
+# Verdicts, not severity exit codes: a MEDIUM finding with verdict warn (scan
+# would exit 10) proceeds; prompt without a terminal blocks.
+packguard_hook_test(apt_warn_proceeds 0 apt-warn.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "WARN  packguard-fixture 1\\.0-1.*decision: PROCEED")
+packguard_hook_test(apt_prompt_noninteractive 20 apt-prompt.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "prompt escalated to block")
+packguard_hook_test(apt_strict_profile 10 apt-warn.txt ${PG_APT_CACHE} --profile strict
+                    STDERR_REGEX "BLOCK  packguard-fixture 1\\.0-1")
+packguard_hook_test(apt_allowlist_file 0 apt-prompt.txt ${PG_APT_CACHE}
+                    --allowlist "${PG_CORPUS}/allowlist-setuid.toml"
+                    STDERR_REGEX "1 suppressed by the allowlist")
+packguard_hook_test(apt_configure_remove_only 0 apt-configure-remove.txt
+                    STDERR_REGEX "0 package\\(s\\) to install, 1 to configure, 1 to remove")
+packguard_hook_test(apt_error_action 1 apt-error.txt STDERR_REGEX "\\*\\*ERROR\\*\\*")
+packguard_hook_test(apt_identity_mismatch 2 apt-identity.txt
+                    STDERR_REGEX "contains package 'packguard-fixture', not 'other-name'")
+packguard_hook_test(apt_missing_allowlist 1 apt-fresh-clean.txt
+                    --allowlist "${PG_DATA}/does-not-exist.toml")
+
+# pacman: package files on stdin, names resolved through the cache and the
+# local database, and names resolved from the parent `pacman -U`.
+set(PG_PACMAN_DIRS --cache-dir "${PG_HOOK}/pacman-cache" --dbpath "${PG_HOOK}/pacman-db")
+packguard_hook_test(pacman_clean_batch 0 pacman-clean.txt FLAVOR pacman
+                    STDERR_REGEX "2 package file\\(s\\) analysed \\(2 allowed")
+packguard_hook_test(pacman_malicious 30 pacman-malicious.txt FLAVOR pacman
+                    STDERR_REGEX "FS-CAP-001.*decision: ABORT")
+packguard_hook_test(pacman_name_from_cache 20 pacman-name.txt FLAVOR pacman ${PG_PACMAN_DIRS}
+                    STDERR_REGEX "packguard-fixture 2\\.0-1: compared with the installed version 1\\.0-1")
+packguard_hook_test(pacman_name_unresolvable 1 pacman-unknown.txt FLAVOR pacman ${PG_PACMAN_DIRS}
+                    STDERR_REGEX "cannot locate the package file being installed")
+
+# A stand-in for the pacman process that runs the hook (see tools/fake_pacman.cpp).
+add_executable(packguard_fake_pacman tools/fake_pacman.cpp)
+target_link_libraries(packguard_fake_pacman PRIVATE packguard_build_options)
+set_target_properties(packguard_fake_pacman PROPERTIES OUTPUT_NAME pacman RUNTIME_OUTPUT_DIRECTORY
+                                                       "${CMAKE_CURRENT_BINARY_DIR}/fake-pacman")
+function(packguard_pacman_parent_test name expected package_file)
+  cmake_parse_arguments(PARSE_ARGV 3 T "" "STDERR_REGEX" "")
+  packguard_cli_test(
+    "hook.${name}" ${expected} STDIN "${PG_TX}/pacman-name.txt" STDERR_REGEX "${T_STDERR_REGEX}"
+    RUNNER "$<TARGET_FILE:packguard_fake_pacman>"
+    ARGS -U "${package_file}" --hook-exec "$<TARGET_FILE:packguard>" scan-hook --pacman
+         --non-interactive --policy "${PG_SANDBOX_POLICY}" ${PG_PACMAN_DIRS})
+  set_tests_properties("cli.hook.${name}" PROPERTIES REQUIRED_FILES "${PG_CORPUS}/.stamp")
+endfunction()
+# `pacman -U` of a local build: the file on pacman's command line is analysed
+# (not the malicious 2.0-1 in the cache) and compared with the installed 1.0-1.
+packguard_pacman_parent_test(
+  pacman_parent_upgrade 0 "${PG_HOOK}/pacman-local/packguard-fixture-3.0-1-x86_64.pkg.tar.zst"
+  STDERR_REGEX "ALLOW  packguard-fixture 3\\.0-1: compared with the installed version 1\\.0-1")
+# A local file whose name lies about the package it contains fails closed.
+packguard_pacman_parent_test(
+  pacman_parent_lying_name 2 "${PG_HOOK}/pacman-local/packguard-fixture-4.0-1-x86_64.pkg.tar.zst"
+  STDERR_REGEX "contains package 'packguard-other', not 'packguard-fixture'")
+
+packguard_cli_test(hook_help 0 STDOUT_REGEX "--no-baseline" ARGS scan-hook --help)
+
+# --- Phase 5A: the administrator allowlist file -------------------------------------------
+packguard_cli_test(verify_shipped_allowlist 0 STDOUT_REGEX "allowlist OK.*0 entries"
+                   ARGS verify-allowlist "${PROJECT_SOURCE_DIR}/config/allowlist.toml")
+packguard_cli_test(verify_allowlist_unknown_key 1 STDERR_REGEX "policy_unknown_key"
+                   ARGS verify-allowlist "${PG_DATA}/allowlist_unknown_key.toml")
+packguard_cli_test(verify_missing_allowlist 1 ARGS verify-allowlist "${PG_DATA}/does-not-exist.toml")
+packguard_corpus_test(allowlist_file 0 setuid.deb
+                      EXTRA --allowlist "${PG_CORPUS}/allowlist-setuid.toml"
+                      STDOUT_REGEX "suppressed")
+packguard_corpus_test(allowlist_file_missing 1 setuid.deb
+                      EXTRA --allowlist "${PG_DATA}/does-not-exist.toml")

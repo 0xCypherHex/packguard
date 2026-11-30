@@ -217,6 +217,14 @@ ScanResult Pipeline::run(const ArtifactDescriptor& artifact, reporting::TargetIn
         std::move(target)));
   }
 
+  // Phase 5A: only scan_upgrade() asks for an optional baseline; run() never
+  // does, so a baseline note here is a protocol violation.
+  if (output->baseline_unusable.has_value()) {
+    return fail_scan(make_error(Error{ErrorCode::InternalProtocol,
+                                      "analysis backend reported an unusable baseline for a "
+                                      "request without an optional baseline"},
+                                std::move(target)));
+  }
   if (artifact.kind == ArtifactKind::PackageDiff) {
     return finish_diff(artifact, std::move(*output), std::move(target), options);
   }
@@ -225,17 +233,167 @@ ScanResult Pipeline::run(const ArtifactDescriptor& artifact, reporting::TargetIn
         Error{ErrorCode::InternalProtocol, "analysis backend returned diff data for a scan"},
         std::move(target)));
   }
+  return finish_scan(std::move(output->findings), std::move(output->package_name),
+                     std::move(target), options);
+}
 
+ScanResult Pipeline::finish_scan(std::vector<Finding> findings,
+                                 std::optional<std::string> package_name,
+                                 reporting::TargetInfo target, const ScanOptions& options) {
   rules::ScoringOptions scoring;
   scoring.interactive = options.interactive;
-  scoring.package_name = output->package_name;
-  auto assessment = rules::assess(std::move(output->findings), policy_, scoring);
+  scoring.package_name = package_name;
+  auto assessment = rules::assess(std::move(findings), policy_, scoring);
   if (!assessment) {
     return fail_scan(make_error(std::move(assessment).error(), std::move(target)));
   }
-
-  target.package_name = std::move(output->package_name);
+  target.package_name = std::move(package_name);
   return reporting::ScanReport{std::move(target), policy_.source, std::move(*assessment)};
+}
+
+// --- Phase 5A: upgrades seen by the package-manager hooks ---------------------------------
+
+UpgradeResult Pipeline::scan_upgrade(const fs::path& candidate,
+                                     const std::optional<UpgradeBaseline>& baseline,
+                                     const ScanOptions& options) {
+  if (!baseline.has_value()) {
+    return UpgradeResult{scan_package(candidate, options), std::nullopt};
+  }
+  auto kind = classify_package_path(candidate);
+  if (!kind) {
+    return UpgradeResult{fail_scan(make_error(std::move(kind).error(), std::nullopt)),
+                         std::nullopt};
+  }
+  reporting::TargetInfo target;
+  target.path = candidate.string();
+  target.kind = *kind;
+  auto digest = sha256_file(candidate, policy_.limits.max_extracted_bytes);
+  if (!digest) {
+    return UpgradeResult{fail_scan(make_error(map_hash_error(std::move(digest).error()), target)),
+                         std::nullopt};
+  }
+  target.sha256 = *digest;
+
+  ArtifactDescriptor scan_artifact;
+  scan_artifact.kind = *kind;
+  scan_artifact.path = candidate;
+  scan_artifact.sha256 = *digest;
+  // Every reason not to compare ends in a full scan of the candidate.
+  const auto full_scan = [&](std::string reason) {
+    return UpgradeResult{run(scan_artifact, target, options), std::move(reason)};
+  };
+
+  const auto base_kind = classify_package_path(baseline->path);
+  if (!base_kind || *base_kind != *kind) {
+    return full_scan("the cached baseline is not a " + std::string(to_string(*kind)) +
+                     " package file");
+  }
+  auto base_digest = sha256_file(baseline->path, policy_.limits.max_extracted_bytes);
+  if (!base_digest) {
+    return full_scan("the cached baseline could not be read: " + base_digest.error().describe());
+  }
+  if (*base_digest == *digest) {
+    // A diff of a file against itself would hide every finding.
+    return full_scan("the cached baseline is byte-identical to the candidate");
+  }
+  if (!backend_) {
+    return UpgradeResult{run(scan_artifact, target, options), std::nullopt};  // fails closed
+  }
+
+  ArtifactDescriptor artifact;
+  artifact.kind = ArtifactKind::PackageDiff;
+  artifact.path = candidate;
+  artifact.sha256 = *digest;
+  artifact.baseline_path = baseline->path;
+  artifact.baseline_sha256 = *base_digest;
+  artifact.package_kind = *kind;
+  artifact.baseline_optional = true;
+  auto output = backend_->analyze(artifact, policy_.limits);
+  if (!output) {
+    Error e = std::move(output).error();
+    if (exit_code_for(e) != ExitCode::SecurityAbort) {
+      e = Error{ErrorCode::InternalProtocol, "analysis backend failed: " + e.describe()};
+    }
+    return UpgradeResult{fail_scan(make_error(std::move(e), std::move(target))), std::nullopt};
+  }
+  return finish_upgrade(artifact, *baseline, std::move(*output), std::move(target), options);
+}
+
+UpgradeResult Pipeline::finish_upgrade(const ArtifactDescriptor& artifact,
+                                       const UpgradeBaseline& baseline, AnalysisOutput output,
+                                       reporting::TargetInfo target, const ScanOptions& options) {
+  const auto protocol = [&](std::string message) {
+    return UpgradeResult{
+        fail_scan(make_error(Error{ErrorCode::InternalProtocol, std::move(message)}, target)),
+        std::nullopt};
+  };
+  if (const auto& name = output.package_name;
+      name.has_value() && !rules::is_valid_package_name(*name)) {
+    return protocol("analysis backend reported an invalid package name");
+  }
+
+  // The backend could not use the baseline: it analysed the candidate alone.
+  if (output.baseline_unusable.has_value()) {
+    if (output.diff.has_value() || output.baseline_unusable->empty()) {
+      return protocol("analysis backend returned an inconsistent unusable-baseline reply");
+    }
+    std::string reason =
+        "the cached baseline could not be used: " + output.baseline_unusable->substr(0, 2048);
+    return UpgradeResult{finish_scan(std::move(output.findings), std::move(output.package_name),
+                                     std::move(target), options),
+                         std::move(reason)};
+  }
+
+  // Both analyses: the invariants finish_diff() relies on, checked before the
+  // identity of the two packages is compared with what the hook expects.
+  if (!output.diff.has_value() || !output.findings.empty() ||
+      !artifact.baseline_sha256.has_value() || !artifact.package_kind.has_value()) {
+    return protocol("analysis backend did not return both package analyses for the upgrade");
+  }
+  diff::SnapshotPair& pair = *output.diff;
+  if (auto r = diff::validate_snapshot(pair.baseline, *artifact.baseline_sha256,
+                                       policy_.limits.max_extracted_bytes);
+      !r) {
+    return protocol("baseline (installed) package: " + r.error().message);
+  }
+  if (auto r = diff::validate_snapshot(pair.candidate, artifact.sha256,
+                                       policy_.limits.max_extracted_bytes);
+      !r) {
+    return protocol("candidate (new) package: " + r.error().message);
+  }
+  if (output.package_name != pair.candidate.manifest.metadata.name) {
+    return protocol("analysis backend reported a package name the candidate manifest lacks");
+  }
+
+  const ingestion::PackageMetadata& base = pair.baseline.manifest.metadata;
+  const ingestion::PackageMetadata& cand = pair.candidate.manifest.metadata;
+  const auto shown = [](const std::optional<std::string>& v) {
+    return v.has_value() ? "'" + v->substr(0, 256) + "'" : std::string("(none)");
+  };
+  std::optional<std::string> mismatch;
+  if (base.name != baseline.package) {
+    mismatch =
+        "the cached baseline is package " + shown(base.name) + ", not '" + baseline.package + "'";
+  } else if (base.version != baseline.version) {
+    mismatch = "the cached baseline is version " + shown(base.version) +
+               ", not the installed version '" + baseline.version + "'";
+  } else if (baseline.architecture.has_value() && base.architecture != baseline.architecture) {
+    mismatch = "the cached baseline is built for " + shown(base.architecture) + ", not '" +
+               *baseline.architecture + "'";
+  } else if (cand.name != baseline.package) {
+    mismatch = "the candidate is package " + shown(cand.name) + ", not '" + baseline.package + "'";
+  }
+  if (mismatch.has_value()) {
+    return UpgradeResult{finish_scan(std::move(pair.candidate.findings),
+                                     std::move(output.package_name), std::move(target), options),
+                         std::move(mismatch)};
+  }
+
+  target.kind = ArtifactKind::PackageDiff;
+  target.baseline_path = baseline.path.string();
+  target.baseline_sha256 = *artifact.baseline_sha256;
+  return UpgradeResult{finish_diff(artifact, std::move(output), std::move(target), options),
+                       std::nullopt};
 }
 
 ScanResult Pipeline::finish_diff(const ArtifactDescriptor& artifact, AnalysisOutput output,
@@ -247,7 +405,8 @@ ScanResult Pipeline::finish_diff(const ArtifactDescriptor& artifact, AnalysisOut
   // The backend's results are untrusted input to the supervisor: check every
   // invariant the diff engine relies on before comparing anything.
   if (!output.diff.has_value() || !output.findings.empty() ||
-      !artifact.baseline_sha256.has_value() || !artifact.package_kind.has_value()) {
+      output.baseline_unusable.has_value() || !artifact.baseline_sha256.has_value() ||
+      !artifact.package_kind.has_value()) {
     return protocol("analysis backend did not return both package analyses for the diff");
   }
   const diff::SnapshotPair& pair = *output.diff;

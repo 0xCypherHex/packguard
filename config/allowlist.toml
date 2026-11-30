@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# PackGuard administrator allowlist — installed as /etc/packguard/allowlist.toml
+#
+# Hash-pinned exceptions live here, apart from the policy (profile, limits,
+# sandbox), so that a reviewer can approve an exception without touching
+# anything else. Entries in this file and [[allowlist]] entries in
+# /etc/packguard/policy.toml are combined; the same entry may not appear twice.
+#
+# Validate changes before deploying them:
+#
+#     packguard verify-allowlist /etc/packguard/allowlist.toml
+#
+# Parsing is strict: unknown keys, malformed entries and duplicates are errors
+# (exit code 1). They are never ignored.
+#
+# Permissions. When PackGuard runs as root (always, from the APT and pacman
+# hooks) this file must be owned by root and must not be group- or
+# world-writable; its directory must not be world-writable either. Use mode
+# 0644, 0640 or 0600. Ownership and permissions are checked before any
+# sandboxed worker starts; an insecure file stops the run (exit code 1).
+# A user who cannot read this file (0640/0600) still scans, without these
+# exceptions (PackGuard prints a warning): fewer exceptions can only show
+# more findings.
+#
+# Each [[allowlist]] entry suppresses ONE rule for ONE exact artifact. It
+# applies only when BOTH conditions hold:
+#   * rule_id equals the finding's rule identifier exactly (no wildcards);
+#   * sha256 equals the SHA-256 the finding refers to.
+# Which digest a finding carries:
+#   * container findings (CONT-*): the package file;
+#   * script findings (AST-*, PERL-*, rules.d rules): the script member
+#     (postinst, .INSTALL, PKGBUILD, ...);
+#   * ELF findings (ELF-*): the ELF member;
+#   * filesystem findings (FS-*): the member for regular files, the package
+#     file for directories and links;
+#   * supply-chain findings (SUP-*): the metadata file or the package file;
+#   * diff findings (DIFF-*, packguard diff and upgrades seen by the hooks):
+#     the new member or the new package file.
+# Every report prints each finding's digest. A changed artifact has a new
+# digest, so the exception stops applying and the finding returns.
+#
+# Optional package_name narrows an entry to one package. Suppressed findings
+# stay in every report, marked "suppressed" with the reason given here.
+#
+# Required keys: rule_id, sha256, reason. Optional: package_name.
+
+# Schema version of this file. Required; only 1 is defined.
+schema_version = 1
+
+# Example (disabled): the vendor agent ships an executable-stack helper that
+# security reviewed.
+#
+# [[allowlist]]
+# rule_id      = "ELF-HARD-001"
+# sha256       = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+# package_name = "example-vendor-agent"
+# reason       = "JIT helper needs an executable stack; reviewed by secops (TICKET-1234)."

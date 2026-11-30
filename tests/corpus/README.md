@@ -167,3 +167,25 @@ through the pipeline with real sandboxed workers.
 `policy-allow-diff-elf.toml` pins `DIFF-ELF-001` to the SHA-256 of the executable-stack binary
 of `upgrade-execstack-v2.deb`; with it that diff exits 10 (the `ELF-HARD-001` finding still counts).
 
+
+## Phase 5A: package-manager hook fixtures (`hook/`)
+
+`hook_corpus()` builds them and `packguard_corpus_gen` writes them under `hook/`, with the
+directory layout the hooks expect. The CLI tests (`cli.hook.*`) feed APT and pacman
+transactions that name these files on stdin; `tests/integration/test_hooks.cpp` runs the same
+files through `Pipeline::scan_upgrade()`.
+
+| Path | Content | Used for |
+|---|---|---|
+| `hook/apt-cache/packguard-fixture_1.0-1_amd64.deb` | `upgrade-unchanged-v1.deb` under APT's archive name | installed baseline: the upgrade to `upgrade-unchanged-v2.deb` proceeds (2 pre-existing findings), to `upgrade-escalated-v2.deb` is blocked |
+| `hook/apt-cache/packguard-epoch_1%3a1.0-1_amd64.deb`, `hook/candidates/packguard-epoch_1%3a2.0-1_amd64.deb` | the same pair as package `packguard-epoch`, versions `1:1.0-1` / `1:2.0-1` | epochs stored as `%3a` |
+| `hook/apt-cache-mismatch/packguard-fixture_1.0-1_amd64.deb` | right name, but `Version: 9.9-1` | a baseline that is not the installed version: full scan |
+| `hook/apt-cache-insecure/packguard-fixture_1.0-1_amd64.deb` | the right file, mode 0664 | an untrusted baseline: full scan |
+| `hook/empty-cache/` | nothing | a missing baseline: full scan |
+| `hook/pacman-cache/packguard-fixture-{1.0-1,2.0-1}-x86_64.pkg.tar.zst` | `upgrade-clean-v1` / `upgrade-install-v2` | a name resolved from the cache, compared with the installed 1.0-1: blocked |
+| `hook/pacman-db/local/packguard-fixture-1.0-1/` | a local database entry | the installed version |
+| `hook/pacman-local/packguard-fixture-3.0-1-x86_64.pkg.tar.zst` | a clean local build | `pacman -U` (through the test tool `fake-pacman/pacman`): the file on pacman's command line is analysed, not the cached 2.0-1 |
+| `hook/pacman-local/packguard-fixture-4.0-1-x86_64.pkg.tar.zst` | contains package `packguard-other` | a file name that lies about its package: exit 2 |
+
+`allowlist-setuid.toml` is a standalone allowlist file (`schema_version = 1`) that pins
+`FS-PERM-001` to the setuid binary of `setuid.deb`.

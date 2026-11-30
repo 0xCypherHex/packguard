@@ -6,8 +6,9 @@
 //
 // Child, in order, before reading any untrusted byte:
 //   1. reset signal dispositions and mask, own process group, PDEATHSIG=KILL;
-//   2. descriptor layout: 0/1 -> /dev/null, 2 -> /dev/null (kept in sanitizer
-//      builds), 3 -> IPC socket, 4.. -> inherited descriptors; all others closed;
+//   2. descriptor layout: 0/1 -> /dev/null, 2 -> write end of a non-blocking
+//      stderr pipe (Phase 5A; see worker_stderr.hpp), 3 -> IPC socket,
+//      4.. -> inherited descriptors; all others closed;
 //   3. drop_privileges_if_root() (verified against the identity the parent
 //      prepared the workspace for), NO_NEW_PRIVS;
 //   4. user/net/ipc/uts namespaces, then all capabilities dropped;
@@ -22,6 +23,16 @@
 // expiry the worker is SIGKILLed and reaped (TimeoutExpired). A worker that
 // dies, is killed by a signal (e.g. SIGSYS from seccomp) or exits non-zero is
 // reported as SandboxWorkerCrashed. Workers are always reaped (no zombies).
+//
+// Worker stderr (Phase 5A): the parent drains the worker's stderr pipe
+// without blocking after every IPC packet and to end of file after reaping.
+// Every error a WorkerProcess returns carries the bounded, sanitised capture
+// ("[<role> stderr (N bytes): ...]") when the worker wrote anything; the
+// backend uses annotate() for the errors it detects itself (protocol
+// violations) and for the worker's own error replies. Production builds
+// never let a worker write to the supervisor's terminal; sanitizer builds
+// additionally forward the raw bytes to the supervisor's stderr so that
+// sanitizer reports stay visible.
 #pragma once
 
 #include <sys/types.h>
@@ -43,6 +54,7 @@
 #include <packguard/sandbox/privdrop.hpp>
 #include <packguard/sandbox/rlimits.hpp>
 #include <packguard/sandbox/seccomp.hpp>
+#include <packguard/sandbox/worker_stderr.hpp>
 
 namespace packguard::sandbox {
 
@@ -156,24 +168,36 @@ class WorkerProcess {
   void kill_and_reap() noexcept;
   [[nodiscard]] std::chrono::seconds timeout() const noexcept { return timeout_; }
 
+  // Phase 5A: drains the worker's stderr (to end of file once the worker has
+  // been reaped) and appends the sanitised capture to `error`'s message when
+  // the worker wrote anything. For errors the caller detected itself or
+  // received in the worker's error reply; errors returned by this class are
+  // already annotated.
+  [[nodiscard]] Error annotate(Error error);
+  // What has been captured so far (drained without blocking first).
+  [[nodiscard]] const StderrCapture& stderr_capture();
+
  private:
   friend Result<WorkerProcess> spawn_worker(const WorkerSpec& spec, WorkerBody body);
-  WorkerProcess(pid_t pid, UniqueFd ipc, ipc::Deadline deadline, std::chrono::seconds timeout,
-                ipc::WorkerRole role) noexcept;
+  WorkerProcess(pid_t pid, UniqueFd ipc, UniqueFd stderr_pipe, ipc::Deadline deadline,
+                std::chrono::seconds timeout, ipc::WorkerRole role) noexcept;
 
   [[nodiscard]] Error translate(Error error);
   [[nodiscard]] Error death_error();
   [[nodiscard]] Error timeout_error() const;
   [[nodiscard]] bool reap_until(ipc::Deadline deadline) noexcept;
+  void drain_stderr() noexcept;
 
   pid_t pid_{-1};
   UniqueFd ipc_;
+  UniqueFd stderr_;  // read end of the worker's stderr pipe (non-blocking)
   ipc::Deadline deadline_;
   std::chrono::seconds timeout_;
   ipc::WorkerRole role_;
   bool reaped_{false};
   int status_{0};
   ipc::FrameAssembler assembler_;
+  StderrCapture stderr_capture_;
 };
 
 [[nodiscard]] Result<WorkerProcess> spawn_worker(const WorkerSpec& spec, WorkerBody body);

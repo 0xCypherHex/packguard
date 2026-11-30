@@ -33,6 +33,13 @@
 // in AnalysisOutput::diff; the supervisor-side diff engine
 // (packguard/diff/diff_engine.hpp) compares them. No artifact byte is ever
 // read by the supervisor.
+//
+// Phase 5A (package-manager hooks, ArtifactDescriptor::baseline_optional):
+// the baseline is the installed version's cached file and only narrows the
+// verdict. When its analysis fails or it has coverage gaps, analyze() still
+// analyses the candidate and returns it as a scan with
+// AnalysisOutput::baseline_unusable set. Candidate failures and gaps fail
+// closed exactly as for a scan; cancellation is never absorbed.
 #pragma once
 
 #include <filesystem>
@@ -95,6 +102,9 @@ class SandboxedAnalysisBackend final : public orchestrator::AnalysisBackend {
                                                             const rules::Limits& limits);
 
  private:
+  // Phase 5A: PackageDiff with baseline_optional (package-manager hooks).
+  [[nodiscard]] Result<orchestrator::AnalysisOutput> analyze_upgrade(
+      const orchestrator::ArtifactDescriptor& artifact, const rules::Limits& limits);
   void emit(const std::vector<std::string>& warnings) const;
   [[nodiscard]] Result<std::shared_ptr<const rules::RulePack>> rule_pack();
 
