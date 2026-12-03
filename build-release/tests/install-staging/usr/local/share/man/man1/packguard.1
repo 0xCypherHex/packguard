@@ -1,0 +1,799 @@
+'\" t
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.\" Copyright (C) 2026 PackGuard Contributors
+.\"
+.\" packguard(1). Paths are written for the distribution layout (prefix
+.\" /usr); the build rewrites them for other install prefixes.
+.TH PACKGUARD 1 2026-11-29 "PackGuard 1.0.0" "User Commands"
+.SH NAME
+packguard \- audit Debian and Arch Linux packages before they are installed
+.SH SYNOPSIS
+.B packguard scan
+.RI [ options ]
+.I package
+.br
+.B packguard scan\-pkgbuild
+.RI [ options ]
+.I directory\c
+.RB | PKGBUILD
+.br
+.B packguard diff
+.RI [ options ]
+.I old new
+.br
+.B packguard scan\-hook
+.BR \-\-apt | \-\-pacman
+.RI [ hook\-options ]
+.RI [ configuration\-options ]
+.br
+.B packguard verify\-policy
+.I file
+.br
+.B packguard verify\-allowlist
+.I file
+.br
+.B packguard verify\-rules
+.RB [ \-\-rules\-dir
+.IR directory ]
+.br
+.B packguard
+.BR \-\-help | \-\-version
+.SH DESCRIPTION
+.B packguard
+audits software packages for security problems before they are installed:
+Debian binary packages
+.RI ( .deb ),
+Arch Linux packages
+.RI ( .pkg.tar ,
+optionally compressed with zstd, xz, gzip, bzip2, lz4, lzo, lrzip, lzip or
+compress) and Arch build directories
+.RI ( PKGBUILD ).
+It inspects the archive containers, every install\-time script (Debian
+maintainer scripts, Arch
+.I .INSTALL
+and
+.I *.install
+files, the PKGBUILD itself), every ELF binary, file modes, owners and
+capabilities, and the package metadata, scores what it finds against a
+policy, and prints a report and a verdict.
+It can compare two versions of a package, and it runs as a hook of
+.BR apt (8)
+and
+.BR pacman (8)
+so that a transaction is refused before anything is unpacked.
+.PP
+Every artifact is treated as hostile.
+The process that starts
+.B packguard
+(often root) never parses package content; disposable, unprivileged and
+sandboxed worker processes do (see
+.BR "SECURITY ARCHITECTURE" ).
+.B packguard
+fails closed: a package that could not be analysed completely is never
+reported as clean (exit status 1 or 2, never 0).
+.SH COMMANDS
+.TP
+.BI scan " package"
+Audit one
+.I .deb
+or
+.I .pkg.tar*
+file.
+The kind is taken from the file name and confirmed from its magic bytes by
+the ingestion worker; a mismatch is reported.
+The exit status is that of the most severe finding that is not suppressed
+by the allowlist (see
+.BR "EXIT STATUS" ).
+.TP
+.BI scan\-pkgbuild " directory\fR|\fPPKGBUILD"
+Audit an Arch build directory: the
+.IR PKGBUILD ,
+its top\-level
+.I *.install
+files and the sources it ships locally (symlinks leaving the directory are
+reported).
+Nothing is built and nothing is downloaded.
+.TP
+.BI diff " old new"
+Compare a previously trusted package
+.RI ( old ,
+the baseline) with a candidate version
+.RI ( new )
+of the same kind.
+Both packages are analysed completely, each by its own workers; the
+supervisor then compares the two validated results.
+Only findings the candidate
+.I introduces
+(added, or more severe than in the baseline) set the exit status and the
+verdict; findings present in both versions are listed as
+.I unchanged
+and do not count, findings that disappeared as
+.IR resolved .
+The report also shows the attack\-surface delta (install\-time scripts,
+setuid and setgid bits, file capabilities, world\-writable entries,
+persistence locations, ELF objects and their hardening, package relations
+and version order).
+A failure or coverage gap in either package fails the diff closed (exit
+status 2).
+A diff answers \(lqwhat does the new version add to the one I trust?\(rq,
+not \(lqis the new version safe?\(rq: use
+.B scan
+for a package that was never reviewed.
+.TP
+.B scan\-hook \-\-apt\fR|\fB\-\-pacman
+Package\-manager hook mode (see
+.BR "PACKAGE-MANAGER HOOKS" ).
+Read the transaction from standard input as written by APT
+.RB ( DPkg::Pre\-Install\-Pkgs ,
+protocol 1, 2 or 3) or by pacman (a
+.B NeedsTargets
+hook), audit every package that is about to be installed, and decide for the
+whole transaction from the policy
+.I verdicts
+of the packages.
+Standard input must not be a terminal.
+.TP
+.BI verify\-policy " file"
+Validate a policy file (see
+.BR packguard\-policy (5))
+with the same checks as a scan, including the ownership and permission
+checks when run as root, and print the effective settings.
+A note is printed when the configured worker account does not exist.
+.TP
+.BI verify\-allowlist " file"
+Validate an allowlist file (see
+.BR packguard\-policy (5))
+and print its entries.
+.TP
+.B verify\-rules
+Validate the compiled\-in default rule pack together with the administrator
+rule packs
+.RI ( /usr/local/etc/packguard/rules.d/*.toml ,
+or
+.B \-\-rules\-dir
+.IR directory ),
+and print every rule and the reserved built\-in rule identifiers (see
+.BR packguard\-rules (5)).
+.SH OPTIONS
+.SS General options
+.TP
+.BR \-h ", " \-\-help
+Print the usage of
+.B packguard
+or of a subcommand, the exit statuses and the default file locations, and
+exit with status 0.
+.TP
+.B \-\-version
+Print
+.RB \(lq "packguard 1.0.0" \(rq
+and exit with status 0.
+.SS Configuration options
+Accepted by
+.BR scan ,
+.BR scan\-pkgbuild ,
+.B diff
+and
+.BR scan\-hook .
+Every configuration file is loaded and validated before any worker is
+started; any error stops the run with exit status 1.
+.TP
+.BI \-\-policy " file"
+Use
+.I file
+as the policy instead of
+.IR /usr/local/etc/packguard/policy.toml .
+An explicit file must exist.
+When the default file does not exist, built\-in defaults apply (profile
+.BR balanced ,
+no allowlist entries).
+.TP
+.BI \-\-profile " profile"
+Override the profile of the policy:
+.BR permissive ,
+.B balanced
+or
+.BR strict .
+.TP
+.BI \-\-rules\-dir " directory"
+Read the administrator rule packs
+.RI ( *.toml ,
+in byte order of their names; hidden files are ignored) from
+.I directory
+instead of
+.IR /usr/local/etc/packguard/rules.d .
+An explicit directory must exist.
+The default rule pack is compiled into the binary and always applies.
+.TP
+.BI \-\-allowlist " file"
+Read hash\-pinned exceptions from
+.I file
+instead of
+.IR /usr/local/etc/packguard/allowlist.toml .
+An explicit file must exist; the default file is read when it exists.
+Its entries are combined with the
+.B [[allowlist]]
+entries of the policy; an entry may not appear in both.
+.SS Report options
+Accepted by
+.BR scan ,
+.B scan\-pkgbuild
+and
+.BR diff .
+.TP
+.BI \-\-format " format"
+.B terminal
+(the default) prints a human\-readable report; colour is used only when
+standard output is a terminal,
+.B NO_COLOR
+is unset and
+.B TERM
+is not
+.BR dumb .
+.B json
+prints a document that follows the report schema 1.0;
+.B sarif
+prints SARIF 2.1.0 for code\-scanning dashboards (see
+.BR packguard\-rules (5)).
+All text taken from packages is sanitised: escape sequences, C1 controls,
+bidirectional overrides and malformed UTF\-8 cannot reach the terminal.
+.TP
+.BR \-o ", " \-\-output " \fIfile\fP"
+Write the report to
+.I file
+(atomically, through a temporary file in the same directory) instead of
+standard output.
+.TP
+.B \-\-non\-interactive
+Never ask for confirmation: a
+.B prompt
+verdict becomes
+.BR block .
+Without this option a verdict is only ever interactive when standard input
+and standard error are terminals.
+.SS Hook options
+Accepted by
+.BR scan\-hook .
+.TP
+.B \-\-apt
+The transaction follows APT's
+.B DPkg::Pre\-Install\-Pkgs
+protocol, version 1, 2 or 3.
+Exactly one of
+.B \-\-apt
+and
+.B \-\-pacman
+is required.
+.TP
+.B \-\-pacman
+The transaction is a list of package names (pacman
+.BR NeedsTargets ),
+or of package files.
+.TP
+.B \-\-non\-interactive
+Never ask on
+.IR /dev/tty :
+a package whose verdict is
+.B prompt
+refuses the transaction.
+Implied by
+.BR DEBIAN_FRONTEND=noninteractive ,
+and whenever no controlling terminal is available in the foreground.
+.TP
+.B \-\-no\-baseline
+Never compare an upgrade with the installed version: analyse every package
+in full.
+.TP
+.BI \-\-cache\-dir " directory"
+Search
+.I directory
+for package files and installed baselines.
+May be repeated.
+Default for APT: its
+.B Dir::Cache::Archives
+setting as passed in the protocol 2 and 3 configuration dump, otherwise
+.IR /var/cache/apt/archives ;
+for pacman:
+.IR /var/cache/pacman/pkg .
+A custom pacman
+.B CacheDir
+must be given here: the hook does not read
+.IR pacman.conf .
+.TP
+.BI \-\-dbpath " directory"
+The pacman database directory; installed versions are read from
+.IB directory /local\fR.
+Default:
+.IR /var/lib/pacman .
+.TP
+.B \-\-only\-third\-party
+Skip packages known to come from the distribution's own repositories.
+No supported protocol tells the hook where a package comes from, so every
+package is still analysed (fail\-safe).
+.SH EXIT STATUS
+.BR scan ,
+.B scan\-pkgbuild
+and
+.B diff
+exit with the most severe finding that is not suppressed by the allowlist
+(for
+.BR diff ,
+among the findings the candidate introduces):
+.TP
+.B 0
+Clean: no finding, or INFO and LOW findings only.
+.TP
+.B 10
+At least one MEDIUM finding.
+.TP
+.B 20
+At least one HIGH finding.
+.TP
+.B 30
+At least one CRITICAL finding.
+.TP
+.B 1
+Operational error: invalid command line, I/O failure, invalid or insecure
+policy, allowlist or rule pack, unsupported file.
+.TP
+.B 2
+Security fail\-closed abort: malformed or unsupported archive,
+decompression bomb, worker crash, signal or timeout, sandbox failure, IPC
+protocol violation, cancellation (SIGINT, SIGTERM, SIGHUP), or install\-time
+content this build cannot analyse (the
+.IR "coverage gate" :
+for example a Python maintainer script, Perl that cannot be verified
+statically, or a shell script that tree\-sitter\-bash does not parse the way
+bash would).
+.PP
+The profile and the risk score never change the exit status of these
+commands; they set the
+.IR verdict .
+.PP
+.B scan\-hook
+exits with a decision for the whole transaction:
+.B 0
+when every package may be installed (verdict
+.B allow
+or
+.BR warn ,
+or
+.B prompt
+confirmed on the terminal);
+.B 1
+or
+.B 2
+when a package could not be located or analysed;
+.BR 10 ,
+.B 20
+or
+.B 30
+when a package was refused (verdict
+.BR block ,
+or confirmation declined or impossible): the highest severity among the
+refused packages, and at least 10 even when only the risk score refused it.
+A refused transaction never exits 0.
+An empty transaction exits 0.
+.PP
+.BR verify\-policy ,
+.B verify\-allowlist
+and
+.B verify\-rules
+exit 0 when the file is valid and 1 otherwise.
+.SH VERDICTS AND PROFILES
+Each report carries a verdict:
+.BR allow ,
+.BR warn ,
+.B prompt
+or
+.BR block .
+The profile maps the most severe active finding to a verdict, and a
+cumulative risk score can only make it stricter:
+.PP
+.TS
+l l l l.
+max severity	permissive	balanced	strict
+info	allow	allow	allow
+low	allow	allow	warn
+medium	warn	warn	prompt
+high	warn	prompt	block
+critical	prompt	block	block
+.TE
+.PP
+In a non\-interactive run
+.B prompt
+becomes
+.B block
+and reports say
+.RB \(lq "prompt escalated" \(rq.
+The score tables and the policy file are described in
+.BR packguard\-policy (5).
+.SH PACKAGE-MANAGER HOOKS
+Both hooks run
+.B packguard scan\-hook
+as root before the package manager changes anything.
+For each package
+.B packguard
+prints one line,
+.RB \(lq "packguard: ALLOW|WARN|PROMPT|BLOCK|ERROR  " \c
+.IR "name version" :
+.IR mode :
+.IR summary \(rq,
+where
+.I mode
+is either
+.RI \(lq "compared with the installed version " V \(rq
+or
+.RI \(lq "full scan (" reason )\(rq,
+followed by the full report of every package that is not allowed, and a
+final decision line ending in
+.RI \(lq "(exit " N )\(rq.
+.SS Processing
+.IP 1. 4
+The policy, the allowlist and the rule packs are validated (as root: owned
+by root, not group\- or world\-writable) before the transaction is read and
+before any worker exists.
+.IP 2. 4
+The transaction is read.
+APT protocol 3 (the version the shipped hook requests) names the installed
+version and architecture of every package;
+.B **CONFIGURE**
+and
+.B **REMOVE**
+actions need no audit;
+.B **ERROR**
+fails closed.
+pacman passes package names.
+.IP 3. 4
+Each package is located.
+APT names the
+.I .deb
+files.
+A pacman name resolves to the package files named on the parent
+.B pacman \-U
+command line, otherwise to the cached files newer than the installed
+version, otherwise to every cached file of that name; no file, or more than
+8, fails closed (exit status 1).
+.IP 4. 4
+Each file is analysed by sandboxed workers.
+An upgrade is compared with the cached package of the installed version
+only when that file is a regular file owned by root (or by the caller), not
+group\- or world\-writable, in a directory with the same properties, analyses
+completely, and is exactly the installed package, version and architecture.
+Anything else (missing, untrusted, corrupt, a different version,
+byte\-identical,
+.BR \-\-no\-baseline )
+means a full scan of the new package.
+A file that does not contain the package the package manager names fails
+closed (exit status 2).
+.IP 5. 4
+The transaction is decided from the verdicts.
+.B allow
+and
+.B warn
+proceed;
+.B block
+or an analysis failure aborts at once and the remaining packages are not
+analysed;
+.B prompt
+asks one question listing every such package on
+.IR /dev/tty ,
+which must be the controlling terminal and in the foreground.
+Type\-ahead is discarded; only
+.B y
+or
+.B yes
+proceeds; end of file, a signal, a hang\-up or 120 seconds without an
+answer refuse.
+.SS APT
+The Debian package ships the hook as
+.I /usr/local/share/packguard/hooks/99packguard
+and enables it with a symbolic link
+.IR /etc/apt/apt.conf.d/99packguard ,
+created when the package is configured and removed when it is removed or
+purged.
+The hook therefore never outlives the binary (APT skips a dangling link).
+Do not copy the file into
+.IR /etc/apt/apt.conf.d :
+a hook whose binary is missing makes every APT run fail.
+To keep
+.B packguard
+installed with the hook disabled, replace the link with an empty file;
+upgrades leave it alone.
+.PP
+A non\-zero exit status makes APT stop before dpkg runs
+.RB (\(lq "E: Sub\-process /usr/local/bin/packguard returned an error code (" \c
+.IR N )\(rq).
+An invalid
+.B packguard
+configuration stops every APT run, removals included: repair it (see
+.BR verify\-policy ),
+or remove the package with
+.BR "dpkg \-\-remove packguard" ,
+which runs no APT hook.
+.SS pacman
+The Arch package installs
+.I /usr/share/libalpm/hooks/99\-packguard.hook
+(a
+.B PreTransaction
+hook with
+.B NeedsTargets
+and
+.BR AbortOnFail ),
+which is removed with the package.
+A file of the same name in
+.I /etc/pacman.d/hooks
+overrides it; such a copy is not removed with the package and must be
+deleted before
+.B packguard
+is removed.
+To disable the hook, link
+.I /etc/pacman.d/hooks/99\-packguard.hook
+to
+.IR /dev/null .
+Removing
+.B packguard
+with
+.B pacman \-R
+does not run the hook.
+.SH SECURITY ARCHITECTURE
+.B packguard
+is a supervisor that may run as root and never parses artifact content.
+It validates the configuration, hashes the artifact, opens it, creates a
+private workspace (mode 0700) and runs two workers, each a
+.BR fork (2)
+of the single\-threaded supervisor:
+.TP
+.I ingestion worker
+detects the format from magic bytes, reads the archive with libarchive
+(in\-process decompressors only) under a real\-time decompression\-bomb guard
+.RB ( max_extracted_bytes ,
+.BR max_compression_ratio ),
+stores every regular file as a flat blob named by its index and returns a
+manifest (names, modes, owners, decoded file capabilities, SHA\-256 of every
+blob).
+Member names never touch the filesystem.
+.TP
+.I static\-analysis worker
+receives the validated rule pack over IPC, re\-hashes every blob before it
+parses it, and runs the container, shell (tree\-sitter\-bash), Perl, ELF
+(libelf), filesystem and supply\-chain analyzers.
+It may only open workspace files read\-only.
+.PP
+Before a worker reads any untrusted byte it resets its signals and sets
+.BR PR_SET_PDEATHSIG ;
+drops to the
+.B _packguard
+account (or
+.BR nobody ,
+only if the policy allows that fallback) and verifies that root cannot be
+regained; sets
+.BR NO_NEW_PRIVS ;
+enters new user, network, IPC and UTS namespaces and drops every
+capability; applies
+.BR RLIMIT_AS ,
+.BR RLIMIT_CPU ,
+.BR RLIMIT_FSIZE ,
+.BR RLIMIT_NOFILE ,
+.B RLIMIT_CORE=0
+and
+.BR RLIMIT_NPROC=0 ;
+restricts itself with Landlock to its own descriptors; and loads a
+per\-role seccomp\-BPF allowlist that kills the process on any other system
+call (no exec, fork, sockets, ptrace, mounts or executable mappings).
+.PP
+The supervisor talks to the workers over an
+.B AF_UNIX SOCK_SEQPACKET
+socket pair with bounded, length\-prefixed binary frames, bounds every
+operation by the worker's wall\-clock deadline
+.RB ( worker_timeout_sec ),
+and validates everything a worker returns (manifest invariants, finding
+caps, digest binding, coverage records) before scoring.
+A crash, signal, non\-zero exit, timeout or protocol violation fails closed
+(exit status 2).
+Workspaces are removed on every path without following symbolic links.
+.PP
+Hosts that forbid unprivileged user namespaces or lack Landlock degrade the
+sandbox: the
+.B strict
+profile then refuses to scan (exit status 2), while
+.B balanced
+and
+.B permissive
+continue and print
+.RB \(lq "packguard: warning: sandbox degraded: " ...\(rq.
+Privilege drop, seccomp and resource limits are always mandatory.
+.PP
+Findings are bound to bytes: script, ELF and regular\-file findings carry
+the SHA\-256 of their member, the others that of the package file.
+An allowlist entry suppresses a finding only when its rule identifier and
+digest both match exactly.
+.SH DIAGNOSTICS
+Errors are printed to standard error as
+.RS
+.EX
+packguard: \fIcode\fP: \fImessage\fP
+.EE
+.RE
+and, with
+.B \-\-format json
+or
+.BR sarif ,
+also as an error document on standard output.
+The codes and their exit statuses:
+.TP
+.B cli_usage\fR, \fBcli_invalid_argument\fR, \fBcli_unsupported_artifact
+1
+.TP
+.B io_not_found\fR, \fBio_permission_denied\fR, \fBio_open_failed\fR, \fBio_read_failed\fR, \fBio_write_failed\fR, \fBio_not_regular_file\fR, \fBio_too_large
+1
+.TP
+.B policy_parse_error\fR, \fBpolicy_invalid_value\fR, \fBpolicy_unknown_key\fR, \fBpolicy_insecure_permissions
+1
+.TP
+.B sandbox_user_not_found\fR, \fBsandbox_privdrop_failed\fR, \fBsandbox_verification_failed\fR, \fBsandbox_setup_failed\fR, \fBsandbox_worker_crashed\fR, \fBsandbox_interrupted
+2
+.TP
+.B container_malformed\fR, \fBcontainer_unsupported\fR, \fBcontainer_decompression_bomb\fR, \fBcontainer_limit_exceeded
+2
+.TP
+.B timeout_expired
+2
+.TP
+.B internal_crypto\fR, \fBinternal_invariant\fR, \fBinternal_protocol\fR, \fBinternal_analyzer_unavailable
+2
+.PP
+When a worker wrote to its standard error, the error of that worker ends
+with a bracketed excerpt:
+.RS
+.EX
+ [\fIrole\fP stderr (\fIN\fP bytes): \fIexcerpt\fP]
+.EE
+.RE
+where
+.I role
+is
+.B ingestion worker
+or
+.BR "static\-analysis worker" ,
+.I N
+is the number of bytes the worker wrote, and
+.I excerpt
+holds at most its first and last KiB reduced to printable ASCII (line
+breaks shown as
+.RB \(lq " | " \(rq,
+the middle replaced by
+.RB \(lq "[... " "\fIM\fP" " bytes omitted ...]" \(rq).
+The excerpt is diagnostic only and never changes the exit status.
+A worker that dies of an uncaught exception writes
+.RB \(lq "packguard worker: fatal: " \fIwhat\fP\(rq.
+.PP
+A user who cannot read the default allowlist (mode 0640 or 0600) scans
+without it and gets
+.RB \(lq "packguard: warning: " ...\(rq;
+fewer exceptions can only reveal more findings.
+An unprivileged user who cannot read the default policy or rule\-pack
+directory gets
+.B io_permission_denied
+(exit status 1) with a hint: run as root, or pass
+.B \-\-policy
+or
+.BR \-\-rules\-dir .
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+When set (to any value), the terminal report uses no colour.
+.TP
+.B TERM
+When
+.BR dumb ,
+the terminal report uses no colour.
+.TP
+.B DEBIAN_FRONTEND
+.B noninteractive
+implies
+.B \-\-non\-interactive
+for
+.BR scan\-hook .
+.SH FILES
+.TP
+.I /usr/local/bin/packguard
+The program.
+.TP
+.I /usr/local/etc/packguard/policy.toml
+Policy: profile, limits, sandbox account, allowlist entries.
+Optional; built\-in defaults apply when it is absent.
+Packages install it as root:_packguard, mode 0640.
+.TP
+.I /usr/local/etc/packguard/allowlist.toml
+Administrator allowlist of hash\-pinned exceptions.
+Optional.
+Packages install it as root:_packguard, mode 0640.
+.TP
+.I /usr/local/etc/packguard/rules.d/*.toml
+Administrator script rule packs.
+Packages create the directory as root:_packguard, mode 0750.
+.TP
+.I /usr/local/share/packguard/rules/default/ast_rules.toml
+Reference copy of the default rule pack, which is compiled into the
+program.
+.TP
+.I /usr/local/share/packguard/schema/report\-1.0.schema.json
+JSON Schema of the
+.B \-\-format json
+reports.
+.TP
+.I /usr/local/share/packguard/hooks/99packguard
+The APT hook, enabled by the link
+.IR /etc/apt/apt.conf.d/99packguard .
+.TP
+.I /usr/local/share/packguard/hooks/99\-packguard.hook
+The pacman hook, installed as
+.I /usr/share/libalpm/hooks/99\-packguard.hook
+by the Arch package.
+.TP
+.I /var/cache/apt/archives
+.TQ
+.I /var/cache/pacman/pkg
+.TQ
+.I /var/lib/pacman/local
+Package caches and the pacman database read by
+.BR scan\-hook .
+.SH EXAMPLES
+Audit a package and keep a machine\-readable report:
+.RS
+.EX
+packguard scan \-\-format json \-o report.json ./vendor\-agent_2.1_amd64.deb
+.EE
+.RE
+.PP
+Review what an update adds to the installed version:
+.RS
+.EX
+packguard diff /var/cache/apt/archives/foo_1.0\-1_amd64.deb foo_1.1\-1_amd64.deb
+.EE
+.RE
+.PP
+Audit an AUR build directory before running
+.BR makepkg (8):
+.RS
+.EX
+packguard scan\-pkgbuild ~/aur/some\-package
+.EE
+.RE
+.PP
+Gate a CI job on HIGH and CRITICAL findings only:
+.RS
+.EX
+packguard scan \-\-non\-interactive \-\-format sarif \-o out.sarif pkg.deb
+status=$?
+[ "$status" \-eq 0 ] || [ "$status" \-eq 10 ]
+.EE
+.RE
+.PP
+Check the configuration after editing it:
+.RS
+.EX
+packguard verify\-policy /usr/local/etc/packguard/policy.toml
+packguard verify\-allowlist /usr/local/etc/packguard/allowlist.toml
+packguard verify\-rules
+.EE
+.RE
+.SH SEE ALSO
+.BR packguard\-policy (5),
+.BR packguard\-rules (5),
+.BR apt.conf (5),
+.BR alpm\-hooks (5),
+.BR dpkg (1),
+.BR makepkg (8),
+.BR pacman (8)
+.SH BUGS
+Report security vulnerabilities privately, as described in
+.I /usr/share/doc/packguard/SECURITY.md
+(for example a package that is installed or reported clean without having
+been analysed completely).
+Do not open public issues for them.
+.SH COPYRIGHT
+Copyright \(co 2026 PackGuard Contributors.
+License GPLv3+: GNU GPL version 3 or later.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.

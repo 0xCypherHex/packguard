@@ -11,6 +11,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include <CLI/CLI.hpp>
 
@@ -34,6 +35,13 @@ void add_policy_options(CLI::App* cmd, PolicyOptions& opts);
 void print_error(const Error& error);
 // Prints "packguard: warning: <text>" (sanitised) to stderr.
 void print_warning(std::string_view text);
+
+// Phase 5B: distribution packages install the system configuration as
+// root:_packguard 0640 (rules.d 0750), so an unprivileged user may be unable
+// to read a default file. For such a caller (euid != 0) an
+// io_permission_denied error gets a hint naming `option`; the error code,
+// and therefore exit code 1, are unchanged. Other errors pass through.
+[[nodiscard]] Error explain_unreadable_default(Error error, std::string_view option);
 
 // The effective policy: --policy (or the default file, or built-in
 // defaults), the --profile override, then the administrator allowlist

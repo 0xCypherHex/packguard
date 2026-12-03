@@ -1,0 +1,94 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# postinst for packguard:
+#   1. creates the _packguard system account the sandboxed workers run as;
+#   2. narrows /etc/packguard to root:_packguard (files 0640, rules.d 0750)
+#      with dpkg-statoverride, so that the modes survive upgrades and an
+#      administrator can change them the Debian way;
+#   3. checks the configuration (warning only);
+#   4. enables the APT hook: /etc/apt/apt.conf.d/99packguard becomes a link
+#      to /usr/share/packguard/hooks/99packguard. The link, unlike a copy,
+#      can never outlive the binary: postrm removes it, and APT skips it if
+#      it dangles. An existing file is left alone, so an administrator
+#      disables the hook by replacing the link with an empty file.
+
+set -e
+
+APT_HOOK=/etc/apt/apt.conf.d/99packguard
+APT_HOOK_TEMPLATE=/usr/share/packguard/hooks/99packguard
+CONFDIR=/etc/packguard
+
+# The account is also declared in /usr/lib/sysusers.d/packguard.conf, so
+# that systemd-sysusers recreates it on systems whose /etc is rebuilt.
+create_account() {
+    if getent passwd _packguard >/dev/null; then
+        return 0
+    fi
+    adduser --system --group --quiet --no-create-home --home /nonexistent _packguard
+}
+
+# statoverride <owner> <group> <mode> <path>: only when no override exists
+# yet, so that an administrator's choice is kept.
+statoverride() {
+    if dpkg-statoverride --list "$4" >/dev/null 2>&1; then
+        return 0
+    fi
+    if [ -e "$4" ]; then
+        dpkg-statoverride --update --add "$1" "$2" "$3" "$4"
+    else
+        dpkg-statoverride --add "$1" "$2" "$3" "$4"
+    fi
+}
+
+restrict_configuration() {
+    statoverride root _packguard 0640 "$CONFDIR/policy.toml"
+    statoverride root _packguard 0640 "$CONFDIR/allowlist.toml"
+    statoverride root _packguard 0750 "$CONFDIR/rules.d"
+}
+
+check_configuration() {
+    status=0
+    if [ -e "$CONFDIR/policy.toml" ]; then
+        packguard verify-policy "$CONFDIR/policy.toml" >/dev/null || status=1
+    fi
+    if [ -e "$CONFDIR/allowlist.toml" ]; then
+        packguard verify-allowlist "$CONFDIR/allowlist.toml" >/dev/null || status=1
+    fi
+    packguard verify-rules >/dev/null || status=1
+    if [ "$status" -ne 0 ]; then
+        echo "packguard: WARNING: the configuration in $CONFDIR is invalid (see above)." >&2
+        echo "packguard: APT refuses every transaction until it is repaired." >&2
+    fi
+}
+
+enable_apt_hook() {
+    if [ ! -d /etc/apt/apt.conf.d ]; then
+        return 0
+    fi
+    if [ -L "$APT_HOOK" ]; then
+        if [ "$(readlink "$APT_HOOK")" != "$APT_HOOK_TEMPLATE" ]; then
+            echo "packguard: $APT_HOOK links to $(readlink "$APT_HOOK"), not to $APT_HOOK_TEMPLATE; left alone" >&2
+        fi
+    elif [ ! -e "$APT_HOOK" ]; then
+        ln -s "$APT_HOOK_TEMPLATE" "$APT_HOOK"
+    fi
+}
+
+case "$1" in
+    configure | abort-upgrade | abort-remove | abort-deconfigure)
+        create_account
+        restrict_configuration
+        check_configuration
+        enable_apt_hook
+        ;;
+    *)
+        echo "postinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

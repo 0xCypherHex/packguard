@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# Arch Linux package for PackGuard, built from the source tree this file
+# belongs to (a git checkout or the extracted packguard-v1.0.0.tar.gz):
+#
+#     cd packaging/arch && makepkg -si
+#
+# The package installs the pacman hook /usr/share/libalpm/hooks/
+# 99-packguard.hook, the _packguard account (sysusers.d) and narrows
+# /etc/packguard to root:_packguard (tmpfiles.d, applied after the account
+# exists). Flags come from makepkg.conf (-O2, -fstack-protector-strong,
+# -fstack-clash-protection, -fcf-protection, -Wl,-z,relro,-z,now; build
+# paths mapped for reproducible builds); PackGuard's own hardening adds
+# -D_FORTIFY_SOURCE=3, -D_GLIBCXX_ASSERTIONS, PIE and noexecstack.
+#
+# Maintainer: PackGuard Contributors <packguard@example.org>
+
+pkgname=packguard
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Pre-installation package security auditor with a pacman hook and sandboxed analysis'
+arch=('x86_64' 'aarch64')
+license=('GPL-3.0-or-later' 'MIT')
+depends=('glibc' 'gcc-libs' 'openssl' 'libarchive' 'libseccomp' 'tree-sitter' 'pcre2' 'libelf')
+makedepends=('cmake' 'ninja' 'pkgconf' 'nlohmann-json' 'tomlplusplus' 'cli11' 'linux-api-headers')
+checkdepends=('catch2')
+backup=('etc/packguard/policy.toml' 'etc/packguard/allowlist.toml')
+install=packguard.install
+
+_srcroot() {
+  realpath "$startdir/../.."
+}
+
+build() {
+  # The tests need Catch2 (checkdepends), which `makepkg --nocheck` in a
+  # clean chroot does not install.
+  local tests=OFF
+  if pkg-config --exists catch2; then
+    tests=ON
+  fi
+  # CMAKE_<LANG>_FLAGS_RELEASE is reduced to -DNDEBUG so that the
+  # optimisation level is makepkg.conf's. The tree-sitter Bash grammar is the
+  # vendored, verified v0.23.3 (the parser-differential checks are calibrated
+  # against it). -Werror is off, as for any distribution build.
+  cmake -S "$(_srcroot)" -B build -G Ninja \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_FLAGS_RELEASE=-DNDEBUG \
+    -DCMAKE_C_FLAGS_RELEASE=-DNDEBUG \
+    -DPACKGUARD_ENABLE_HARDENING=ON \
+    -DPACKGUARD_WARNINGS_AS_ERRORS=OFF \
+    -DPACKGUARD_TREE_SITTER_BASH=VENDORED \
+    -DPACKGUARD_INSTALL_PACMAN_HOOK=ON \
+    -DPACKGUARD_BUILD_TESTS="$tests"
+  cmake --build build
+}
+
+check() {
+  if [[ ! -f build/CTestTestfile.cmake ]]; then
+    error 'the tests were not built: Catch2 was missing when build() ran'
+    return 1
+  fi
+  ctest --test-dir build --output-on-failure
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "$startdir/sysusers.d/packguard.conf" "$pkgdir/usr/lib/sysusers.d/packguard.conf"
+  install -Dm644 "$startdir/tmpfiles.d/packguard.conf" "$pkgdir/usr/lib/tmpfiles.d/packguard.conf"
+  install -Dm644 "$(_srcroot)/third_party/tree-sitter-bash/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/tree-sitter-bash.LICENSE"
+  # The group is applied by tmpfiles.d once the account exists; the modes
+  # are already narrow in the package.
+  chmod 0640 "$pkgdir/etc/packguard/policy.toml" "$pkgdir/etc/packguard/allowlist.toml"
+  chmod 0750 "$pkgdir/etc/packguard/rules.d"
+}

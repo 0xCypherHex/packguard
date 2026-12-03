@@ -3,6 +3,13 @@
 
 include(Catch)
 
+# CMake >= 3.31: an empty keyword value (e.g. STDERR_REGEX "") sets the
+# variable to "" instead of unsetting it. Both mean "no regex" here; opting
+# in keeps CMake 4 from warning once per CLI test.
+if(POLICY CMP0174)
+  cmake_policy(SET CMP0174 NEW)
+endif()
+
 # ---------------------------------------------------------------------------
 # Reproducible synthetic adversarial corpus (see corpus/README.md)
 # ---------------------------------------------------------------------------
@@ -71,11 +78,28 @@ add_executable(
   unit/test_hook_templates.cpp
   unit/test_hook_config.cpp
   unit/test_upgrade_pipeline.cpp
+  # Phase 5B: v1.0.0 interface freeze, release metadata, install defaults
+  unit/test_release_freeze.cpp
+  unit/test_install_defaults.cpp
   # Exit-code normalisation: a failure is never reported as CTest's skip code 4.
   unit/catch_main.cpp)
 
 target_compile_definitions(packguard_unit_tests
                            PRIVATE PACKGUARD_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# Phase 5B: the configured install layout (test_install_defaults.cpp).
+if(PACKGUARD_DEFAULT_POLICY_PATH STREQUAL "${PACKGUARD_INSTALL_FULL_CONFDIR}/policy.toml"
+   AND PACKGUARD_DEFAULT_ALLOWLIST_PATH STREQUAL "${PACKGUARD_INSTALL_FULL_CONFDIR}/allowlist.toml"
+   AND PACKGUARD_DEFAULT_RULES_DIR STREQUAL "${PACKGUARD_INSTALL_FULL_CONFDIR}/rules.d")
+  set(_pg_defaults_overridden 0)
+else()
+  set(_pg_defaults_overridden 1)
+endif()
+target_compile_definitions(
+  packguard_unit_tests
+  PRIVATE PACKGUARD_TEST_INSTALL_PREFIX="${CMAKE_INSTALL_PREFIX}"
+          PACKGUARD_TEST_INSTALL_FULL_CONFDIR="${PACKGUARD_INSTALL_FULL_CONFDIR}"
+          PACKGUARD_TEST_INSTALL_FULL_PKGDATADIR="${PACKGUARD_INSTALL_FULL_PKGDATADIR}"
+          PACKGUARD_TEST_DEFAULTS_OVERRIDDEN="${_pg_defaults_overridden}")
 # Phase 5A: the hook's configuration resolution (src/cli/cli_support.hpp).
 target_include_directories(packguard_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(packguard_unit_tests PRIVATE packguard_lib packguard_corpus Catch2::Catch2
@@ -730,3 +754,74 @@ packguard_corpus_test(allowlist_file 0 setuid.deb
                       STDOUT_REGEX "suppressed")
 packguard_corpus_test(allowlist_file_missing 1 setuid.deb
                       EXTRA --allowlist "${PG_DATA}/does-not-exist.toml")
+
+# --- Phase 5B: install layout, manual pages, completions, packaging, v1.0.0 ---------------
+set(PG_INSTALL_CHECKS "${CMAKE_CURRENT_SOURCE_DIR}/install")
+# Scripts print PACKGUARD_TEST_SKIPPED when the tools they need are missing.
+set(PG_SKIPPED_REGEX "PACKGUARD_TEST_SKIPPED")
+
+# `DESTDIR=<staging> cmake --install` lands every file at its exact path.
+# It writes install_manifest.txt into the build tree, hence the lock.
+add_test(
+  NAME install.destdir_layout
+  COMMAND
+    ${CMAKE_COMMAND} "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
+    "-DSTAGING=${CMAKE_CURRENT_BINARY_DIR}/install-staging" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "-DCONFIGURED_DIR=${PACKGUARD_CONFIGURED_DIR}" "-DPREFIX=${CMAKE_INSTALL_PREFIX}"
+    "-DBINDIR=${CMAKE_INSTALL_BINDIR}" "-DDATADIR=${CMAKE_INSTALL_DATADIR}"
+    "-DMANDIR=${CMAKE_INSTALL_MANDIR}" "-DDOCDIR=${CMAKE_INSTALL_DOCDIR}"
+    "-DFULL_CONFDIR=${PACKGUARD_INSTALL_FULL_CONFDIR}" "-DBASH_DIR=${PACKGUARD_BASH_COMPLETION_DIR}"
+    "-DZSH_DIR=${PACKGUARD_ZSH_COMPLETION_DIR}" "-DFISH_DIR=${PACKGUARD_FISH_COMPLETION_DIR}"
+    "-DPACMAN_HOOK=${PACKGUARD_INSTALL_PACMAN_HOOK}" "-DMANPAGES=${PACKGUARD_INSTALL_MANPAGES}"
+    "-DCOMPLETIONS=${PACKGUARD_INSTALL_COMPLETIONS}" "-DDOCS=${PACKGUARD_INSTALL_DOCS}"
+    "-DVERSION=${PROJECT_VERSION}" "-DBINARY_FULL=${PACKGUARD_INSTALLED_BINARY}"
+    "-DPKGDATADIR_FULL=${PACKGUARD_INSTALL_FULL_PKGDATADIR}"
+    "-DDEFAULT_POLICY=${PACKGUARD_DEFAULT_POLICY_PATH}"
+    "-DDEFAULT_ALLOWLIST=${PACKGUARD_DEFAULT_ALLOWLIST_PATH}"
+    "-DDEFAULT_RULES_DIR=${PACKGUARD_DEFAULT_RULES_DIR}" -P "${PG_INSTALL_CHECKS}/check_install.cmake")
+set_tests_properties(install.destdir_layout PROPERTIES RESOURCE_LOCK packguard_install_manifest
+                                                       TIMEOUT 300)
+
+# The checked-in /usr renderings of the hook templates match configure_file().
+add_test(NAME install.hook_templates_reference
+         COMMAND ${CMAKE_COMMAND} "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+                 "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/hook-template-check" -P
+                 "${PG_INSTALL_CHECKS}/check_hook_reference.cmake")
+
+# Manual pages: valid roff for mandoc and groff, sources and configured copies.
+set(_pg_pages "")
+foreach(_pg_page ${PACKGUARD_MANPAGES})
+  get_filename_component(_pg_name "${_pg_page}" NAME)
+  list(APPEND _pg_pages "${PROJECT_SOURCE_DIR}/man/${_pg_name}"
+       "${PACKGUARD_CONFIGURED_DIR}/man/${_pg_page}")
+endforeach()
+string(REPLACE ";" "|" _pg_pages_arg "${_pg_pages}")
+add_test(NAME install.manpages COMMAND ${CMAKE_COMMAND} "-DPAGES=${_pg_pages_arg}" -P
+                                       "${PG_INSTALL_CHECKS}/check_man.cmake")
+set_tests_properties(install.manpages PROPERTIES SKIP_REGULAR_EXPRESSION "${PG_SKIPPED_REGEX}")
+
+# The manual pages and completions document exactly what the binary accepts.
+add_test(NAME install.docs_cover_cli
+         COMMAND ${CMAKE_COMMAND} "-DPACKGUARD=$<TARGET_FILE:packguard>"
+                 "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}" "-DRENDERED_MAN_DIR=${PACKGUARD_CONFIGURED_DIR}/man"
+                 -P "${PG_INSTALL_CHECKS}/check_docs.cmake")
+add_test(NAME install.completions
+         COMMAND ${CMAKE_COMMAND} "-DPACKGUARD=$<TARGET_FILE:packguard>"
+                 "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}" -P "${PG_INSTALL_CHECKS}/check_completions.cmake")
+set_tests_properties(install.completions PROPERTIES SKIP_REGULAR_EXPRESSION "${PG_SKIPPED_REGEX}"
+                                                    TIMEOUT 300)
+
+# Debian, Arch and RPM packaging files parse with the distributions' tools.
+add_test(NAME install.packaging_scripts
+         COMMAND ${CMAKE_COMMAND} "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+                 "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/packaging-check" -P
+                 "${PG_INSTALL_CHECKS}/check_packaging.cmake")
+set_tests_properties(install.packaging_scripts PROPERTIES SKIP_REGULAR_EXPRESSION "${PG_SKIPPED_REGEX}")
+
+# v1.0.0: --version and --help report the release and the configured paths.
+packguard_cli_test(release_version 0 STDOUT_REGEX "^packguard ${PROJECT_VERSION}\n$" ARGS --version)
+packguard_cli_test(help_files 0 STDOUT_REGEX "policy +${PACKGUARD_DEFAULT_POLICY_PATH} \\(--policy"
+                   ARGS --help)
+packguard_cli_test(help_data_dir 0 STDOUT_REGEX "data +${PACKGUARD_INSTALL_FULL_PKGDATADIR} "
+                   ARGS --help)
+

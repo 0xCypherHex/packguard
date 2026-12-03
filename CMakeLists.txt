@@ -14,7 +14,7 @@ endforeach()
 
 project(
   packguard
-  VERSION 0.1.0
+  VERSION 1.0.0
   DESCRIPTION "Pre-installation package security auditor for Debian and Arch Linux"
   LANGUAGES CXX)
 
@@ -59,20 +59,44 @@ include(PackGuardDependencies)
 # Generated headers
 # ---------------------------------------------------------------------------
 set(PACKGUARD_GENERATED_INCLUDE_DIR "${PROJECT_BINARY_DIR}/generated/include")
-# Distribution packages configure with -DCMAKE_INSTALL_PREFIX=/usr, which makes
-# GNUInstallDirs install config/policy.toml to exactly this path.
-set(PACKGUARD_DEFAULT_POLICY_PATH
-    "/etc/packguard/policy.toml"
-    CACHE STRING "Default policy file consulted when --policy is not given")
+# Phase 5B: everything the binary looks up by default follows the install
+# prefix (GNUInstallDirs). Distribution packages configure with
+# -DCMAKE_INSTALL_PREFIX=/usr, for which GNUInstallDirs maps SYSCONFDIR to
+# /etc: the defaults are then /etc/packguard/{policy.toml,allowlist.toml,
+# rules.d}. A source build with the default prefix /usr/local reads
+# /usr/local/etc/packguard/... instead. Every default stays overridable on
+# the command line (--policy, --allowlist, --rules-dir, --cache-dir,
+# --dbpath).
+set(PACKGUARD_INSTALL_FULL_CONFDIR "${CMAKE_INSTALL_FULL_SYSCONFDIR}/packguard")
+set(PACKGUARD_INSTALL_FULL_PKGDATADIR "${CMAKE_INSTALL_FULL_DATADIR}/packguard")
+set(PACKGUARD_INSTALLED_BINARY "${CMAKE_INSTALL_FULL_BINDIR}/packguard")
+
+# packguard_default_path(<variable> <derived default> <description>)
+# An empty cache value (the default) means "derived from the install prefix",
+# so changing CMAKE_INSTALL_PREFIX later still moves the default; a non-empty
+# value is used as given.
+function(packguard_default_path var derived description)
+  set(${var}
+      ""
+      CACHE STRING "${description} (empty: ${derived})")
+  if("${${var}}" STREQUAL "")
+    set(${var}
+        "${derived}"
+        PARENT_SCOPE)
+  endif()
+endfunction()
+
+packguard_default_path(PACKGUARD_DEFAULT_POLICY_PATH "${PACKGUARD_INSTALL_FULL_CONFDIR}/policy.toml"
+                       "Default policy file consulted when --policy is not given")
 # Administrator rule packs (*.toml) read when --rules-dir is not given.
-set(PACKGUARD_DEFAULT_RULES_DIR
-    "/etc/packguard/rules.d"
-    CACHE STRING "Directory of administrator TOML rule packs consulted when --rules-dir is not given")
+packguard_default_path(PACKGUARD_DEFAULT_RULES_DIR "${PACKGUARD_INSTALL_FULL_CONFDIR}/rules.d"
+                       "Directory of administrator TOML rule packs consulted when --rules-dir is not given")
 # Phase 5A: hash-pinned exceptions kept apart from the policy.
-set(PACKGUARD_DEFAULT_ALLOWLIST_PATH
-    "/etc/packguard/allowlist.toml"
-    CACHE STRING "Default allowlist file consulted when --allowlist is not given")
-# Phase 5A: package caches and the pacman database used by scan-hook.
+packguard_default_path(PACKGUARD_DEFAULT_ALLOWLIST_PATH "${PACKGUARD_INSTALL_FULL_CONFDIR}/allowlist.toml"
+                       "Default allowlist file consulted when --allowlist is not given")
+# Phase 5A: package caches and the pacman database used by scan-hook. These
+# belong to the package managers, not to PackGuard, so they do not follow
+# PackGuard's install prefix.
 set(PACKGUARD_DEFAULT_APT_CACHE_DIR
     "/var/cache/apt/archives"
     CACHE STRING "APT archive cache searched for installed baselines (scan-hook --apt)")
@@ -82,6 +106,38 @@ set(PACKGUARD_DEFAULT_PACMAN_CACHE_DIR
 set(PACKGUARD_DEFAULT_PACMAN_DBPATH
     "/var/lib/pacman"
     CACHE STRING "pacman database directory (installed versions in <dbpath>/local)")
+
+# The paths are compiled into C++ string literals, written into hook
+# templates (APT takes the hook's first word as the key of its protocol
+# version) and run as root, so they must be absolute and plain: no quotes,
+# backslashes, spaces, control characters or '..' components.
+foreach(
+  _pg_path_var
+  PACKGUARD_DEFAULT_POLICY_PATH
+  PACKGUARD_DEFAULT_RULES_DIR
+  PACKGUARD_DEFAULT_ALLOWLIST_PATH
+  PACKGUARD_DEFAULT_APT_CACHE_DIR
+  PACKGUARD_DEFAULT_PACMAN_CACHE_DIR
+  PACKGUARD_DEFAULT_PACMAN_DBPATH
+  PACKGUARD_INSTALL_FULL_CONFDIR
+  PACKGUARD_INSTALL_FULL_PKGDATADIR
+  PACKGUARD_INSTALLED_BINARY)
+  if(NOT "${${_pg_path_var}}" MATCHES "^/[A-Za-z0-9._+/-]*$" OR "${${_pg_path_var}}" MATCHES
+                                                                 "(^|/)\\.\\.(/|$)")
+    message(FATAL_ERROR "${_pg_path_var} must be an absolute path made of [A-Za-z0-9._+/-] "
+                        "without '..' components (got '${${_pg_path_var}}')")
+  endif()
+endforeach()
+foreach(_pg_pair "PACKGUARD_DEFAULT_POLICY_PATH;${PACKGUARD_INSTALL_FULL_CONFDIR}/policy.toml"
+                 "PACKGUARD_DEFAULT_ALLOWLIST_PATH;${PACKGUARD_INSTALL_FULL_CONFDIR}/allowlist.toml"
+                 "PACKGUARD_DEFAULT_RULES_DIR;${PACKGUARD_INSTALL_FULL_CONFDIR}/rules.d")
+  list(GET _pg_pair 0 _pg_var)
+  list(GET _pg_pair 1 _pg_installed)
+  if(NOT "${${_pg_var}}" STREQUAL "${_pg_installed}")
+    message(WARNING "${_pg_var} is '${${_pg_var}}', but 'cmake --install' puts that file at "
+                    "'${_pg_installed}': the installed copy is not read by default")
+  endif()
+endforeach()
 configure_file("${PROJECT_SOURCE_DIR}/include/packguard/version.hpp.in"
                "${PACKGUARD_GENERATED_INCLUDE_DIR}/packguard/version.hpp" @ONLY)
 
@@ -179,6 +235,9 @@ target_link_libraries(
 if(PACKGUARD_TS_HAVE_PARSE_WITH_OPTIONS)
   target_compile_definitions(packguard_lib PRIVATE PACKGUARD_TS_HAVE_PARSE_WITH_OPTIONS=1)
 endif()
+if(PACKGUARD_CLI11_HAS_FOOTER_FORMATTING)
+  target_compile_definitions(packguard_lib PRIVATE PACKGUARD_CLI11_HAS_FOOTER_FORMATTING=1)
+endif()
 target_compile_definitions(
   packguard_lib PRIVATE "PACKGUARD_TREE_SITTER_BASH_SOURCE=\"${PACKGUARD_TREE_SITTER_BASH_SOURCE}\"")
 
@@ -187,21 +246,10 @@ target_include_directories(packguard PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(packguard PRIVATE packguard_lib packguard_build_options)
 
 # ---------------------------------------------------------------------------
-# Install
+# Install (GNUInstallDirs layout, configured hook templates, manual pages,
+# shell completions): see cmake/PackGuardInstall.cmake
 # ---------------------------------------------------------------------------
-install(TARGETS packguard RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(
-  FILES config/policy.toml
-  DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/packguard
-  PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
-install(FILES schema/report-1.0.schema.json DESTINATION ${CMAKE_INSTALL_DATADIR}/packguard/schema)
-# Reference copy of the compiled-in default rule pack, and the (empty)
-# administrator rule directory.
-install(FILES rules/default/ast_rules.toml DESTINATION ${CMAKE_INSTALL_DATADIR}/packguard/rules)
-install(DIRECTORY DESTINATION "${PACKGUARD_DEFAULT_RULES_DIR}"
-        DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
-                              WORLD_READ WORLD_EXECUTE)
-install(FILES COPYING README.md SECURITY.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+include(PackGuardInstall)
 
 # ---------------------------------------------------------------------------
 # Tests and fuzzers
@@ -219,4 +267,5 @@ message(STATUS "PackGuard ${PROJECT_VERSION}: build type=${CMAKE_BUILD_TYPE}, "
                "sanitizers=${PACKGUARD_ENABLE_SANITIZERS}, hardening=${PACKGUARD_ENABLE_HARDENING}, "
                "tests=${PACKGUARD_BUILD_TESTS}, fuzzers=${PACKGUARD_BUILD_FUZZERS}, "
                "tree-sitter-bash=${PACKGUARD_TREE_SITTER_BASH_SOURCE}, "
-               "release flags=${CMAKE_CXX_FLAGS_RELEASE}")
+               "release flags=${CMAKE_CXX_FLAGS_RELEASE}, prefix=${CMAKE_INSTALL_PREFIX}, "
+               "policy=${PACKGUARD_DEFAULT_POLICY_PATH}")

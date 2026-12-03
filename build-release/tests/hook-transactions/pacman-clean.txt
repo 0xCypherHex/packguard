@@ -1,0 +1,2 @@
+/home/Cypher/Documentos/packguard/build-release/tests/corpus-fixtures/clean.pkg.tar.zst
+/home/Cypher/Documentos/packguard/build-release/tests/corpus-fixtures/clean.pkg.tar.xz

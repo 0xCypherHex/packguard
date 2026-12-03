@@ -52,6 +52,7 @@ endif()
 find_package(CLI11 2.0 CONFIG QUIET)
 if(TARGET CLI11::CLI11)
   add_library(packguard::cli11 ALIAS CLI11::CLI11)
+  set(_pg_cli11_target CLI11::CLI11)
   message(STATUS "Found CLI11 (CMake config): ${CLI11_VERSION}")
 else()
   if(NOT PkgConfig_FOUND)
@@ -59,8 +60,20 @@ else()
   endif()
   pkg_check_modules(PG_CLI11 REQUIRED IMPORTED_TARGET CLI11>=2.0)
   add_library(packguard::cli11 ALIAS PkgConfig::PG_CLI11)
+  set(_pg_cli11_target PkgConfig::PG_CLI11)
   message(STATUS "Found CLI11 (pkg-config): ${PG_CLI11_VERSION}")
 endif()
+# Phase 5B: CLI11 >= 2.5 re-flows --help footers as paragraphs, which
+# collapses the aligned columns of the exit-code and file tables; the same
+# release added Formatter::enable_footer_formatting() to turn that off.
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_LIBRARIES ${_pg_cli11_target})
+set(CMAKE_REQUIRED_QUIET ON)
+check_cxx_source_compiles(
+  "#include <CLI/CLI.hpp>
+   int main() { CLI::Formatter f; f.enable_footer_formatting(false); return 0; }"
+  PACKGUARD_CLI11_HAS_FOOTER_FORMATTING)
+cmake_pop_check_state()
 
 # --- libarchive (archive parsing inside the ingestion worker only) -----------
 find_package(LibArchive 3.6 REQUIRED)

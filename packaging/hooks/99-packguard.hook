@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PackGuard Contributors
 #
-# PackGuard pacman integration. Install as
-# /usr/share/libalpm/hooks/99-packguard.hook (root:root, mode 0644); an
-# administrator copy in /etc/pacman.d/hooks/ of the same name overrides it.
+# PackGuard pacman integration (generated from
+# packaging/hooks/99-packguard.hook.in). The Arch Linux package installs it
+# as /usr/share/libalpm/hooks/99-packguard.hook (root:root, mode 0644), and
+# keeps a copy in /usr/share/packguard/hooks/. It is removed
+# together with the package.
+#
+# A file of the same name in /etc/pacman.d/hooks/ overrides it. Such a copy
+# is NOT removed with the package: delete it before removing PackGuard,
+# otherwise every later transaction fails (AbortOnFail). To disable the hook
+# while keeping PackGuard installed, link
+# /etc/pacman.d/hooks/99-packguard.hook to /dev/null.
 #
 # pacman runs PreTransaction hooks after downloading and verifying the
 # packages and before it changes anything, as root. With NeedsTargets the

@@ -18,5 +18,11 @@ inline constexpr std::string_view kDefaultAllowlistPath = "@PACKGUARD_DEFAULT_AL
 inline constexpr std::string_view kDefaultAptCacheDir = "@PACKGUARD_DEFAULT_APT_CACHE_DIR@";
 inline constexpr std::string_view kDefaultPacmanCacheDir = "@PACKGUARD_DEFAULT_PACMAN_CACHE_DIR@";
 inline constexpr std::string_view kDefaultPacmanDbPath = "@PACKGUARD_DEFAULT_PACMAN_DBPATH@";
+// Phase 5B: architecture-independent data (<DATADIR>/packguard): the report
+// schema, the hook templates and a reference copy of the default rule pack.
+// Informational only (--help, manual pages): nothing is loaded from it at run
+// time. The default rule pack is compiled into the binary, so it can neither
+// go missing nor be swapped.
+inline constexpr std::string_view kPackageDataDir = "@PACKGUARD_INSTALL_FULL_PKGDATADIR@";
 
 }  // namespace packguard

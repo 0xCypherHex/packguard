@@ -1,8 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 PackGuard Contributors
 //
-// PackGuard APT integration. Install as /etc/apt/apt.conf.d/99packguard
-// (root:root, mode 0644).
+// PackGuard APT integration (generated from packaging/hooks/99packguard.in).
+//
+// Packages ship this file as /usr/share/packguard/hooks/99packguard
+// and enable it with a symbolic link that the package itself manages:
+//
+//     /etc/apt/apt.conf.d/99packguard -> /usr/share/packguard/hooks/99packguard
+//
+// The link is created when the package is configured and removed when it is
+// removed or purged, so the hook never outlives the binary: a hook whose
+// binary is missing makes every APT run fail, including the one that would
+// reinstall PackGuard (APT skips a dangling link). Do not copy this file
+// into /etc/apt/apt.conf.d/. To keep PackGuard installed with the hook
+// disabled, replace the link with an empty file; upgrades leave it alone.
 //
 // APT runs every DPkg::Pre-Install-Pkgs command after downloading the
 // packages and before dpkg unpacks anything, as root, with the transaction on
@@ -21,7 +32,10 @@
 //                 the whole transaction: it is never treated as clean
 //
 // A non-zero exit status makes APT stop before dpkg runs ("E: Sub-process
-// /usr/bin/packguard returned an error code (N)"). Nothing is installed then.
+// /usr/bin/packguard returned an error code (N)"). Nothing is
+// installed then. An invalid PackGuard configuration also stops every APT
+// run, removals included: fix it (packguard verify-policy), or remove
+// PackGuard with `dpkg --remove packguard`, which runs no APT hook.
 //
 // Protocol version 3 gives PackGuard the installed version and architecture
 // of every package, which it needs to find the installed baseline. The

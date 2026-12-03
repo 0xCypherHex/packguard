@@ -35,6 +35,7 @@ Treat the following as security vulnerabilities:
 * rule-pack loading flaws: a malformed or unbounded rule that is accepted, a rule pack an unprivileged user can plant for root, or a regular expression whose cost is not bounded;
 * `packguard diff` flaws: a diff that exits 0 although either package was not fully analysed, a finding the candidate introduces that is classified as unchanged or resolved without a matching baseline finding, or supervisor code that reads artifact bytes instead of the workers' validated results;
 * hook flaws: `scan-hook` exiting 0 for a transaction in which a package was blocked, could not be located or could not be analysed; a package file that the package manager installs but the hook did not analyse; a baseline used for comparison that is not the trusted cached copy of the installed version; a confirmation prompt answered by anything other than the user typing on the terminal; worker output reaching the terminal unsanitised.
+* packaging flaws: a package that installs configuration an unprivileged user can modify, a hook that keeps running after the package is removed or that names a binary other than the installed one, maintainer scripts that follow attacker-controlled links or weaken file modes.
 
 Out of scope: findings that need an attacker who already has root, and misconfigurations the documentation explicitly warns against (for example `allow_nobody_fallback = true`).
 
@@ -52,6 +53,8 @@ Out of scope: findings that need an attacker who already has root, and misconfig
 10. **Diffs compare validated results only.** `packguard diff` runs the complete sandboxed analysis for both packages; a failure or a coverage gap in either fails the diff closed. The supervisor's diff engine reads only the two validated results (manifests, findings, coverage records, ELF summaries); workers may not report diff findings themselves.
 11. **Hooks decide from verdicts and fail closed.** `scan-hook` aborts the whole transaction at the first package that is blocked, cannot be located or cannot be analysed, and asks for confirmation only on the controlling terminal, in the foreground, after discarding type-ahead; without one, `prompt` is `block`. An upgrade is compared with a baseline only when it is the trusted, completely analysed cached copy of exactly the installed version; every other case is a full scan of the new package.
 12. **Worker output is contained.** A worker's stderr is a non-blocking pipe: the worker can never block on it and the supervisor never waits for it. At most 1 KiB of its head and 1 KiB of its tail are kept, reduced to printable ASCII and attached to the error of a failed worker. Production builds never let a worker write to the terminal.
+13. **Hooks never outlive the binary.** The Debian package enables the APT hook as a link to a package file and removes the link on `remove` and `purge` (APT skips a dangling link); the pacman hook is a package file. Administrator copies that still run PackGuard are renamed to names the package managers ignore when the package is removed. Every installed hook names the configured binary path, never a hard-coded one.
+14. **The configuration belongs to root.** The packages install `/etc/packguard` as `root:_packguard` (files 0640, `rules.d` 0750); as root PackGuard refuses configuration that is not owned by root or is group- or world-writable. An unprivileged user who cannot read the policy or rule packs gets an error (exit 1), never a silent fallback to other settings; only the optional allowlist is skipped with a warning, which can only reveal more findings.
 
 ### What a diff verdict means
 
@@ -59,6 +62,89 @@ The exit code and verdict of `packguard diff` answer "what does the new version 
 
 The package-manager hooks apply this rule themselves: they compare an upgrade only with the copy of the installed version that the package manager downloaded and verified into its root-owned cache, and only after checking that the file is root-owned and not writable by others and that its analysed metadata is exactly the installed package, version and architecture. A fresh install, a reinstall, a missing or doubtful baseline, or `--no-baseline` gets a full scan.
 
+## Threat model
+
+PackGuard decides, often as root and unattended, whether software may be installed. The threat model below is the one the v1.0.0 design and its tests are built against.
+
+### Assets
+
+* **The installation decision.** A package that could not be analysed completely, or that the policy blocks, must never be installed through a hooked transaction or reported clean (exit 0). This is the primary asset; fail-open is the most serious bug class.
+* **The host and the process running as root.** Analysing hostile content must not give that content any of root's power, nor the power of the invoking user.
+* **The integrity of the configuration** (policy, allowlist, rule packs): whoever controls it controls the decision.
+* **The integrity of the operator's view**: reports, terminal output and prompts must say what PackGuard actually found.
+
+### Adversaries
+
+| Adversary | Controls | Goal |
+|---|---|---|
+| Malicious or compromised package author, upstream, build service or repository | every byte of a `.deb`, `.pkg.tar.*`, PKGBUILD and its local sources: archive structure, member names and modes, maintainer scripts, ELF files, metadata | get a package installed without the finding that would have stopped it; compromise the auditor itself (memory corruption, resource exhaustion, escape from a worker) |
+| AUR / third-party maintainer | a PKGBUILD and files handed to `pacman -U` | the same, through build directories and local package files |
+| Local unprivileged user | their own files and processes, the terminal they type on, environment variables of processes they start | plant configuration, rule packs or a baseline that root then trusts; answer root's prompt; swap a file between analysis and installation |
+| Network attacker | traffic between the host and its mirrors | out of scope: APT and pacman verify signatures before the hook runs, and PackGuard never accesses the network |
+
+Root, and anyone who can write root-owned configuration or caches, is trusted: such an attacker can bypass any hook (for example `dpkg -i`, which runs no APT hook).
+
+### Trust boundaries
+
+```text
+ package bytes ──▶ ingestion worker ──▶ manifest + blobs ──▶ static-analysis worker ──▶ findings
+ (hostile)        (unprivileged, namespaces, Landlock,     (re-hashed, read-only)   (bounded batches)
+                   seccomp, rlimits, wall-clock deadline)
+                                │ IPC: bounded binary frames, validated by the supervisor │
+                                ▼                                                         ▼
+ configuration ─▶ supervisor (may be root; parses no artifact byte) ─▶ coverage gate ─▶ scorer ─▶ verdict
+ (root-owned)       ▲                ▲                     ▲
+                    │                │                     └── /dev/tty prompt (controlling terminal, foreground)
+                    │                └── baseline: root-owned cached copy of exactly the installed version
+                    └── transaction on stdin from APT / pacman (strictly parsed, never a terminal)
+```
+
+### Assumptions
+
+* The kernel enforces user namespaces, Landlock, seccomp and resource limits correctly; where it lacks them, the `strict` profile refuses to run and the other profiles say "sandbox degraded".
+* The `_packguard` account is dedicated to PackGuard: no human and no other service shares it.
+* `/etc/packguard`, the package caches and the pacman database are writable by root only (PackGuard checks the configuration and baselines itself, but cannot protect against root).
+* APT and pacman verify package signatures before running their hooks; PackGuard complements, and never replaces, that verification.
+
+### Attack surface and mitigations
+
+| Attack | Mitigation (invariants above) |
+|---|---|
+| Archive tricks: traversal, links, devices, shadowing, polyglots, disguised files, decompression bombs | findings or a fail-closed abort in the ingestion worker; member names never touch the filesystem (2, 7) |
+| Malicious install scripts, obfuscated or nested; parser differentials against bash | static deobfuscation and nested analysis; parse trees verified against the source; anything unverifiable trips the coverage gate (1) |
+| Malicious or weakly hardened ELF files, setuid bits, capabilities, persistence drops, takeover metadata | dedicated analyzers; findings bound to member digests (8) |
+| Exploiting a parser (libarchive, tree-sitter, libelf, PCRE2, the Perl lexer) | parsing only in unprivileged, namespaced, Landlocked, seccomp-filtered workers with rlimits and a deadline; supervisor validates all output (2, 3, 9) |
+| Making the auditor say "clean": crashes, hangs, oversized output, protocol tricks, unanalysable content | every such case exits 1 or 2; bounded output; coverage gate (1, 9) |
+| Terminal injection through package text or worker stderr | sanitiser on every untrusted string; bounded, ASCII-only stderr excerpts (5, 12) |
+| Weakening root's configuration or planting rule packs or baselines | ownership and permission checks before any worker starts; packaged root:_packguard modes; baselines only from root-owned, non-writable caches and only when they are exactly the installed version (4, 11, 14) |
+| Carrying a finding through an upgrade with a forged or stale baseline | full scan whenever the baseline is missing, untrusted, unanalysable or not exactly the installed version; see "What a diff verdict means" (10, 11) |
+| Answering root's prompt from another session, a pipe or type-ahead | controlling terminal in the foreground only, type-ahead discarded, timeout; no terminal means `block` (11) |
+| Leaving a hook that bricks the package manager | hook lifecycle tied to the package (13) |
+
+### Residual risks and non-goals
+
+* **Static analysis is not proof of safety.** PackGuard judges install-time content and well-defined properties of installed files. It does not execute packages, does not analyse what an ELF program does at run time, and cannot detect malicious behaviour that only a program's later execution reveals. A clean verdict means "no rule matched in content that was completely analysed".
+* **Time of check to time of use.** dpkg and pacman read a package file again after the hook. For files in the root-owned caches this is a race only root can win; a file a user hands to `pacman -U` from their own directory can be replaced by that user between the hook and the extraction.
+* **Hook coverage.** The hooks live in libapt-pkg (`DPkg::Pre-Install-Pkgs`) and libalpm, so every front end built on them is audited; a libalpm front end that installs a file PackGuard cannot locate in the cache is refused (exit 1). `dpkg -i` and manual extraction run no hook. This is a gate for the package managers, not a boundary against root.
+* **Degraded sandboxes.** On hosts that restrict unprivileged user namespaces (for example Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1`) or lack Landlock, `balanced` and `permissive` run with privilege drop, seccomp and rlimits only. Use `strict` where that is unacceptable, and treat "sandbox degraded" warnings as findings about the host.
+* **Denial of service is accepted.** A hostile or broken package, or a broken configuration, blocks the transaction (fail closed); updates stop until an operator acts. Recovery is documented in `packguard(1)`.
+* **Administrative exceptions.** Allowlist entries and administrator rule packs are trusted; a careless entry suppresses a real finding, though only for the exact bytes it pins.
+* **Kernel and compiler bugs** that break the sandbox primitives or the hardening are out of scope, as are side channels.
+
+### Deployment checklist
+
+1. Install from the distribution package, so the account, the modes and the hook lifecycle are set up; check `packguard --version` and `ls -l /etc/apt/apt.conf.d/99packguard` (Debian) or `/usr/share/libalpm/hooks/99-packguard.hook` (Arch).
+2. Keep `/etc/packguard` root-owned and validate every change with `packguard verify-policy`, `verify-allowlist` and `verify-rules` before the next transaction.
+3. Choose the profile deliberately: `balanced` for workstations, `strict` for servers, build hosts and CI; leave `allow_nobody_fallback = false`.
+4. Make sure the sandbox is complete: run `packguard scan` on any package and confirm that no "sandbox degraded" warning appears.
+5. Review allowlist entries like code: each one pins one rule to one digest with a reason.
+6. Keep unattended upgrades non-interactive: a `prompt` verdict then blocks, and the log shows why.
+
 ## Supported versions
 
-Until the first stable release, only the latest commit on the main branch receives security fixes.
+| Version | Security fixes |
+|---|---|
+| 1.0.x | yes |
+| earlier development snapshots (phases 1 to 5A) | no: upgrade to 1.0.x |
+
+Fixes are released as 1.0.x updates that keep the frozen 1.x interfaces (report schema 1.0, rule identifiers, exit and error codes, configuration format 1; see "Compatibility" in `README.md`).

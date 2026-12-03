@@ -15,13 +15,17 @@
 # must be owned by root and must not be group- or world-writable (use mode
 # 0644, 0640 or 0600), and /etc/packguard must not be world-writable. These
 # checks run before any sandboxed worker is started; a violation stops the
-# run with exit code 1.
+# run with exit code 1. The Debian, Arch and RPM packages install this file
+# and allowlist.toml as root:_packguard 0640 and rules.d as root:_packguard
+# 0750; unprivileged users then scan with --policy FILE (see packguard(1)).
 #
-# Related files:
+# Related files (packguard-policy(5), packguard-rules(5)):
 #   /etc/packguard/allowlist.toml   hash-pinned exceptions (packguard verify-allowlist)
 #   /etc/packguard/rules.d/*.toml   organisation script rules (packguard verify-rules)
-#   /etc/apt/apt.conf.d/99packguard              APT hook (packaging/hooks/)
-#   /usr/share/libalpm/hooks/99-packguard.hook   pacman hook (packaging/hooks/)
+#   /etc/apt/apt.conf.d/99packguard              APT hook: a link to
+#                                   /usr/share/packguard/hooks/99packguard that
+#                                   the Debian package manages
+#   /usr/share/libalpm/hooks/99-packguard.hook   pacman hook (Arch package)
 
 # Schema version of this file. Only 1 is currently defined.
 schema_version = 1

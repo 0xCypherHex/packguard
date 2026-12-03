@@ -22,7 +22,8 @@
 # sandboxed worker starts; an insecure file stops the run (exit code 1).
 # A user who cannot read this file (0640/0600) still scans, without these
 # exceptions (PackGuard prints a warning): fewer exceptions can only show
-# more findings.
+# more findings. The Debian, Arch and RPM packages install it as
+# root:_packguard 0640. See packguard-policy(5).
 #
 # Each [[allowlist]] entry suppresses ONE rule for ONE exact artifact. It
 # applies only when BOTH conditions hold:

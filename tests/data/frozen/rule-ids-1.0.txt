@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# PackGuard 1.0.0 rule identifiers (frozen). Allowlist entries, SARIF
+# dashboards and scripts refer to them, so within 1.x none of them may be
+# removed, renamed or reused for a different check. The unit test
+# "The v1.0 rule identifiers are frozen" compares this registry with
+# builtin_script_rule_ids(), builtin_analyzer_rule_ids(),
+# builtin_diff_rule_ids() and the compiled-in default rule pack, in order;
+# check_docs.cmake requires packguard-rules(5) to list every identifier.
+#
+# <group> <identifier>
+script AST-UNI-001
+script AST-OBF-001
+script AST-OBF-002
+script AST-OBF-003
+script AST-OBF-004
+script AST-NET-001
+script AST-PERSIST-007
+script PERL-EXEC-001
+script PERL-EXEC-002
+script PERL-NET-001
+script PERL-OBF-001
+analyzer CONT-ZIPSLIP-001
+analyzer CONT-SHADOW-001
+analyzer CONT-DEV-001
+analyzer CONT-POLYGLOT-001
+analyzer CONT-MAGIC-001
+analyzer CONT-BOMB-001
+analyzer ELF-HARD-001
+analyzer ELF-HARD-002
+analyzer ELF-HARD-003
+analyzer ELF-PACK-001
+analyzer ELF-MALFORM-001
+analyzer FS-PERM-001
+analyzer FS-PERM-002
+analyzer FS-PERM-003
+analyzer FS-PATH-001
+analyzer FS-CAP-001
+analyzer SUP-SRC-001
+analyzer SUP-META-001
+diff DIFF-ELF-001
+diff DIFF-PERSIST-001
+diff DIFF-SCRIPT-001
+diff DIFF-META-001
+diff DIFF-META-002
+default_pack AST-PERSIST-001
+default_pack AST-PERSIST-002
+default_pack AST-PERSIST-003
+default_pack AST-PERSIST-004
+default_pack AST-PERSIST-005
+default_pack AST-PERSIST-006
+default_pack AST-PERSIST-008
+default_pack AST-PERSIST-009
+default_pack AST-PERSIST-010
+default_pack AST-PERSIST-011
+default_pack AST-PERSIST-012
+default_pack AST-PERSIST-013
+default_pack AST-PERSIST-014
+default_pack AST-PERSIST-015
+default_pack AST-SEC-001
+default_pack AST-SEC-002
+default_pack AST-SEC-003
+default_pack AST-SEC-004
+default_pack AST-SEC-005
+default_pack AST-SEC-006
+default_pack AST-SEC-007
+default_pack AST-SEC-008
+default_pack AST-SEC-009
+default_pack AST-SEC-010
+default_pack AST-SEC-011
+default_pack AST-SEC-012
+default_pack AST-SEC-013
+default_pack AST-SEC-022
+default_pack AST-SEC-014
+default_pack AST-SEC-015
+default_pack AST-SEC-016
+default_pack AST-SEC-017
+default_pack AST-SEC-018
+default_pack AST-SEC-019
+default_pack AST-SEC-020
+default_pack AST-SEC-021
+default_pack AST-SEC-023
+default_pack AST-NET-002
+default_pack AST-NET-003
+default_pack AST-PKG-001

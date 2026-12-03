@@ -1,0 +1,62 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# postrm for packguard. The APT hook must never outlive the binary: an
+# apt.conf.d entry whose command is missing makes every APT run fail,
+# including the one that would reinstall PackGuard. So on remove (and when
+# an installation is aborted or the package disappears):
+#   * the link /etc/apt/apt.conf.d/99packguard -> the shipped template is
+#     removed;
+#   * an administrator's own file at that path that still runs
+#     `packguard scan-hook` is renamed to 99packguard.dpkg-bak, a name APT
+#     ignores, and a warning says so;
+#   * anything else (an empty file that disabled the hook) is left alone.
+# On purge the dpkg-statoverride entries are removed as well. The
+# _packguard account is kept, as Debian policy recommends.
+
+set -e
+
+APT_HOOK=/etc/apt/apt.conf.d/99packguard
+APT_HOOK_TEMPLATE=/usr/share/packguard/hooks/99packguard
+CONFDIR=/etc/packguard
+
+disable_apt_hook() {
+    if [ -L "$APT_HOOK" ]; then
+        if [ "$(readlink "$APT_HOOK")" = "$APT_HOOK_TEMPLATE" ]; then
+            rm -f "$APT_HOOK"
+        fi
+    elif [ -f "$APT_HOOK" ] && grep -q 'scan-hook' "$APT_HOOK"; then
+        mv -f "$APT_HOOK" "$APT_HOOK.dpkg-bak"
+        echo "packguard: renamed $APT_HOOK to $APT_HOOK.dpkg-bak: it runs packguard, which is being removed" >&2
+    fi
+}
+
+remove_statoverrides() {
+    for path in "$CONFDIR/policy.toml" "$CONFDIR/allowlist.toml" "$CONFDIR/rules.d"; do
+        if dpkg-statoverride --list "$path" >/dev/null 2>&1; then
+            dpkg-statoverride --remove "$path"
+        fi
+    done
+}
+
+case "$1" in
+    remove | abort-install | disappear)
+        disable_apt_hook
+        ;;
+    purge)
+        disable_apt_hook
+        remove_statoverrides
+        rmdir "$CONFDIR/rules.d" "$CONFDIR" 2>/dev/null || true
+        ;;
+    upgrade | failed-upgrade | abort-upgrade)
+        ;;
+    *)
+        echo "postrm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

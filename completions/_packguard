@@ -1,0 +1,97 @@
+#compdef packguard
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# zsh completion for packguard(1). Installed as
+# /usr/share/zsh/site-functions/_packguard (Debian:
+# /usr/share/zsh/vendor-completions/_packguard).
+
+_packguard() {
+  local curcontext="$curcontext" state line ret=1
+  typeset -A opt_args
+
+  local -a config_opts report_opts hook_opts package_files
+  config_opts=(
+    '--policy=[policy file]:policy file:_files -g "*.toml(-.)"'
+    '--profile=[override the policy profile]:profile:(permissive balanced strict)'
+    '--rules-dir=[directory of administrator TOML rule packs]:rule-pack directory:_files -/'
+    '--allowlist=[allowlist file of hash-pinned exceptions]:allowlist file:_files -g "*.toml(-.)"'
+  )
+  report_opts=(
+    '--format=[report format]:format:(terminal json sarif)'
+    '(-o --output)'{-o+,--output=}'[write the report to this file]:report file:_files'
+    "--non-interactive[never prompt; a 'prompt' verdict becomes 'block']"
+  )
+  hook_opts=(
+    '(--pacman)--apt[input follows APT'"'"'s DPkg::Pre-Install-Pkgs protocol]'
+    '(--apt)--pacman[input follows pacman'"'"'s NeedsTargets protocol]'
+    '--non-interactive[never ask on /dev/tty; prompt blocks the transaction]'
+    '--no-baseline[scan every package in full]'
+    '*--cache-dir=[package cache to search]:cache directory:_files -/'
+    '--dbpath=[pacman database directory]:database directory:_files -/'
+    '--only-third-party[skip packages known to come from the distribution]'
+  )
+  package_files='_files -g "*.deb(-.) *.pkg.tar(-.) *.pkg.tar.*(-.)"'
+
+  _arguments -C \
+    '(- : *)'{-h,--help}'[print help and exit]' \
+    '(- : *)--version[print the version and exit]' \
+    '1:command:->command' \
+    '*::argument:->argument' && ret=0
+
+  case $state in
+    command)
+      local -a commands
+      commands=(
+        'scan:audit a .deb or .pkg.tar.* package file'
+        'scan-pkgbuild:audit an Arch build directory or PKGBUILD'
+        'diff:audit what changed between two package versions'
+        'scan-hook:package-manager hook mode (reads the transaction from stdin)'
+        'verify-policy:validate a policy file'
+        'verify-allowlist:validate an allowlist file'
+        'verify-rules:validate the default and administrator rule packs'
+      )
+      _describe -t commands 'packguard command' commands && ret=0
+      ;;
+    argument)
+      curcontext="${curcontext%:*:*}:packguard-$words[1]:"
+      case $words[1] in
+        scan)
+          _arguments -s '(- *)'{-h,--help}'[print help and exit]' \
+            $config_opts $report_opts \
+            "1:package file:$package_files" && ret=0
+          ;;
+        scan-pkgbuild)
+          _arguments -s '(- *)'{-h,--help}'[print help and exit]' \
+            $config_opts $report_opts \
+            '1:build directory or PKGBUILD:_files' && ret=0
+          ;;
+        diff)
+          _arguments -s '(- *)'{-h,--help}'[print help and exit]' \
+            $config_opts $report_opts \
+            "1:trusted (old) package:$package_files" \
+            "2:candidate (new) package:$package_files" && ret=0
+          ;;
+        scan-hook)
+          _arguments -s '(- *)'{-h,--help}'[print help and exit]' \
+            $hook_opts $config_opts && ret=0
+          ;;
+        verify-policy)
+          _arguments '(- *)'{-h,--help}'[print help and exit]' \
+            '1:policy file:_files -g "*.toml(-.)"' && ret=0
+          ;;
+        verify-allowlist)
+          _arguments '(- *)'{-h,--help}'[print help and exit]' \
+            '1:allowlist file:_files -g "*.toml(-.)"' && ret=0
+          ;;
+        verify-rules)
+          _arguments '(- *)'{-h,--help}'[print help and exit]' \
+            '--rules-dir=[directory of TOML rule packs]:rule-pack directory:_files -/' && ret=0
+          ;;
+      esac
+      ;;
+  esac
+  return ret
+}
+
+_packguard "$@"

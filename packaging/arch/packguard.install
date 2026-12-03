@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# pacman install scriptlet for packguard. The account (sysusers.d) and the
+# configuration modes (tmpfiles.d) are applied by pacman's systemd hooks
+# after the transaction; the pacman hook itself is a package file, removed
+# with the package.
+
+_hook_override=/etc/pacman.d/hooks/99-packguard.hook
+
+post_install() {
+  cat <<'EOF'
+==> PackGuard now audits every package pacman installs or upgrades
+    (PreTransaction hook /usr/share/libalpm/hooks/99-packguard.hook).
+    Policy: /etc/packguard/policy.toml, see packguard-policy(5).
+    The configuration is readable by root and the _packguard group only;
+    unprivileged users scan with --policy FILE. To disable the hook, link
+    /etc/pacman.d/hooks/99-packguard.hook to /dev/null.
+EOF
+}
+
+post_upgrade() {
+  local status=0
+  if [ -e /etc/packguard/policy.toml ]; then
+    packguard verify-policy /etc/packguard/policy.toml >/dev/null || status=1
+  fi
+  if [ -e /etc/packguard/allowlist.toml ]; then
+    packguard verify-allowlist /etc/packguard/allowlist.toml >/dev/null || status=1
+  fi
+  packguard verify-rules >/dev/null || status=1
+  if [ "$status" -ne 0 ]; then
+    echo "==> WARNING: the configuration in /etc/packguard is invalid (see above);"
+    echo "    pacman refuses every installation and upgrade until it is repaired."
+  fi
+}
+
+post_remove() {
+  # An administrator's copy of the hook outlives the package; with the
+  # binary gone, AbortOnFail would make every later transaction fail. A
+  # link to /dev/null (the hook disabled) is harmless and stays.
+  if [ -f "$_hook_override" ] && [ ! "$_hook_override" -ef /dev/null ] &&
+    grep -q 'scan-hook' "$_hook_override"; then
+    mv -f "$_hook_override" "$_hook_override.pacsave"
+    echo "==> $_hook_override runs packguard, which was removed;"
+    echo "    renamed to $_hook_override.pacsave (pacman ignores it)."
+  fi
+}

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+Source: packguard
+Section: admin
+Priority: optional
+Maintainer: PackGuard Contributors <packguard@example.org>
+Rules-Requires-Root: no
+Build-Depends:
+ debhelper-compat (= 13),
+ cmake (>= 3.22),
+ ninja-build,
+ pkgconf,
+ libssl-dev (>= 3.0),
+ nlohmann-json3-dev (>= 3.10),
+ libtomlplusplus-dev (>= 3),
+ libcli11-dev (>= 2.0),
+ libarchive-dev (>= 3.6),
+ libseccomp-dev (>= 2.5),
+ linux-libc-dev,
+ libtree-sitter-dev (>= 0.20),
+ libpcre2-dev (>= 10.34),
+ libelf-dev (>= 0.176),
+ catch2 (>= 3) <!nocheck>,
+Standards-Version: 4.7.0
+
+Package: packguard
+Architecture: linux-any
+Depends:
+ adduser,
+ ${misc:Depends},
+ ${shlibs:Depends},
+Description: pre-installation package security auditor
+ PackGuard audits Debian packages, Arch Linux packages and PKGBUILDs for
+ security problems before they are installed: install-time shell and Perl
+ scripts (statically deobfuscated), ELF hardening, setuid bits, file
+ capabilities, archive tricks and package metadata, and what an upgrade
+ adds to the installed version. Untrusted content is parsed only by
+ unprivileged workers confined with namespaces, Landlock, seccomp and
+ resource limits; anything that cannot be analysed completely fails closed.
+ .
+ This package enables an APT hook (DPkg::Pre-Install-Pkgs) that audits
+ every package before dpkg unpacks it and refuses the transaction according
+ to the policy in /etc/packguard/policy.toml.

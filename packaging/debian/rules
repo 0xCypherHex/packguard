@@ -1,0 +1,46 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# Hardened, reproducible build of PackGuard for Debian 12/13.
+#
+# Compiler and linker flags come from dpkg-buildflags: -O2,
+# -fstack-protector-strong, -fstack-clash-protection, -fcf-protection,
+# -Wformat -Werror=format-security, -Wl,-z,relro,-z,now (hardening=+all),
+# -ffile-prefix-map and -Wdate-time (reproducible=+all; SOURCE_DATE_EPOCH
+# comes from debian/changelog). PackGuard's own hardening adds
+# -D_FORTIFY_SOURCE=3, -D_GLIBCXX_ASSERTIONS, PIE and noexecstack.
+# CMAKE_<LANG>_FLAGS_RELEASE is reduced to -DNDEBUG so that the optimisation
+# level is the one dpkg-buildflags chose (and DEB_BUILD_OPTIONS=noopt works).
+# -Werror is off, as for any distribution build: a new compiler warning must
+# not make the package fail to build.
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all reproducible=+all
+
+BUILDDIR := debian/build
+NOCHECK := $(filter nocheck,$(DEB_BUILD_OPTIONS) $(DEB_BUILD_PROFILES))
+PARALLEL := $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
+
+%:
+	dh $@ --buildsystem=cmake+ninja --builddirectory=$(BUILDDIR)
+
+override_dh_auto_configure:
+	dh_auto_configure -- \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_CXX_FLAGS_RELEASE=-DNDEBUG \
+		-DCMAKE_C_FLAGS_RELEASE=-DNDEBUG \
+		-DPACKGUARD_ENABLE_HARDENING=ON \
+		-DPACKGUARD_WARNINGS_AS_ERRORS=OFF \
+		-DPACKGUARD_TREE_SITTER_BASH=VENDORED \
+		-DPACKGUARD_INSTALL_DOCS=OFF \
+		-DPACKGUARD_INSTALL_PACMAN_HOOK=OFF \
+		-DPACKGUARD_ZSH_COMPLETION_DIR=share/zsh/vendor-completions \
+		-DPACKGUARD_BUILD_TESTS=$(if $(NOCHECK),OFF,ON)
+
+override_dh_auto_install:
+	dh_auto_install --destdir=debian/tmp
+
+override_dh_auto_test:
+ifeq (,$(NOCHECK))
+	cd $(BUILDDIR) && ctest --output-on-failure -j$(or $(PARALLEL),1)
+endif

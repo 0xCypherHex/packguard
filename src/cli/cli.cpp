@@ -49,6 +49,20 @@ constexpr std::string_view kExitCodeFooter =
     "  2   security fail-closed abort (malformed archive, decompression bomb,\n"
     "      worker crash, timeout, sandbox failure, analysis unavailable)";
 
+// Phase 5B: the configured default locations (see packguard(1), FILES).
+std::string files_footer() {
+  std::string out;
+  out += "Files (defaults; the options in parentheses select others):\n";
+  out += "  policy      " + std::string(kDefaultPolicyPath) +
+         " (--policy; built-in defaults when absent)\n";
+  out += "  allowlist   " + std::string(kDefaultAllowlistPath) + " (--allowlist; optional)\n";
+  out += "  rule packs  " + std::string(kDefaultRulesDir) + "/*.toml (--rules-dir; optional)\n";
+  out += "  data        " + std::string(kPackageDataDir) +
+         " (report schema, hook templates, default rule pack)\n\n";
+  out += "See packguard(1), packguard-policy(5) and packguard-rules(5).";
+  return out;
+}
+
 struct OutputOptions {
   std::string format{"terminal"};
   std::string output_path;
@@ -281,9 +295,16 @@ int run_scan(const PolicyOptions& popts, const OutputOptions& oopts, ScanFn&& sc
 int run(int argc, const char* const* argv) {
   CLI::App app{"PackGuard - pre-installation package security auditor for Debian and Arch Linux",
                std::string(kToolName)};
+#if defined(PACKGUARD_CLI11_HAS_FOOTER_FORMATTING)
+  // CLI11 >= 2.5 re-flows footers as paragraphs, collapsing the aligned
+  // columns below. Subcommands added later inherit this formatter.
+  auto formatter = std::make_shared<CLI::Formatter>();
+  formatter->enable_footer_formatting(false);
+  app.formatter(formatter);
+#endif
   app.set_version_flag("--version", std::string(kToolName) + " " + std::string(kVersion));
   app.require_subcommand(1, 1);
-  app.footer(std::string(kExitCodeFooter));
+  app.footer(std::string(kExitCodeFooter) + "\n\n" + files_footer());
 
   // scan
   std::string scan_path;

@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# PackGuard 1.0.0 error codes (frozen), in ErrorCode order: the "code" and
+# "category" of JSON error reports, the SARIF notification descriptor and
+# the "packguard: <code>: ..." prefix on stderr, with the exit status each
+# one produces. The unit test "The v1.0 error codes and exit codes are
+# frozen" compares this registry with the library.
+#
+# <code> <category> <exit status>
+cli_usage cli 1
+cli_invalid_argument cli 1
+cli_unsupported_artifact cli 1
+io_not_found io 1
+io_permission_denied io 1
+io_open_failed io 1
+io_read_failed io 1
+io_write_failed io 1
+io_not_regular_file io 1
+io_too_large io 1
+policy_parse_error policy 1
+policy_invalid_value policy 1
+policy_unknown_key policy 1
+policy_insecure_permissions policy 1
+sandbox_user_not_found sandbox 2
+sandbox_privdrop_failed sandbox 2
+sandbox_verification_failed sandbox 2
+sandbox_setup_failed sandbox 2
+sandbox_worker_crashed sandbox 2
+sandbox_interrupted sandbox 2
+container_malformed container 2
+container_unsupported container 2
+container_decompression_bomb container 2
+container_limit_exceeded container 2
+timeout_expired timeout 2
+internal_crypto internal 2
+internal_invariant internal 2
+internal_protocol internal 2
+internal_analyzer_unavailable internal 2

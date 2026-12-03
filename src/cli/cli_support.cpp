@@ -3,6 +3,8 @@
 
 #include "cli/cli_support.hpp"
 
+#include <unistd.h>
+
 #include <filesystem>
 #include <iostream>
 #include <optional>
@@ -38,6 +40,17 @@ void print_warning(std::string_view text) {
   std::cerr << "packguard: warning: " << reporting::sanitize_for_terminal(text, 2048) << '\n';
 }
 
+Error explain_unreadable_default(Error error, std::string_view option) {
+  if (error.code == ErrorCode::IoPermissionDenied && ::geteuid() != 0) {
+    error.message +=
+        " (the system configuration is readable only by root and the _packguard group; run as "
+        "root or pass ";
+    error.message += option;
+    error.message += ')';
+  }
+  return error;
+}
+
 Result<rules::Policy> resolve_policy(const PolicyOptions& opts) {
   std::optional<fs::path> explicit_path;
   if (!opts.policy_path.empty()) {
@@ -46,6 +59,9 @@ Result<rules::Policy> resolve_policy(const PolicyOptions& opts) {
   auto policy =
       rules::load_effective_policy(explicit_path, fs::path(std::string(kDefaultPolicyPath)));
   if (!policy) {
+    if (!explicit_path.has_value()) {
+      return fail(explain_unreadable_default(std::move(policy).error(), "--policy FILE"));
+    }
     return policy;
   }
   if (!opts.profile.empty()) {
@@ -88,6 +104,9 @@ Result<std::shared_ptr<const rules::RulePack>> resolve_rules(const PolicyOptions
   auto pack =
       rules::load_effective_rule_pack(explicit_dir, fs::path(std::string(kDefaultRulesDir)));
   if (!pack) {
+    if (!explicit_dir.has_value()) {
+      return fail(explain_unreadable_default(std::move(pack).error(), "--rules-dir DIR"));
+    }
     return fail(std::move(pack).error());
   }
   return std::make_shared<const rules::RulePack>(std::move(*pack));

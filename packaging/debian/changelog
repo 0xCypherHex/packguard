@@ -1,0 +1,7 @@
+packguard (1.0.0-1) unstable; urgency=medium
+
+  * Release 1.0.0: report schema 1.0 and rule identifiers frozen.
+  * Debian packaging: APT hook enabled as a link that postrm removes,
+    _packguard account, configuration narrowed to root:_packguard.
+
+ -- PackGuard Contributors <packguard@example.org>  Sun, 29 Nov 2026 12:00:00 +0000

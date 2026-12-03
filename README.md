@@ -7,7 +7,7 @@ PackGuard (`packguard`) audits packages for security problems **before they are 
 
 It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. When it is unsure, it fails closed: if an artifact could not be fully analysed, PackGuard never reports it as clean.
 
-## Status: Phase 5A complete (production APT and pacman hooks)
+## Status: v1.0.0
 
 | Component | State |
 |---|---|
@@ -15,7 +15,7 @@ It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. 
 | Core types: `Result<T, E>`, `Finding`, exit codes, streaming SHA-256 | ✅ Phase 1 |
 | Policy loader (TOML), profiles, limits, hash-pinned allowlist | ✅ Phase 1 |
 | Scoring and verdict engine; terminal, JSON (schema 1.0) and SARIF 2.1.0 reporters | ✅ Phase 1 |
-| CLI: `scan`, `scan-pkgbuild`, `diff`, `scan-hook`, `verify-policy` | ✅ Phase 1 |
+| CLI: `scan`, `scan-pkgbuild`, `diff`, `scan-hook`, `verify-policy` (`verify-rules` Phase 3, `verify-allowlist` Phase 5A) | ✅ Phase 1 |
 | Privilege-separated worker sandbox: fork supervisor, wall-clock timeout, binary IPC | ✅ Phase 2 |
 | Kernel isolation: privilege drop, user/net/IPC/UTS namespaces, Landlock, seccomp-BPF, rlimits | ✅ Phase 2 |
 | Magic-byte format detection and libarchive ingestion (`.deb`, `.pkg.tar.*`, PKGBUILD) | ✅ Phase 2 |
@@ -29,10 +29,63 @@ It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. 
 | `packguard diff <old> <new>`: two complete sandboxed analyses, finding delta (added/escalated/unchanged/resolved), attack-surface delta, ELF hardening regressions, package relations and version order; terminal, JSON and SARIF (`baselineState`) diff reports | ✅ Phase 4C |
 | Production hooks: verdict-driven `scan-hook --apt` (Pre-Install-Pkgs v1/v2/v3, upgrades compared with the trusted cached installed `.deb`) and `--pacman` (names resolved from `pacman -U`, the package cache and the local database), `/dev/tty` confirmation, `packaging/hooks/` templates | ✅ Phase 5A |
 | Administrator allowlist file (`/etc/packguard/allowlist.toml`, `--allowlist`, `verify-allowlist`); bounded, sanitised worker stderr in error messages | ✅ Phase 5A |
+| `GNUInstallDirs` install rules (configured hook templates, prefix-derived default paths), Debian, Arch Linux and RPM packaging with a hook lifecycle that never outlives the binary, manual pages `packguard(1)`, `packguard-policy(5)`, `packguard-rules(5)`, bash/zsh/fish completions | ✅ Phase 5B |
+| v1.0.0 freeze: report schema 1.0, 74 rule identifiers, error and exit codes, policy/allowlist/rule-pack format version 1 | ✅ Phase 5B |
 
 Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, every ELF binary, file modes, owners and capabilities, and package metadata, and the result is a full verdict (exit 0/10/20/30). `packguard diff` runs that complete analysis for both package versions and judges what the new version introduces (see "Package diff" below).
 
 **Coverage gate.** PackGuard never reports an artifact as clean without analysing it. Install-time content that this build cannot verify still goes through the complete sandboxed analysis and then fails closed with **exit code 2** (`internal_analyzer_unavailable`); the error lists exactly what was not analysed and summarises the findings. Today that is: script members that are not regular files (a symlinked `.INSTALL`), scripts for interpreters other than a Bourne shell or perl (`#!/usr/bin/python3`, zsh, an ELF), scripts that tree-sitter-bash cannot parse the way bash would (see "Parser differentials" below) or that exceed the analysis limits, Perl maintainer scripts the Perl analyzer cannot verify statically (see "Perl maintainer scripts" below: obfuscated, eval-packed, source-filtered or ambiguous code). A `diff` fails closed (exit 2) when either of its two packages has such content or any container, sandbox or protocol failure.
+
+## Installation
+
+### Distribution packages
+
+The packaging lives in `packaging/`; each package is built from this source tree and installs the same layout.
+
+| Distribution | Build | Install |
+|---|---|---|
+| Debian 12/13 (and Ubuntu) | `cp -r packaging/debian debian && dpkg-buildpackage -b --no-sign` | `sudo apt install ../packguard_1.0.0-1_amd64.deb` |
+| Arch Linux | `cd packaging/arch && makepkg -s` | `sudo pacman -U packguard-1.0.0-1-x86_64.pkg.tar.zst` |
+| Fedora, openSUSE Tumbleweed | `cp packguard-v1.0.0.tar.gz ~/rpmbuild/SOURCES/ && rpmbuild -ba packaging/rpm/packguard.spec` | `sudo dnf install packguard-1.0.0-1.*.rpm` (or `zypper install`) |
+
+Every package:
+
+* creates the `_packguard` system account the sandboxed workers run as (`sysusers.d`; the Debian package falls back to `adduser`, the RPM also creates it in `%pre`);
+* installs `/etc/packguard/policy.toml` and `/etc/packguard/allowlist.toml` as `root:_packguard` mode 0640 and `/etc/packguard/rules.d/` as `root:_packguard` mode 0750 (Debian: `dpkg-statoverride`; Arch: `tmpfiles.d`, applied once the account exists; RPM: `%attr`). These are configuration files: local changes survive upgrades;
+* enables the package-manager hook: on Debian the APT hook, on Arch the pacman hook (see "Package-manager hooks"). RPM-based systems use neither APT nor pacman; there PackGuard audits packages on demand (`scan`, `scan-pkgbuild`, `diff`), for example on a mirror or in CI;
+* builds with the distribution's flags (`-O2`, `-fstack-protector-strong`, `-fstack-clash-protection`, `-fcf-protection`, full RELRO; Debian adds `reproducible=+all`) plus PackGuard's own hardening (`-D_FORTIFY_SOURCE=3`, `-D_GLIBCXX_ASSERTIONS`, PIE, `noexecstack`), with the vendored tree-sitter Bash grammar the parser-differential checks are calibrated against, and with `-Werror` off as distributions require. The complete test suite runs during the package build (`DEB_BUILD_OPTIONS=nocheck`, `makepkg --nocheck`, `rpmbuild --without check` skip it).
+
+With the packaged modes an unprivileged user cannot read the system configuration: `packguard scan` exits 1 with a hint, and such a user passes `--policy FILE` (and `--rules-dir DIR`). Modes 0644/0755 are equally accepted by PackGuard; change them the distribution's way (`dpkg-statoverride --update --add root root 0644 /etc/packguard/policy.toml`, or a `/etc/tmpfiles.d/packguard.conf` overriding the packaged one).
+
+### From source
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build
+ctest --test-dir build --output-on-failure
+sudo cmake --install build
+sudo systemd-sysusers packaging/arch/sysusers.d/packguard.conf   # or: sudo adduser --system --group --no-create-home _packguard
+```
+
+A source install enables no hook. To enable the APT hook, link it (`sudo ln -s /usr/share/packguard/hooks/99packguard /etc/apt/apt.conf.d/99packguard`) and **remove that link before you remove the binary**; for pacman configure with `-DPACKGUARD_INSTALL_PACMAN_HOOK=ON`.
+
+Everything the binary reads by default follows the configured prefix, and `packguard --help` prints the result:
+
+| Installed file (`-DCMAKE_INSTALL_PREFIX=/usr`) | Purpose |
+|---|---|
+| `/usr/bin/packguard` | the program |
+| `/etc/packguard/policy.toml` | policy (`--policy`; built-in defaults when absent) |
+| `/etc/packguard/allowlist.toml` | hash-pinned exceptions (`--allowlist`) |
+| `/etc/packguard/rules.d/` | administrator script rule packs (`--rules-dir`) |
+| `/usr/share/packguard/rules/default/ast_rules.toml` | reference copy of the default rule pack (compiled in) |
+| `/usr/share/packguard/schema/report-1.0.schema.json` | JSON report schema |
+| `/usr/share/packguard/hooks/99packguard`, `99-packguard.hook` | APT and pacman hooks, configured with the installed binary path |
+| `/usr/share/libalpm/hooks/99-packguard.hook` | pacman hook (`-DPACKGUARD_INSTALL_PACMAN_HOOK=ON`, Arch package) |
+| `/usr/share/man/man1/packguard.1`, `man5/packguard-policy.5`, `man5/packguard-rules.5` | manual pages |
+| `/usr/share/bash-completion/completions/packguard`, `zsh/site-functions/_packguard`, `fish/vendor_completions.d/packguard.fish` | shell completions |
+| `/usr/share/doc/packguard/` | `README.md`, `SECURITY.md`, `COPYING` (`-DPACKGUARD_INSTALL_DOCS=ON`) |
+
+With the CMake default prefix `/usr/local` the configuration lives in `/usr/local/etc/packguard/` (GNUInstallDirs maps only the prefix `/usr` to `/etc`). The package caches (`/var/cache/apt/archives`, `/var/cache/pacman/pkg`) and the pacman database (`/var/lib/pacman`) belong to the package managers and never follow PackGuard's prefix. The prefix is compiled into the binary and written into the hooks and manual pages, so `cmake --install --prefix <other>` is refused: reconfigure instead. CMake installs the configuration as `root:root` 0644/0755 (it cannot know the `_packguard` group); CTest `install.destdir_layout` checks the whole installed manifest.
 
 ## Sandbox architecture
 
@@ -113,7 +166,7 @@ Worker B analyses every entry of `manifest.script_entries`: Debian `preinst`, `p
 
 ### Declarative rules
 
-The supervisor loads the default pack (`rules/default/ast_rules.toml`, compiled into the binary and installed to `share/packguard/rules/` for reference), then every `*.toml` file in `/etc/packguard/rules.d/` in byte order, or in the `--rules-dir DIR` given instead. It validates them strictly (unknown keys, wrong types, out-of-range weights, malformed or unbounded regexes, duplicate or built-in identifiers: exit 1) and sends the validated pack to Worker B over IPC; Worker B validates it again. Rule files obey the same ownership rules as the policy when PackGuard runs as root, and symlinked rule files are refused.
+The supervisor loads the default pack (`rules/default/ast_rules.toml`, compiled into the binary and installed to `share/packguard/rules/default/` for reference), then every `*.toml` file in `/etc/packguard/rules.d/` in byte order, or in the `--rules-dir DIR` given instead. It validates them strictly (unknown keys, wrong types, out-of-range weights, malformed or unbounded regexes, duplicate or built-in identifiers: exit 1) and sends the validated pack to Worker B over IPC; Worker B validates it again. Rule files obey the same ownership rules as the policy when PackGuard runs as root, and symlinked rule files are refused.
 
 The default pack has 40 rules: `AST-PERSIST-*` (ld.so preload and search path, cron, udev, PAM, package-manager hooks and keys, SSH keys, shell startup files, boot/login hooks, kernel modules, `LD_PRELOAD`), `AST-SEC-*` (sudoers, account databases, UID 0, privileged groups, passwords, sshd, firewalls, AppArmor/SELinux, security services, setuid/capabilities, log and history tampering, audit, sysctl, `/etc/hosts`, resolver), `AST-NET-002/003` and `AST-PKG-001` (PKGBUILD writes to the host). `packguard verify-rules` lists the effective pack.
 
@@ -226,6 +279,8 @@ Every analyzer has a fixed share of the worker's finding budget, checked at comp
 
 **Reports.** The terminal report shows both packages, the version change (`[upgrade]`, `[DOWNGRADE]`, …), the verdict and exit code for what the candidate introduces, the attack surface, and the findings grouped as introduced, pre-existing, resolved and suppressed. JSON diff reports (`completed_diff_report` in the schema) add a `delta` object to every finding (`kind`, baseline severity, digest and location) and a `diff` object (delta counts, metadata and relations, attack surface). SARIF results carry `baselineState` (`new`, `updated`, `unchanged`, `absent`); resolved findings point into a second `BASELINEROOT` and have `kind: "pass"`, and the run properties carry the same `diff` object.
 
+**What a diff verdict means.** The exit code and verdict of `packguard diff` answer "what does the new version add to the version I already trust?", not "is the new version safe?": a risk present in both versions is *unchanged* and does not count, so a baseline that was never reviewed, or an attacker who controls both versions, can carry a finding through a diff (the report still lists it). Use `packguard scan` for an absolute verdict, and only a baseline you trust; the hooks only ever use the package manager's own cached copy of the installed version (see `SECURITY.md`).
+
 ## Building
 
 Every dependency is an ordinary distribution package; nothing is downloaded at build time.
@@ -262,25 +317,29 @@ ctest --test-dir build-asan --output-on-failure
 | `PACKGUARD_BUILD_TESTS` | `ON` | Catch2 unit tests plus CLI exit-code tests |
 | `PACKGUARD_BUILD_FUZZERS` | `OFF` | libFuzzer harnesses in `fuzz/` (requires Clang) |
 | `PACKGUARD_WARNINGS_AS_ERRORS` | `ON` | `-Werror` |
-| `PACKGUARD_DEFAULT_POLICY_PATH` | `/etc/packguard/policy.toml` | Policy file read when `--policy` is not given |
-| `PACKGUARD_DEFAULT_RULES_DIR` | `/etc/packguard/rules.d` | Rule-pack directory read when `--rules-dir` is not given |
+| `PACKGUARD_DEFAULT_POLICY_PATH` | empty: `<SYSCONFDIR>/packguard/policy.toml` | Policy file read when `--policy` is not given |
+| `PACKGUARD_DEFAULT_ALLOWLIST_PATH` | empty: `<SYSCONFDIR>/packguard/allowlist.toml` | Allowlist file read when `--allowlist` is not given |
+| `PACKGUARD_DEFAULT_RULES_DIR` | empty: `<SYSCONFDIR>/packguard/rules.d` | Rule-pack directory read when `--rules-dir` is not given |
+| `PACKGUARD_DEFAULT_APT_CACHE_DIR`, `PACKGUARD_DEFAULT_PACMAN_CACHE_DIR`, `PACKGUARD_DEFAULT_PACMAN_DBPATH` | `/var/cache/apt/archives`, `/var/cache/pacman/pkg`, `/var/lib/pacman` | `scan-hook` defaults (the package managers' directories) |
+| `PACKGUARD_INSTALL_PACMAN_HOOK` | `OFF` | Also install `<DATADIR>/libalpm/hooks/99-packguard.hook` |
+| `PACKGUARD_INSTALL_MANPAGES`, `PACKGUARD_INSTALL_COMPLETIONS`, `PACKGUARD_INSTALL_DOCS` | `ON` | Install the manual pages, the shell completions, `README.md`/`SECURITY.md`/`COPYING` |
+| `PACKGUARD_BASH_COMPLETION_DIR`, `PACKGUARD_ZSH_COMPLETION_DIR`, `PACKGUARD_FISH_COMPLETION_DIR` | `share/bash-completion/completions`, `share/zsh/site-functions`, `share/fish/vendor_completions.d` | Completion directories (Debian's zsh uses `share/zsh/vendor-completions`) |
 | `PACKGUARD_TREE_SITTER_BASH` | `AUTO` | `SYSTEM` (a system `libtree-sitter-bash`, required), `VENDORED` (build `third_party/tree-sitter-bash`, MIT, v0.23.3), or `AUTO` (system if found, else vendored) |
 
-Release builds default to `-O2` (the level `_FORTIFY_SOURCE=3` is designed for); flags passed explicitly with `-DCMAKE_CXX_FLAGS_RELEASE=…` are respected. tree-sitter runtimes from 0.20 (Debian 12) to 0.27 are supported; the vendored grammar (ABI 14) is compiled as a separate C target with third-party warnings silenced, so first-party code stays `-Werror`. CTest `cli.vendored_grammar_integrity` checks that the vendored sources are byte-identical to upstream.
+The default paths are derived from `GNUInstallDirs` when left empty, must be absolute and plain (`[A-Za-z0-9._+/-]`, no `..`), and a warning is printed when an overridden one is not where `cmake --install` puts the file. Release builds default to `-O2` (the level `_FORTIFY_SOURCE=3` is designed for); flags passed explicitly with `-DCMAKE_CXX_FLAGS_RELEASE=…` are respected. tree-sitter runtimes from 0.20 (Debian 12) to 0.27 are supported; the vendored grammar (ABI 14) is compiled as a separate C target with third-party warnings silenced, so first-party code stays `-Werror`. CTest `cli.vendored_grammar_integrity` checks that the vendored sources are byte-identical to upstream.
 
-When PackGuard runs as root it hands the analysis to the dedicated worker account. Create it before you install or run the test suite as root:
+When PackGuard runs as root it hands the analysis to the dedicated worker account, which the packages create. For a source build, create it before you run the test suite as root:
 
 ```sh
-sudo adduser --system --group --no-create-home _packguard      # Debian
-echo 'u _packguard - "PackGuard worker" -' | sudo tee /usr/lib/sysusers.d/packguard.conf \
-    && sudo systemd-sysusers                                      # Arch
+sudo adduser --system --group --no-create-home _packguard                # Debian
+sudo systemd-sysusers packaging/arch/sysusers.d/packguard.conf            # systemd
 ```
 
 The corpus tests use `tests/data/policy_sandbox.toml` (nobody fallback), so they also pass without the account. The Phase 1 CLI tests use the default policy, so they fail closed with `sandbox_user_not_found` if root lacks the account. Sanitizer builds cannot enforce `RLIMIT_AS`, and their seccomp filter allows the few calls the ASan/UBSan runtimes need. Use release builds in production.
 
 Every first-party target compiles with `-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wformat=2 -Wold-style-cast -Werror` (plus a few more warnings).
 
-Distribution packages should configure with `-DCMAKE_INSTALL_PREFIX=/usr`. That installs the binary to `/usr/bin/packguard` and the default policy to `/etc/packguard/policy.toml`.
+Distribution packages configure with `-DCMAKE_INSTALL_PREFIX=/usr` (see "Installation" and `packaging/`). The release checks in `tests/install/` need no extra dependency; when the tools are installed they also lint the manual pages (`mandoc`, `groff`), drive the completions in `bash` (with and without `bash-completion`), `zsh` and `fish`, and parse the packaging (`sh`/`dash`, `shellcheck`, `make`, `dpkg-parsechangelog`, `rpmspec`, `apt-config`); otherwise those parts are skipped.
 
 ### Fuzzing
 
@@ -322,7 +381,9 @@ packguard verify-allowlist <file>
 packguard verify-rules           [--rules-dir DIR]
 ```
 
-`scan`, `scan-pkgbuild` and `diff` also take `--allowlist FILE` (default: `/etc/packguard/allowlist.toml` when it exists).
+`scan`, `scan-pkgbuild` and `diff` also take `--allowlist FILE` (default: `/etc/packguard/allowlist.toml` when it exists). `man packguard` is the complete reference: `packguard-policy(5)` describes the policy and allowlist files, `packguard-rules(5)` the rule packs, every rule identifier and the JSON and SARIF reports. bash, zsh and fish complete subcommands, options, profiles, formats and package files.
+
+Error messages have the form `packguard: <code>: <message>` (the codes are listed in `packguard(1)`). When a worker wrote to its standard error, its error ends with a diagnostic excerpt ` [<role> stderr (N bytes): ...]` (role `ingestion worker` or `static-analysis worker`, at most the first and last KiB as printable ASCII); it never changes the exit code.
 
 ### Exit codes
 
@@ -345,12 +406,13 @@ Hooks act on the verdict (`allow`, `warn`, `prompt`, `block`), not on the exit c
 
 ## Package-manager hooks
 
-Install the templates from `packaging/hooks/` (Phase 5B packages them):
+### Lifecycle
 
-```sh
-install -m 0644 packaging/hooks/99packguard        /etc/apt/apt.conf.d/99packguard
-install -m 0644 packaging/hooks/99-packguard.hook  /usr/share/libalpm/hooks/99-packguard.hook
-```
+* **APT (Debian package).** The hook is shipped as `/usr/share/packguard/hooks/99packguard` and enabled by a symbolic link `/etc/apt/apt.conf.d/99packguard` that `postinst` creates and `postrm` removes on `remove` and `purge`. The hook therefore cannot outlive the binary: an `apt.conf.d` entry whose command is missing would make every APT run fail, including the one that reinstalls PackGuard, and APT silently skips a dangling link. An administrator's own file at that path that still runs `packguard scan-hook` is renamed to `99packguard.dpkg-bak` (ignored by APT) on removal. To keep PackGuard installed but the hook off, replace the link with an empty file: upgrades leave an existing file alone.
+* **pacman (Arch package).** `/usr/share/libalpm/hooks/99-packguard.hook` is a package file, removed with the package; `pacman -R packguard` does not trigger it. To disable it, link `/etc/pacman.d/hooks/99-packguard.hook` to `/dev/null`. A copy of the hook in `/etc/pacman.d/hooks/` overrides the packaged one and is not owned by the package: on removal the install scriptlet renames such a copy to `.pacsave` when it still runs `packguard`.
+* **A broken configuration** makes the hook exit 1, which stops every APT transaction, removals included, and every pacman installation or upgrade. The packages check the configuration after an upgrade and warn. To recover, repair it (`packguard verify-policy`, `verify-allowlist`, `verify-rules`), or remove PackGuard with `dpkg --remove packguard` (no APT hook runs) or `pacman -R packguard`.
+
+### What the hook does
 
 APT runs `packguard scan-hook --apt` after downloading and before dpkg unpacks anything; pacman runs `packguard scan-hook --pacman` as a `PreTransaction` hook with `NeedsTargets` and `AbortOnFail`. Both run it as root. PackGuard then:
 
@@ -370,7 +432,7 @@ Each package gets a one-line result (`ALLOW`, `WARN`, `PROMPT`, `BLOCK`, `ERROR`
 
 ```toml
 [[allowlist]]
-rule_id      = "PG-SCRIPT-001"
+rule_id      = "ELF-HARD-001"
 sha256       = "<64 hex chars: SHA-256 of the exact artifact>"
 package_name = "vendor-agent"          # optional, narrows the entry further
 reason       = "Reviewed by secops (TICKET-1234)."
@@ -389,6 +451,17 @@ sha256       = "<SHA-256 of the postinst itself, as printed in the report>"
 package_name = "vendor-agent"
 reason       = "postinst restarts the vendor's own firewall helper (TICKET-5678)."
 ```
+
+## Compatibility (v1.x)
+
+PackGuard 1.0.0 freezes the interfaces that allowlists, dashboards, scripts and package managers depend on. Within 1.x:
+
+* **Report schema 1.0** (`schema/report-1.0.schema.json`, both the scan and the diff documents) does not change: every JSON report of a 1.x release validates against it, and `schema_version` stays `"1.0"`. A format change would come with a new schema version and file. SARIF output stays SARIF 2.1.0.
+* **Rule identifiers**: the 11 script detectors, 18 analyzer rules, 5 diff rules and 40 default-pack rules listed in `packguard-rules(5)` are never removed, renamed or reused for a different check, and administrator rules may not use them.
+* **Exit codes** (`0`, `1`, `2`, `10`, `20`, `30`, and the `scan-hook` decision codes) and the **error codes** of JSON error reports keep their meaning.
+* **Configuration formats**: policy, allowlist and rule-pack `schema_version = 1` files valid for 1.0.0 stay valid with the same meaning.
+
+`tests/data/frozen/` holds the registries (schema digest, identifiers, error codes) that the unit tests compare with the build, so a change can only happen as a deliberate, reviewed edit.
 
 ## Report formats
 
@@ -417,11 +490,21 @@ include/packguard/orchestrator/  Scan pipeline, hook input parsing, package cach
 src/                             Implementations, CLI (src/cli), main
 config/policy.toml               Documented default policy
 config/allowlist.toml            Documented (empty) administrator allowlist
-packaging/hooks/                 APT (99packguard) and pacman (99-packguard.hook) hook templates
+packaging/hooks/                 APT and pacman hook templates (*.in, configure_file()) and their
+                                 renderings for the prefix /usr
+packaging/debian/                Debian packaging (copy to debian/ and run dpkg-buildpackage)
+packaging/arch/                  PKGBUILD, install scriptlet, sysusers.d and tmpfiles.d files
+packaging/rpm/                   RPM spec (Fedora, openSUSE) and sysusers.d file
+man/                             packguard(1), packguard-policy(5), packguard-rules(5)
+completions/                     bash, zsh and fish completions
+cmake/PackGuardInstall.cmake     Install rules (GNUInstallDirs layout)
 rules/default/ast_rules.toml     Default script rule pack (embedded at build time)
 third_party/tree-sitter-bash/    Vendored grammar fallback (MIT, byte-identical upstream v0.23.3)
 schema/                          JSON report schema
 tests/unit, tests/cli            Catch2 unit tests and exact-exit-code CLI tests
+tests/install                    Release checks: DESTDIR layout, manual pages, documentation
+                                 coverage, completions, packaging, hook templates
+tests/data/frozen                v1.0 registries: schema digest, rule identifiers, error codes
 tests/integration                Real sandboxed workers, backend over the corpus, pipeline
 tests/corpus                     Reproducible synthetic adversarial corpus (libarchive writer)
 tests/tools/script_probe.cpp     Unsandboxed developer tools for false-positive sweeps (not installed)

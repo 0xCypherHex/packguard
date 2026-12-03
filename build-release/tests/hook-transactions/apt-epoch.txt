@@ -1,0 +1,5 @@
+VERSION 3
+APT::Architecture=amd64
+DPkg::Tools::Options::/usr/bin/packguard::Version=3
+
+packguard-epoch 1:1.0-1 amd64 none < 1:2.0-1 amd64 none /home/Cypher/Documentos/packguard/build-release/tests/corpus-fixtures/hook/candidates/packguard-epoch_1%3a2.0-1_amd64.deb

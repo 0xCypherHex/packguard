@@ -1,0 +1,5 @@
+43:unit.As root, hook configuration with unsafe permissions stops the run first
+114:unit.Explicitly permitted fallback drops to nobody irreversibly
+173:unit.Missing worker user fails closed by default
+219:unit.Refuses to 'drop' to a root identity
+388:integration.Without unprivileged user namespaces strict fails closed and balanced warns

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# SHA-256 of schema/report-1.0.schema.json as released in PackGuard 1.0.0.
+# Schema 1.0 is frozen: every 1.x report validates against exactly this
+# file. A format change needs a new schema version and file, never an edit
+# of this one (unit test "The report schema 1.0 is frozen").
+57fac44138921754932d8abb43835458bc9ee272d8f1f81d2b9c059b46cf922d
