@@ -128,7 +128,8 @@ Root, and anyone who can write root-owned configuration or caches, is trusted: s
 * **Hook coverage.** The hooks live in libapt-pkg (`DPkg::Pre-Install-Pkgs`) and libalpm, so every front end built on them is audited; a libalpm front end that installs a file PackGuard cannot locate in the cache is refused (exit 1). `dpkg -i` and manual extraction run no hook. This is a gate for the package managers, not a boundary against root.
 * **Degraded sandboxes.** On hosts that restrict unprivileged user namespaces (for example Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1`) or lack Landlock, `balanced` and `permissive` run with privilege drop, seccomp and rlimits only. Use `strict` where that is unacceptable, and treat "sandbox degraded" warnings as findings about the host.
 * **Denial of service is accepted.** A hostile or broken package, or a broken configuration, blocks the transaction (fail closed); updates stop until an operator acts. Recovery is documented in `packguard(1)`.
-* **Administrative exceptions.** Allowlist entries and administrator rule packs are trusted; a careless entry suppresses a real finding, though only for the exact bytes it pins.
+* **Administrative exceptions.** Allowlist entries and administrator rule packs are trusted; a careless entry suppresses a real finding, though only for the exact bytes it pins. An entry is pinned by `rule_id`, `sha256` and (always set it) `package_name`. There is no way to approve a package by name, because the name is metadata whoever builds the package chooses. Rule packs in `rules.d` can only add detections; they cannot relax or suppress a default or built-in rule.
+* **Scoring of repeated findings (1.0.1).** Within one rule, the k-th counted finding contributes 0.5^(k−1) of its points, so many findings of the same rule raise the score less than distinct rules do. Severities are not affected: one HIGH finding still means `prompt` (`block` unattended), and one CRITICAL still means `block`.
 * **Kernel and compiler bugs** that break the sandbox primitives or the hardening are out of scope, as are side channels.
 
 ### Deployment checklist
@@ -137,14 +138,16 @@ Root, and anyone who can write root-owned configuration or caches, is trusted: s
 2. Keep `/etc/packguard` root-owned and validate every change with `packguard verify-policy`, `verify-allowlist` and `verify-rules` before the next transaction.
 3. Choose the profile deliberately: `balanced` for workstations, `strict` for servers, build hosts and CI; leave `allow_nobody_fallback = false`.
 4. Make sure the sandbox is complete: run `packguard scan` on any package and confirm that no "sandbox degraded" warning appears.
-5. Review allowlist entries like code: each one pins one rule to one digest with a reason.
-6. Keep unattended upgrades non-interactive: a `prompt` verdict then blocks, and the log shows why.
+5. Review allowlist entries like code: each one pins one rule to one digest and one package name with a reason, never a package name alone (`docs/allowlist.md`). Regenerate the digests of entries that pre-approve setuid programs for fresh installs after **every** security update or rebuild of those packages; until then the findings return and unattended fresh installs block (fail closed). Upgrades through the hooks do not need such entries as long as the package manager keeps the installed version's package file (APT: `Binary::apt::APT::Keep-Downloaded-Packages "true";`, no periodic `autoclean`; pacman's cache keeps installed versions): findings present in both versions are unchanged and do not block.
+6. Deploy site rule packs from the shipped examples (`/usr/share/doc/packguard/examples/rules.d/`, see `docs/site-rule-packs.md`) only after `packguard verify-rules`. When upgrading from 1.0.0, replace a deployed `51-site-statoverride-setuid.toml` with the 1.0.1 example, which no longer duplicates AST-SEC-013/AST-SEC-022. Also remove the 1.0.0 allowlist bridge entries for procps, systemd, dbus-broker and nftables, which 1.0.1 makes obsolete. Keep base-passwd; keep apache2 only if it must exit 0 rather than warn (`docs/upgrading-to-1.0.1.md`).
+7. Keep unattended upgrades non-interactive: a `prompt` verdict then blocks, and the log shows why.
 
 ## Supported versions
 
 | Version | Security fixes |
 |---|---|
-| 1.0.x | yes |
-| earlier development snapshots (phases 1 to 5A) | no: upgrade to 1.0.x |
+| 1.0.1 (latest 1.0.x) | yes |
+| 1.0.0 | no: upgrade to 1.0.1, a drop-in replacement with the same interfaces (`docs/upgrading-to-1.0.1.md`) |
+| earlier development snapshots (phases 1 to 5A) | no: upgrade to 1.0.1 |
 
-Fixes are released as 1.0.x updates that keep the frozen 1.x interfaces (report schema 1.0, rule identifiers, exit and error codes, configuration format 1; see "Compatibility" in `README.md`).
+Fixes are released as 1.0.x updates that keep the frozen 1.x interfaces (report schema 1.0, rule identifiers, exit and error codes, configuration format 1; see "Compatibility" in `README.md`). Only the latest 1.0.x release receives fixes. 1.0.1 changed detection and scoring without changing an interface; `CHANGELOG.md` lists what changed.

@@ -40,6 +40,10 @@ override_dh_auto_configure:
 override_dh_auto_install:
 	dh_auto_install --destdir=debian/tmp
 
+# The upstream release notes become /usr/share/doc/packguard/changelog.gz.
+override_dh_installchangelogs:
+	dh_installchangelogs CHANGELOG.md
+
 override_dh_auto_test:
 ifeq (,$(NOCHECK))
 	cd $(BUILDDIR) && ctest --output-on-failure -j$(or $(PARALLEL),1)

@@ -5,7 +5,10 @@
 # every available formatter:
 #   mandoc -T lint -W style        no message at all, style level included;
 #   groff -man -t -ww -z           no warning (all warning categories), with
-#                                  the man macros' CHECKSTYLE diagnostics on.
+#                                  the man macros' CHECKSTYLE diagnostics on;
+#   1.0.1: typeset on both paper sizes and on a terminal, with no message:
+#   groff -man -t -ww -Tps -dpaper=a4|letter, groff -man -t -ww -Tutf8,
+#   mandoc -T ps -O paper=a4|letter -W warning.
 # Both the source pages and the pages rendered for the configured prefix are
 # passed, so the path rewriting cannot break the markup.
 #
@@ -53,6 +56,16 @@ foreach(page ${PAGES})
     if(NOT rc EQUAL 0 OR NOT "${out}${err}" STREQUAL "")
       list(APPEND failures "mandoc ${page} (exit ${rc}):\n${out}${err}")
     endif()
+    foreach(paper a4 letter)
+      execute_process(
+        COMMAND "${MANDOC_PROGRAM}" -T ps -O "paper=${paper}" -W warning "${page}"
+        RESULT_VARIABLE rc
+        OUTPUT_QUIET
+        ERROR_VARIABLE err)
+      if(NOT rc EQUAL 0 OR NOT "${err}" STREQUAL "")
+        list(APPEND failures "mandoc -T ps -O paper=${paper} ${page} (exit ${rc}):\n${err}")
+      endif()
+    endforeach()
     list(APPEND checked mandoc)
   endif()
   if(GROFF_PROGRAM)
@@ -64,6 +77,16 @@ foreach(page ${PAGES})
     if(NOT rc EQUAL 0 OR NOT "${out}${err}" STREQUAL "")
       list(APPEND failures "groff ${page} (exit ${rc}):\n${out}${err}")
     endif()
+    foreach(device "-Tps;-dpaper=a4;-P-pa4" "-Tps;-dpaper=letter;-P-pletter" "-Tutf8")
+      execute_process(
+        COMMAND "${GROFF_PROGRAM}" -man -t -ww ${device} "${page}"
+        RESULT_VARIABLE rc
+        OUTPUT_QUIET
+        ERROR_VARIABLE err)
+      if(NOT rc EQUAL 0 OR NOT "${err}" STREQUAL "")
+        list(APPEND failures "groff ${device} ${page} (exit ${rc}):\n${err}")
+      endif()
+    endforeach()
     list(APPEND checked groff)
   endif()
 endforeach()

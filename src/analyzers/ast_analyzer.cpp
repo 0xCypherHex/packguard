@@ -4,11 +4,17 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <map>
+#include <optional>
 #include <set>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include <packguard/analyzers/ast_analyzer.hpp>
 #include <packguard/analyzers/perl_analyzer.hpp>
@@ -493,6 +499,202 @@ bool encoded_alphabet(std::string_view s) noexcept {
     return false;
   }
   return slashes <= std::max<std::size_t>(2, s.size() / 24);
+}
+
+// --- 1.0.1 (C1): wrapped encoded blocks ------------------------------------------------
+//
+// Encoders wrap their output at a fixed width: 76 columns (MIME, GNU base64
+// and base32), 64 (PEM, OpenSSL) or 60. Consecutive lines of exactly that
+// width, holding nothing but the encoding's alphabet, followed by one
+// shorter (or '='-padded) final line, are a single encoded object: a
+// here-document that embeds a compressed tarball is one blob, not one blob
+// per line. Any other layout (another width, mixed widths, punctuation) is
+// not joined and keeps being examined token by token, so this can only
+// merge findings, never hide one.
+
+constexpr std::array<std::size_t, 3> kEncodedWrapWidths = {60, 64, 76};
+// base64 pads with at most two '=', base32 with at most six.
+constexpr std::size_t kMaxEncodedPadding = 6;
+
+bool encoded_char(char c) noexcept {
+  return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '+' || c == '/' || c == '-' ||
+         c == '_';
+}
+
+std::string_view trim_blanks(std::string_view s) noexcept {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+struct EncodedLine {
+  bool encoded{false};  // alphabet characters, then optional '=' padding
+  bool padded{false};
+};
+
+EncodedLine classify_encoded_line(std::string_view line) noexcept {
+  std::size_t i = 0;
+  while (i < line.size() && encoded_char(line[i])) {
+    ++i;
+  }
+  if (i == 0) {
+    return {};
+  }
+  const std::size_t body = i;
+  while (i < line.size() && line[i] == '=') {
+    ++i;
+  }
+  if (i != line.size() || i - body > kMaxEncodedPadding) {
+    return {};
+  }
+  return {true, i != body};
+}
+
+// Half-open range [first, last) of the lines of one wrapped block.
+struct LineRange {
+  std::size_t first{0};
+  std::size_t last{0};
+};
+
+// Finds the wrapped blocks among `lines` (already trimmed of surrounding
+// blanks). A block has at least two lines: one or more full lines of a
+// standard wrap width without padding, then optionally one final line no
+// longer than that width (which may carry the padding).
+std::vector<LineRange> wrapped_blocks(const std::vector<std::string_view>& lines) {
+  std::vector<LineRange> out;
+  std::size_t i = 0;
+  while (i < lines.size()) {
+    const std::size_t width = lines[i].size();
+    const EncodedLine head = classify_encoded_line(lines[i]);
+    if (!head.encoded || head.padded ||
+        std::find(kEncodedWrapWidths.begin(), kEncodedWrapWidths.end(), width) ==
+            kEncodedWrapWidths.end()) {
+      ++i;
+      continue;
+    }
+    std::size_t j = i + 1;
+    while (j < lines.size()) {
+      const EncodedLine next = classify_encoded_line(lines[j]);
+      if (!next.encoded || lines[j].size() > width) {
+        break;
+      }
+      ++j;
+      if (lines[j - 1].size() < width || next.padded) {
+        break;  // the final, shorter or padded line ends the block
+      }
+    }
+    if (j - i >= 2) {
+      out.push_back({i, j});
+      i = j;
+    } else {
+      ++i;
+    }
+  }
+  return out;
+}
+
+// Decodes up to out.size() bytes from the start of base64 (standard or
+// URL-safe alphabet) text; stops at padding or at the first character
+// outside the alphabet. Returns the number of bytes decoded.
+std::size_t decode_base64_prefix(std::string_view text, std::span<std::uint8_t> out) noexcept {
+  std::uint32_t acc = 0;
+  unsigned bits = 0;
+  std::size_t n = 0;
+  for (const char c : text) {
+    std::uint32_t v = 0;
+    if (c >= 'A' && c <= 'Z') {
+      v = static_cast<std::uint32_t>(c - 'A');
+    } else if (c >= 'a' && c <= 'z') {
+      v = static_cast<std::uint32_t>(c - 'a') + 26U;
+    } else if (c >= '0' && c <= '9') {
+      v = static_cast<std::uint32_t>(c - '0') + 52U;
+    } else if (c == '+' || c == '-') {
+      v = 62;
+    } else if (c == '/' || c == '_') {
+      v = 63;
+    } else {
+      break;
+    }
+    acc = ((acc << 6U) | v) & 0xFFFFFFU;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[n++] = static_cast<std::uint8_t>((acc >> bits) & 0xFFU);
+      if (n == out.size()) {
+        break;
+      }
+    }
+  }
+  return n;
+}
+
+// The same for base32 (RFC 4648 alphabet A-Z, 2-7).
+std::size_t decode_base32_prefix(std::string_view text, std::span<std::uint8_t> out) noexcept {
+  std::uint32_t acc = 0;
+  unsigned bits = 0;
+  std::size_t n = 0;
+  for (const char c : text) {
+    std::uint32_t v = 0;
+    if (c >= 'A' && c <= 'Z') {
+      v = static_cast<std::uint32_t>(c - 'A');
+    } else if (c >= '2' && c <= '7') {
+      v = static_cast<std::uint32_t>(c - '2') + 26U;
+    } else {
+      break;
+    }
+    acc = ((acc << 5U) | v) & 0xFFFFU;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out[n++] = static_cast<std::uint8_t>((acc >> bits) & 0xFFU);
+      if (n == out.size()) {
+        break;
+      }
+    }
+  }
+  return n;
+}
+
+std::optional<std::string_view> compression_magic(std::span<const std::uint8_t> b) noexcept {
+  const auto starts = [&](std::initializer_list<std::uint8_t> magic) {
+    return b.size() >= magic.size() && std::equal(magic.begin(), magic.end(), b.begin());
+  };
+  if (starts({0x1F, 0x8B})) {
+    return "gzip";
+  }
+  if (starts({0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00})) {
+    return "xz";
+  }
+  if (starts({0x28, 0xB5, 0x2F, 0xFD})) {
+    return "zstd";
+  }
+  if (starts({0x42, 0x5A, 0x68}) && b.size() >= 4 && b[3] >= '1' && b[3] <= '9') {
+    return "bzip2";
+  }
+  return std::nullopt;
+}
+
+// The compression format whose magic number the encoded text starts with,
+// read as base64 and, for text in the base32 alphabet, as base32.
+std::optional<std::string_view> encoded_compression_header(std::string_view encoded) noexcept {
+  std::array<std::uint8_t, 12> bytes{};
+  std::size_t n = decode_base64_prefix(encoded, bytes);
+  if (auto m = compression_magic(std::span<const std::uint8_t>(bytes.data(), n)); m.has_value()) {
+    return m;
+  }
+  const bool base32_alphabet = std::all_of(encoded.begin(), encoded.end(), [](char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7') || c == '=';
+  });
+  if (!base32_alphabet) {
+    return std::nullopt;
+  }
+  bytes.fill(0);
+  n = decode_base32_prefix(encoded, bytes);
+  return compression_magic(std::span<const std::uint8_t>(bytes.data(), n));
 }
 
 // PKGBUILD arrays whose values are checksums, URLs or key fingerprints.
@@ -1125,6 +1327,76 @@ class Checker {
 
   // --- AST-OBF-004 -------------------------------------------------------------------
 
+  // 1.0.1 (C1): one finding per literal at most. Wrapped encoded blocks are
+  // joined before the literal is split into tokens (see wrapped_blocks());
+  // the largest high-entropy candidate of the literal is reported, so a
+  // 75-line base64 here-document is one MEDIUM finding instead of 75. The
+  // severity and confidence are those of 1.0.0, and AST-OBF-001 (decoded
+  // data piped into an interpreter) is decided independently of this check.
+
+  struct EntropyCandidate {
+    std::string text;         // the encoded data (a joined block, or one token)
+    std::size_t lines{1};     // > 1: a wrapped block of that many lines
+    double entropy{0.0};
+  };
+
+  static std::string format_bits(double h) {
+    std::array<char, 16> hb{};
+    std::snprintf(hb.data(), hb.size(), "%.2f", h);
+    return hb.data();
+  }
+
+  static void add_token_candidates(std::string_view text, std::vector<EntropyCandidate>& out) {
+    std::string_view rest = text;
+    while (!rest.empty()) {
+      const std::size_t ws = rest.find_first_of(" \t\r\n");
+      const std::string_view run = rest.substr(0, ws);
+      if (run.size() >= kEntropyMinLength && !is_hex(run) && encoded_alphabet(run)) {
+        const double h = shannon_entropy(run);
+        if (h > kEntropyThreshold) {
+          out.push_back({std::string(run), 1, h});
+        }
+      }
+      if (ws == std::string_view::npos) {
+        break;
+      }
+      rest.remove_prefix(ws + 1);
+    }
+  }
+
+  static std::vector<EntropyCandidate> entropy_candidates(std::string_view text) {
+    std::vector<std::string_view> lines;
+    for (std::string_view rest = text;;) {
+      const std::size_t nl = rest.find('\n');
+      lines.push_back(trim_blanks(rest.substr(0, nl)));
+      if (nl == std::string_view::npos) {
+        break;
+      }
+      rest.remove_prefix(nl + 1);
+    }
+    std::vector<EntropyCandidate> out;
+    std::vector<bool> in_block(lines.size(), false);
+    for (const LineRange& r : wrapped_blocks(lines)) {
+      std::string joined;
+      for (std::size_t i = r.first; i < r.last; ++i) {
+        joined += lines[i];
+        in_block[i] = true;
+      }
+      if (joined.size() >= kEntropyMinLength && !is_hex(joined)) {
+        const double h = shannon_entropy(joined);
+        if (h > kEntropyThreshold) {
+          out.push_back({std::move(joined), r.last - r.first, h});
+        }
+      }
+    }
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+      if (!in_block[i]) {
+        add_token_candidates(lines[i], out);
+      }
+    }
+    return out;
+  }
+
   void check_entropy() {
     std::set<std::string> seen;
     for (const shell::Literal& l : m_.literals) {
@@ -1134,38 +1406,61 @@ class Checker {
       if (in_.kind == ScriptKind::ArchPkgbuild && pkgbuild_data_variable(l.variable)) {
         continue;
       }
-      std::string_view rest = l.text;
-      while (!rest.empty()) {
-        const std::size_t ws = rest.find_first_of(" \t\r\n");
-        const std::string_view run = rest.substr(0, ws);
-        if (run.size() >= kEntropyMinLength && !is_hex(run) && encoded_alphabet(run)) {
-          const double h = shannon_entropy(run);
-          if (h > kEntropyThreshold && seen.insert(std::string(run.substr(0, 4096))).second) {
-            std::array<char, 16> hb{};
-            std::snprintf(hb.data(), hb.size(), "%.2f", h);
-            emit(kEntropyRule, Severity::Medium, Confidence::Medium,
-                 index_.locate(offset_of(l.origin, l.offset)),
-                 std::to_string(run.size()) + "-byte literal with " + hb.data() + " bits/char: \"" +
-                     clip(run, 64) + "\"" + origin_note(l.origin));
-          }
+      const std::vector<EntropyCandidate> candidates = entropy_candidates(l.text);
+      // The largest candidate not already reported for another literal (the
+      // first one on a tie); only the reported one is remembered, so a blob
+      // passed over here is still reported where it is the largest.
+      const EntropyCandidate* best = nullptr;
+      for (const EntropyCandidate& c : candidates) {
+        if (seen.count(c.text.substr(0, 4096)) == 0 &&
+            (best == nullptr || c.text.size() > best->text.size())) {
+          best = &c;
         }
-        if (ws == std::string_view::npos) {
-          break;
-        }
-        rest.remove_prefix(ws + 1);
       }
+      if (best == nullptr) {
+        continue;
+      }
+      seen.insert(best->text.substr(0, 4096));
+      std::string evidence;
+      if (best->lines > 1) {
+        const std::optional<std::string_view> header = encoded_compression_header(best->text);
+        evidence = std::to_string(best->lines) + " lines, " + std::to_string(best->text.size()) +
+                   " encoded chars, " + format_bits(best->entropy) + " bits/char" +
+                   (header.has_value() ? ", " + std::string(*header) + " header" : "");
+      } else {
+        evidence = std::to_string(best->text.size()) + "-byte literal with " +
+                   format_bits(best->entropy) + " bits/char: \"" + clip(best->text, 64) + "\"";
+      }
+      emit(kEntropyRule, Severity::Medium, Confidence::Medium,
+           index_.locate(offset_of(l.origin, l.offset)), evidence + origin_note(l.origin));
     }
   }
 
   // --- AST-PERSIST-007 ---------------------------------------------------------------
 
-  bool ships_unit(std::string_view unit) const {
+  bool ships_unit_file(std::string_view unit) const {
     for (const std::string_view dir : kShippedUnitDirs) {
       if (options_.shipped_paths.count(std::string(dir) + std::string(unit)) != 0) {
         return true;
       }
     }
     return false;
+  }
+
+  // 1.0.1 (C3): an instance "name@instance.type" of a template is shipped
+  // when the payload holds the unit itself or the template "name@.type".
+  // Decided from the payload's file list only, never from the package name.
+  bool ships_unit(std::string_view unit) const {
+    if (ships_unit_file(unit)) {
+      return true;
+    }
+    const std::size_t at = unit.find('@');
+    const std::size_t dot = unit.rfind('.');
+    if (at == std::string_view::npos || at == 0 || dot == std::string_view::npos ||
+        dot <= at + 1) {
+      return false;  // not an instance (no name, or an empty instance: the template itself)
+    }
+    return ships_unit_file(std::string(unit.substr(0, at + 1)) + std::string(unit.substr(dot)));
   }
 
   bool own_unit(std::string_view unit) const {
@@ -1212,9 +1507,17 @@ class Checker {
         const std::size_t slash = rel.find('/');
         std::string_view unit = rel.substr(0, slash);
         std::string what = "writes the unit";
+        // 1.0.1 (C4): "<unit>.d/<name>.conf", the only files systemd reads
+        // from a drop-in directory.
+        bool dropin_conf = false;
         if (unit.ends_with(".d")) {
           unit.remove_suffix(2);
           what = "writes a drop-in override for";
+          if (slash != std::string_view::npos) {
+            const std::string_view file = rel.substr(slash + 1);
+            dropin_conf = file.size() > 5 && file.ends_with(".conf") &&
+                          file.find('/') == std::string_view::npos;
+          }
         } else if ((unit.ends_with(".wants") || unit.ends_with(".requires") ||
                     unit.ends_with(".upholds")) &&
                    slash != std::string_view::npos) {
@@ -1229,11 +1532,26 @@ class Checker {
             options_.shipped_paths.count(shell::normalize_target(*f.content, in_.kind).path) != 0;
         const bool shipped = ships_unit(unit) || links_shipped;
         const bool own = own_unit(unit);
+        // 1.0.1 (C4): a drop-in for a unit this package ships (payload,
+        // template included) only reconfigures the package's own unit; it
+        // takes precedence over is_core_unit() (dbus-broker is both). Runtime
+        // drop-ins under /run vanish at reboot (INFO); persistent ones under
+        // /etc outlive the package's file tracking (LOW). Drop-ins for units
+        // the package does not ship keep the severities below.
+        const bool own_dropin_runtime = path.starts_with("/run/systemd/");
+        const bool own_dropin = dropin_conf && ships_unit(unit) &&
+                                (own_dropin_runtime || path.starts_with("/etc/systemd/"));
         Severity s = Severity::High;
         Confidence c = Confidence::High;
         std::string why;
         if (hidden) {
           why = "hidden unit";
+        } else if (own_dropin) {
+          why = own_dropin_runtime
+                    ? "runtime drop-in for a unit the package ships; removed at reboot"
+                    : "persistent drop-in for a unit the package ships";
+          s = own_dropin_runtime ? Severity::Info : Severity::Low;
+          c = Confidence::Medium;
         } else if (is_core_unit(unit) && !shipped) {
           why = "modifies a core system unit";
         } else if (enabling && shipped) {
@@ -1347,9 +1665,42 @@ class Checker {
       const bool saved_copy = src.size() > f.path.size() + 1 && src.starts_with(f.path) &&
                               src[f.path.size()] == '.' &&
                               src.find('/', f.path.size()) == std::string::npos;
-      return saved_copy && options_.shipped_paths.count(src) == 0;
+      if (saved_copy && options_.shipped_paths.count(src) == 0) {
+        return true;
+      }
+      return own_suffix_rename(src, f.path);
     }
     return false;
+  }
+
+  // 1.0.1 (C2): `mv`/`cp` between NAME and NAME.EXT in the same directory,
+  // in either direction, where NAME names the package (procps' postrm
+  // restores its old conffile /etc/init.d/procps -> procps.sh on
+  // abort-upgrade). Such a rename writes no new content: whatever the file
+  // holds was shipped by the package or written earlier by the script, and
+  // is examined there. Renames from another directory (/var/tmp ->
+  // /etc/init.d) or between unrelated names are not inert.
+  bool own_suffix_rename(std::string_view a, std::string_view b) const {
+    const std::size_t sa = a.rfind('/');
+    const std::size_t sb = b.rfind('/');
+    if (sa == std::string_view::npos || sa != sb || !a.starts_with("/") ||
+        a.substr(0, sa) != b.substr(0, sb)) {
+      return false;
+    }
+    std::string_view stem = a.substr(sa + 1);
+    std::string_view longer = b.substr(sb + 1);
+    if (stem.size() > longer.size()) {
+      std::swap(stem, longer);
+    }
+    if (stem.empty() || longer.size() < stem.size() + 2 || !longer.starts_with(stem) ||
+        longer[stem.size()] != '.') {
+      return false;
+    }
+    const std::string_view ext = longer.substr(stem.size() + 1);
+    const bool one_suffix = std::all_of(ext.begin(), ext.end(), [](char c) {
+      return std::isalnum(static_cast<unsigned char>(c)) != 0;
+    });
+    return one_suffix && path_names_package(stem);
   }
 
   // "foo", "foo.service", "foo@x.service" name the package "foo".

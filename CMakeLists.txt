@@ -14,7 +14,7 @@ endforeach()
 
 project(
   packguard
-  VERSION 1.0.0
+  VERSION 1.0.1
   DESCRIPTION "Pre-installation package security auditor for Debian and Arch Linux"
   LANGUAGES CXX)
 

@@ -4,7 +4,7 @@
 .\"
 .\" packguard-policy(5). Paths are written for the distribution layout
 .\" (prefix /usr); the build rewrites them for other install prefixes.
-.TH PACKGUARD-POLICY 5 2026-11-29 "PackGuard 1.0.0" "File Formats"
+.TH PACKGUARD-POLICY 5 2026-12-13 "PackGuard 1.0.1" "File Formats"
 .SH NAME
 packguard\-policy \- PackGuard policy and allowlist files
 .SH SYNOPSIS
@@ -212,6 +212,25 @@ A rebuilt or modified artifact has a new digest, so its exception stops
 applying and the finding returns.
 Suppressed findings stay in every report, marked with their reason, and do
 not count towards the exit status, the verdict or the risk score.
+.PP
+Always set
+.BR package_name ,
+and never try to approve a package by its name alone: the name is metadata
+that whoever builds the package chooses, while the digest pins the exact
+bytes that were reviewed.
+A security update or rebuild has new digests, so the entries that
+pre\-approve its findings for fresh installations must be regenerated
+from the new package's report after every update.
+Upgrades through the package\-manager hooks need no such entries while the
+package cache still holds the installed version: the hook compares the new
+version with it, and findings present in both versions do not count (see
+.BR packguard (1)).
+The PackGuard documentation ships an example allowlist
+.RI ( examples/allowlist.toml ,
+inactive: every entry is commented out) and an operations guide
+.RI ( docs/allowlist.md );
+the distribution packages install both under
+.IR /usr/share/doc/packguard/ .
 .SH PROFILES AND VERDICTS
 The most severe active (unsuppressed) finding gives a verdict:
 .PP
@@ -225,14 +244,37 @@ high	warn	prompt	block
 critical	prompt	block	block
 .TE
 .PP
-Each active finding also adds
+Each active finding also has a contribution of
 .I points
 \(mu
 .I confidence
 \(mu
 .B score_weight
-(rounded) to a risk score, with points info 0, low 2, medium 10, high 30,
-critical 80 and confidence low 0.5, medium 0.8, high 1.0.
+(rounded), with points info 0, low 2, medium 10, high 30, critical 80 and
+confidence low 0.5, medium 0.8, high 1.0.
+.PP
+Since PackGuard 1.0.1, repetitions of one rule have diminishing returns.
+Within each rule identifier, the contributions of the findings that count
+are ranked from largest to smallest (equal ones in report order), and the
+.IR k \-th
+is multiplied by 0.5\(ha(\fIk\fP\-1) and rounded to the nearest integer:
+six high\-severity
+.B FS\-PERM\-001
+findings add 30 + 15 + 8 + 4 + 2 + 1 = 60 instead of 180.
+Findings of different rules add up in full.
+The risk score is the sum of these values; each counted finding's
+.B score_contribution
+in the JSON and SARIF reports is its value after the decay, so the
+contributions add up to the score.
+Suppressed findings, and the unchanged and resolved findings of a diff or
+of an upgrade compared by a hook, do not count: they are not ranked and
+keep the contribution they would have on their own, for audit.
+Severities, the exit status, the thresholds below and the
+.B prompt
+to
+.B block
+escalation are the same as in 1.0.0.
+.PP
 The score can raise the verdict, never lower it:
 .PP
 .TS

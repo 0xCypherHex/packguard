@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# Site rule pack: setuid bits granted with dpkg-statoverride outside the
+# standard program directories (revised for PackGuard 1.0.1).
+#
+# A maintainer script can ship a plain 0755 helper and make it setuid root at
+# configure time with `dpkg-statoverride --update --add root root 4755 PATH`.
+# Since 1.0.1 the default rule pack reports every such grant itself:
+# AST-SEC-013 (HIGH) for setuid modes and AST-SEC-022 (LOW) for setgid-only
+# modes. This pack keeps the one thing the default pack cannot express
+# without a new rule identifier: where the program is. A setuid grant on a
+# path outside the standard program directories (/usr/local, /var, /etc,
+# /tmp, /home, ...) is raised to CRITICAL, like FS-PERM-001 does for setuid
+# files shipped in the payload.
+#
+# Upgrading from 1.0.0: replace the 1.0.0 version of this file. It also
+# contained SITE-SUID-001 (HIGH) and SITE-SGID-001 (LOW); on 1.0.1 they would
+# report the same commands as AST-SEC-013 and AST-SEC-022 a second time.
+#
+# Install: /etc/packguard/rules.d/51-site-statoverride-setuid.toml (root:root 0644)
+# Check:   packguard verify-rules --rules-dir /etc/packguard/rules.d
+
+schema_version = 1
+
+[[rule]]
+id = "SITE-SUID-002"
+title = "dpkg-statoverride makes a program setuid outside the standard directories"
+severity = "critical"
+confidence = "high"
+scope = ["debian_maintainer"]
+rationale = """\
+A setuid program in an unusual location (/usr/local, /var, /etc, /tmp, \
+/home, ...) granted at configure time is a classic privilege-escalation \
+backdoor: distributions never do this."""
+remediation = "Do not install the package."
+
+[rule.match]
+on = "command"
+commands = ["dpkg-statoverride"]
+line_regex = '(^|\s)--add\s+\S+\s+\S+\s+0*[4-7][0-7]{3}\s+/(?!(usr/)?(s?bin|lib(32|64|x32|exec)?|games)/|opt/)'

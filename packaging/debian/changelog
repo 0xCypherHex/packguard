@@ -1,3 +1,40 @@
+packguard (1.0.1-1) unstable; urgency=medium
+
+  * New upstream release 1.0.1: calibration against a field sweep of 239
+    official Debian 13.8 and Arch Linux packages. Exit codes, error codes,
+    rule identifiers, report schema 1.0, configuration formats and policy
+    keys are unchanged; no new dependencies.
+  * Analyzers:
+    - C1: AST-OBF-004 at most once per literal; base64/base32 blocks wrapped
+      at 60/64/76 columns are joined, evidence names a gzip/xz/zstd/bzip2
+      header (apache2 preinst: 64 findings -> 1, warn).
+    - C2: same-directory rename NAME <-> NAME.EXT of the package's own file
+      is inert (procps postrm restoreoldconffile).
+    - C3: an instance of a template unit the payload ships is the package's
+      own (systemd: getty@tty1 via getty@.service).
+    - C4: drop-ins for units the package ships are INFO under /run/systemd
+      and LOW under /etc/systemd (dbus-broker), before core-unit checks.
+    - C5: CONT-MAGIC-001 is INFO for /etc files run by the declarative
+      loader nft (nftables.conf); shells, env and others stay HIGH.
+    - C6: setuid/setgid files under /usr/local are CRITICAL.
+  * Default rule pack:
+    - R1: AST-SEC-013 covers dpkg-statoverride --add with setuid modes
+      (Debian dbus' launch helper was reported with exit 0).
+    - R2: AST-SEC-022 covers dpkg-statoverride with setgid modes (cron).
+    - R3: AST-SEC-015 no longer duplicates AST-SEC-014 (iproute2).
+  * Scoring:
+    - S1: per-rule diminishing returns (k-th finding of a rule counts
+      0.5^(k-1)); thresholds, severities, exit codes and the prompt -> block
+      escalation are unchanged (passwd: 180 -> 60).
+  * Calibration regression suite: 34 fixtures built at test time with
+    libarchive, 41 CTests calibration.<fixture>.<config>.
+  * Site examples installed under /usr/share/doc/packguard/examples (never
+    active): SSH key exfiltration pack, revised statoverride pack
+    (SITE-SUID-002 only), commented base-passwd allowlist entries.
+  * Install CHANGELOG.md as the upstream changelog and the guides in docs/.
+
+ -- PackGuard Contributors <packguard@example.org>  Sun, 13 Dec 2026 12:00:00 +0000
+
 packguard (1.0.0-1) unstable; urgency=medium
 
   * Release 1.0.0: report schema 1.0 and rule identifiers frozen.

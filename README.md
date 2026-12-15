@@ -7,7 +7,7 @@ PackGuard (`packguard`) audits packages for security problems **before they are 
 
 It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. When it is unsure, it fails closed: if an artifact could not be fully analysed, PackGuard never reports it as clean.
 
-## Status: v1.0.0
+## Status: v1.0.1
 
 | Component | State |
 |---|---|
@@ -31,6 +31,7 @@ It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. 
 | Administrator allowlist file (`/etc/packguard/allowlist.toml`, `--allowlist`, `verify-allowlist`); bounded, sanitised worker stderr in error messages | ✅ Phase 5A |
 | `GNUInstallDirs` install rules (configured hook templates, prefix-derived default paths), Debian, Arch Linux and RPM packaging with a hook lifecycle that never outlives the binary, manual pages `packguard(1)`, `packguard-policy(5)`, `packguard-rules(5)`, bash/zsh/fish completions | ✅ Phase 5B |
 | v1.0.0 freeze: report schema 1.0, 74 rule identifiers, error and exit codes, policy/allowlist/rule-pack format version 1 | ✅ Phase 5B |
+| v1.0.1 calibration against a 239-package field sweep: analyzer fixes C1–C6, default-pack matchers R1–R3, per-rule score decay S1, 41-test calibration suite, site examples (see [`CHANGELOG.md`](CHANGELOG.md)) | ✅ 1.0.1 |
 
 Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, every ELF binary, file modes, owners and capabilities, and package metadata, and the result is a full verdict (exit 0/10/20/30). `packguard diff` runs that complete analysis for both package versions and judges what the new version introduces (see "Package diff" below).
 
@@ -44,9 +45,9 @@ The packaging lives in `packaging/`; each package is built from this source tree
 
 | Distribution | Build | Install |
 |---|---|---|
-| Debian 12/13 (and Ubuntu) | `cp -r packaging/debian debian && dpkg-buildpackage -b --no-sign` | `sudo apt install ../packguard_1.0.0-1_amd64.deb` |
-| Arch Linux | `cd packaging/arch && makepkg -s` | `sudo pacman -U packguard-1.0.0-1-x86_64.pkg.tar.zst` |
-| Fedora, openSUSE Tumbleweed | `cp packguard-v1.0.0.tar.gz ~/rpmbuild/SOURCES/ && rpmbuild -ba packaging/rpm/packguard.spec` | `sudo dnf install packguard-1.0.0-1.*.rpm` (or `zypper install`) |
+| Debian 12/13 (and Ubuntu) | `cp -r packaging/debian debian && dpkg-buildpackage -b --no-sign` | `sudo apt install ../packguard_1.0.1-1_amd64.deb` |
+| Arch Linux | `cd packaging/arch && makepkg -s` | `sudo pacman -U packguard-1.0.1-1-x86_64.pkg.tar.zst` |
+| Fedora, openSUSE Tumbleweed | `cp packguard-v1.0.1.tar.gz ~/rpmbuild/SOURCES/ && rpmbuild -ba packaging/rpm/packguard.spec` | `sudo dnf install packguard-1.0.1-1.*.rpm` (or `zypper install`) |
 
 Every package:
 
@@ -83,7 +84,7 @@ Everything the binary reads by default follows the configured prefix, and `packg
 | `/usr/share/libalpm/hooks/99-packguard.hook` | pacman hook (`-DPACKGUARD_INSTALL_PACMAN_HOOK=ON`, Arch package) |
 | `/usr/share/man/man1/packguard.1`, `man5/packguard-policy.5`, `man5/packguard-rules.5` | manual pages |
 | `/usr/share/bash-completion/completions/packguard`, `zsh/site-functions/_packguard`, `fish/vendor_completions.d/packguard.fish` | shell completions |
-| `/usr/share/doc/packguard/` | `README.md`, `SECURITY.md`, `COPYING` (`-DPACKGUARD_INSTALL_DOCS=ON`) |
+| `/usr/share/doc/packguard/` | `README.md`, `SECURITY.md`, `CHANGELOG.md`, `COPYING`, the guides in `docs/` and the site examples in `examples/` (`-DPACKGUARD_INSTALL_DOCS=ON`; the Debian and RPM packages install the same files through their documentation lists) |
 
 With the CMake default prefix `/usr/local` the configuration lives in `/usr/local/etc/packguard/` (GNUInstallDirs maps only the prefix `/usr` to `/etc`). The package caches (`/var/cache/apt/archives`, `/var/cache/pacman/pkg`) and the pacman database (`/var/lib/pacman`) belong to the package managers and never follow PackGuard's prefix. The prefix is compiled into the binary and written into the hooks and manual pages, so `cmake --install --prefix <other>` is refused: reconfigure instead. CMake installs the configuration as `root:root` 0644/0755 (it cannot know the `_packguard` group); CTest `install.destdir_layout` checks the whole installed manifest.
 
@@ -160,7 +161,7 @@ Worker B analyses every entry of `manifest.script_entries`: Debian `preinst`, `p
 | `AST-OBF-001` | high/critical | Decode-to-exec: `base64 -d \| sh`, `xxd -r \| bash`, `rev \| sh`, `openssl enc -d \| sh`, `gzip -dc \| sh`, decoded `eval`, decoded files that are executed |
 | `AST-OBF-002` | high | Dynamic evaluation: `eval` of computed text, `source <(…)`, `sh -c "$x"`, a shell executing computed standard input, static code that cannot be analysed |
 | `AST-OBF-003` | low/medium/high | Inline interpreter code (`python3 -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`, interpreters fed by here-documents, `awk` with `system()`/`getline`/`/inet/`); high when the code is computed or uses process, socket or eval primitives |
-| `AST-OBF-004` | medium | String literals ≥ 48 bytes from an encoding alphabet with Shannon entropy > 4.8 bits/char; hex and PKGBUILD checksum/key arrays (`sha256sums`, `b2sums`, `validpgpkeys`, …) are excluded |
+| `AST-OBF-004` | medium | String literals ≥ 48 bytes from an encoding alphabet with Shannon entropy > 4.8 bits/char; hex and PKGBUILD checksum/key arrays (`sha256sums`, `b2sums`, `validpgpkeys`, …) are excluded. At most one finding per literal (1.0.1): base64/base32 blocks wrapped at 60, 64 or 76 columns are joined first and reported as `N lines, M encoded chars, H bits/char[, gzip\|xz\|zstd\|bzip2 header]` |
 | `AST-NET-001` | high, critical | `curl`, `wget`, `fetch`, `nc`/`ncat`/`socat`, `scp`/`sftp`/`aria2c` and similar fetchers, `rsync` to remote hosts, text browsers given a URL, `/dev/tcp`/`/dev/udp`, `dig`/`nslookup`/`host`/`drill` with computed names. Critical when the data reaches a shell or interpreter (pipe, `$(…)`, download-then-execute) or a socket gets a shell. In PKGBUILDs, network access anywhere outside `source=()` is reported. |
 | `AST-PERSIST-007` | low…high | systemd: units and generators written or linked by the script, `systemctl link`/`set-default`, enabling units the package does not ship. `deb-systemd-helper`, `daemon-reload` and enabling units shipped in the payload stay silent. |
 
@@ -241,7 +242,7 @@ ELF findings are bound to the SHA-256 of the **binary member**, like script find
 
 | Rule | Severity | Detects |
 |---|---|---|
-| `FS-PERM-001` | high / critical | setuid/setgid regular files; critical when the ELF is weakly hardened, the file is group/world-writable, or it lives outside `bin`/`sbin`/`lib*`/`libexec`/`opt` trees or under a hidden directory |
+| `FS-PERM-001` | high / critical | setuid/setgid regular files; critical when the ELF is weakly hardened, the file is group/world-writable, or it lives outside `bin`/`sbin`/`lib*`/`libexec`/`games`/`opt` trees (since 1.0.1 anywhere under `/usr/local` counts as outside) or under a hidden directory |
 | `FS-PERM-002` | high | world-writable files; world-writable directories without the sticky bit |
 | `FS-PERM-003` | medium / high | executables and `/etc` entries owned by a non-root user (high for UIDs ≥ 1000) or by a group that is not a static system group (high when group-writable) |
 | `FS-PATH-001` | high / critical | files dropped into `/etc/ld.so.preload`, `/etc/sudoers*`, `/etc/apt/apt.conf.d/` (command hooks), `/etc/pacman.d/hooks/`, `/etc/cron*`, `/var/spool/cron`, `/etc/pam.d/`, `/root/.ssh/`, `/home/` |
@@ -404,6 +405,8 @@ Only the most severe finding that is *not* suppressed by the allowlist sets the 
 
 Hooks act on the verdict (`allow`, `warn`, `prompt`, `block`), not on the exit code. Two things set it: the most severe active finding, and a cumulative risk score. The score can only make the verdict stricter, never more lenient. `config/policy.toml` documents the full table. In non-interactive runs (`--non-interactive`, and hooks without a usable terminal) `prompt` becomes `block`.
 
+Since 1.0.1, repetitions of one rule have diminishing returns. Within each rule, the counted findings' contributions are ranked from largest to smallest, and the k-th is multiplied by 0.5^(k−1). Six HIGH setuid programs in one package (passwd) score 30 + 15 + 8 + 4 + 2 + 1 = 60 (`prompt`) instead of 180 (`block`). Findings of *different* rules still add up in full, and severities, thresholds and exit codes are unchanged. `packguard-policy(5)` gives the details.
+
 ## Package-manager hooks
 
 ### Lifecycle
@@ -442,6 +445,10 @@ Exceptions can live in the policy or, preferably, in the separate administrator 
 
 An entry suppresses a finding only if **both** `rule_id` and the full `sha256` match. Rebuilding or tampering with the artifact changes its hash, so the exception stops applying automatically. Suppressed findings are never deleted: every report lists them with their reason.
 
+**Pin every entry by `sha256` and `package_name`.** Never approve a package by its name alone: the name is metadata that whoever builds the package controls, so the format has no name-only entries and no tooling should emulate them.
+
+**Regenerate digests after every security update.** A rebuilt package (a Debian DSA, a new Arch `pkgrel`) has new digests, so its findings return until the new build is reviewed. This matters for **fresh installs** of packages that install setuid programs (sudo, passwd, mount, …): their HIGH findings block unattended runs unless a site pre-approves them, and those entries must be regenerated from the new package's JSON report after each update. **Upgrades** through the hooks need none of this while the package manager keeps the installed version's package file (APT: `Binary::apt::APT::Keep-Downloaded-Packages "true";` for the `apt` command, and no `clean`/`autoclean` of `/var/cache/apt/archives`; pacman keeps installed versions in its cache by default). The hook then compares the new version with the installed one, and findings present in both do not block. [`docs/allowlist.md`](docs/allowlist.md) has the procedure and a `jq` recipe.
+
 Script findings (`AST-*` and custom rules), ELF findings (`ELF-*`) and filesystem findings about regular files (`FS-*`) are bound to the SHA-256 of the member they were found in, which every report prints (`sha256` in the terminal report, `artifact_sha256` in JSON). Pin that digest, not the package's:
 
 ```toml
@@ -452,6 +459,18 @@ package_name = "vendor-agent"
 reason       = "postinst restarts the vendor's own firewall helper (TICKET-5678)."
 ```
 
+## Site rule packs and examples
+
+The packages install three examples under `/usr/share/doc/packguard/examples/`. None is active until an administrator copies it into `/etc/packguard`:
+
+* `rules.d/50-site-ssh-key-exfil.toml`: SITE-EXFIL-001/002 (CRITICAL) for install-time scripts that send an SSH private key with a network tool;
+* `rules.d/51-site-statoverride-setuid.toml`: SITE-SUID-002 (CRITICAL) for setuid bits granted with `dpkg-statoverride` outside the standard program directories;
+* `allowlist.toml`: the permanent base-passwd entries, commented out, valid only for base-passwd 3.6.7 in Debian 13.8.
+
+Install a pack with `sudo install -o root -g root -m 0644 <example> /etc/packguard/rules.d/`, then run `sudo packguard verify-rules`. A site pack can only add detections, never relax a default rule. See [`docs/site-rule-packs.md`](docs/site-rule-packs.md).
+
+**Upgrading from 1.0.0.** Replace a deployed 1.0.0 `51-site-statoverride-setuid.toml` with the 1.0.1 example: its SITE-SUID-001 and SITE-SGID-001 are now default-pack matchers (AST-SEC-013, AST-SEC-022), and keeping them would count every grant twice. The 1.0.0 allowlist **bridge entries** for procps, systemd, dbus-broker and nftables are obsolete in 1.0.1 and should be removed. The base-passwd entries stay. The apache2 entry is only needed if apache2 must exit 0 instead of producing a single MEDIUM finding (verdict `warn`, which proceeds). See [`docs/upgrading-to-1.0.1.md`](docs/upgrading-to-1.0.1.md).
+
 ## Compatibility (v1.x)
 
 PackGuard 1.0.0 freezes the interfaces that allowlists, dashboards, scripts and package managers depend on. Within 1.x:
@@ -460,6 +479,8 @@ PackGuard 1.0.0 freezes the interfaces that allowlists, dashboards, scripts and 
 * **Rule identifiers**: the 11 script detectors, 18 analyzer rules, 5 diff rules and 40 default-pack rules listed in `packguard-rules(5)` are never removed, renamed or reused for a different check, and administrator rules may not use them.
 * **Exit codes** (`0`, `1`, `2`, `10`, `20`, `30`, and the `scan-hook` decision codes) and the **error codes** of JSON error reports keep their meaning.
 * **Configuration formats**: policy, allowlist and rule-pack `schema_version = 1` files valid for 1.0.0 stay valid with the same meaning.
+
+1.0.1 keeps all of these. It changes what some rules report and how repeated findings of one rule are scored (see [`CHANGELOG.md`](CHANGELOG.md)). Supported versions: 1.0.1 receives security fixes; 1.0.0 users should upgrade (see `SECURITY.md`).
 
 `tests/data/frozen/` holds the registries (schema digest, identifiers, error codes) that the unit tests compare with the build, so a change can only happen as a deliberate, reviewed edit.
 
@@ -490,6 +511,9 @@ include/packguard/orchestrator/  Scan pipeline, hook input parsing, package cach
 src/                             Implementations, CLI (src/cli), main
 config/policy.toml               Documented default policy
 config/allowlist.toml            Documented (empty) administrator allowlist
+examples/                        Site examples (never active by default): rules.d packs, allowlist
+docs/                            Operational guides: allowlist, site rule packs, upgrading to 1.0.1
+CHANGELOG.md                     Release notes
 packaging/hooks/                 APT and pacman hook templates (*.in, configure_file()) and their
                                  renderings for the prefix /usr
 packaging/debian/                Debian packaging (copy to debian/ and run dpkg-buildpackage)
@@ -507,6 +531,9 @@ tests/install                    Release checks: DESTDIR layout, manual pages, d
 tests/data/frozen                v1.0 registries: schema digest, rule identifiers, error codes
 tests/integration                Real sandboxed workers, backend over the corpus, pipeline
 tests/corpus                     Reproducible synthetic adversarial corpus (libarchive writer)
+tests/data/calibration           1.0.1 calibration suite: fixtures.toml (34 fixtures) and the
+                                 expected.tsv oracle (41 CTests calibration.<fixture>.<config>)
+tests/calibration, tests/tools   Calibration payload ELF, fixture generator and row checker
 tests/tools/script_probe.cpp     Unsandboxed developer tools for false-positive sweeps (not installed)
 tests/tools/elf_probe.cpp
 fuzz/, tests/fuzz/               libFuzzer harnesses

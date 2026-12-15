@@ -1,9 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"/home/Cypher/Documentos/packguard/build-release/cmake_install.cmake",
-		"/home/Cypher/Documentos/packguard/build-release/third_party/tree-sitter-bash/cmake_install.cmake",
-		"/home/Cypher/Documentos/packguard/build-release/tests/cmake_install.cmake"
-	],
-	"Parallel" : false
-}

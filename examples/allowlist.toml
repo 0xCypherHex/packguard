@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# Example allowlist for PackGuard 1.0.1: the reviewed exceptions that stay
+# useful after the 1.0.1 calibration. Nothing here is active: every entry is
+# commented out. Copy the entries you have reviewed yourself into
+# /etc/packguard/allowlist.toml, uncomment them and check the file with
+#
+#     packguard verify-allowlist /etc/packguard/allowlist.toml
+#
+# Each entry suppresses one rule for one exact artifact: rule_id + the
+# SHA-256 of the scanned member (a maintainer script, an ELF file) or, for
+# CONT-* findings, of the package file itself, + package_name. It is never
+# keyed on the package name alone: the name is metadata that whoever builds
+# the package controls. A rebuilt package has new digests, so its findings
+# come back until they are reviewed again; regenerate the digests from the
+# JSON report of the new package after every security update (DSA) or
+# rebuild (see docs/allowlist.md).
+#
+# base-passwd: the package that owns /etc/passwd and /etc/group. Its preinst
+# and postinst create them from the shipped master copies only when they do
+# not exist (initial installation, bootstrap), which AST-SEC-002 (CRITICAL,
+# direct edit of the account databases) correctly reports for any other
+# package. The rule is not relaxed; these two digests approve exactly the
+# reviewed scripts.
+#
+# THE DIGESTS BELOW ARE VALID ONLY FOR base-passwd 3.6.7 AS SHIPPED IN
+# DEBIAN 13.8 (base-passwd_3.6.7_amd64.deb, sha256 cf31c6956ab5f658...).
+# For any other version, review the scripts and take the digests from
+# `packguard scan --format json` (findings[].artifact_sha256).
+
+schema_version = 1
+
+# base-passwd_3.6.7_amd64.deb: control/postinst (cp passwd.master /etc/passwd,
+# group.master /etc/group when missing)
+#[[allowlist]]
+#rule_id = "AST-SEC-002"
+#sha256 = "1cff0ea9b8dd12bcb4f6da505bdbd225c905df423f89f4a1be871667ab40c7c6"
+#package_name = "base-passwd"
+#reason = "base-passwd 3.6.7 (Debian 13.8) owns /etc/passwd and /etc/group: postinst creates them from the shipped masters only when they do not exist. Reviewed by: <name>, <date>."
+
+# base-passwd_3.6.7_amd64.deb: control/preinst (writes the default
+# /etc/passwd and /etc/group on initial installation when missing)
+#[[allowlist]]
+#rule_id = "AST-SEC-002"
+#sha256 = "47f6f8ee55faa32f7ff23337772c05bfcc7c01aa0804e1ffeffd71ebff0e21b9"
+#package_name = "base-passwd"
+#reason = "base-passwd 3.6.7 (Debian 13.8) owns /etc/passwd and /etc/group: preinst writes the defaults only when they do not exist. Reviewed by: <name>, <date>."

@@ -3,7 +3,7 @@
 #
 # RPM package for PackGuard (Fedora, openSUSE Tumbleweed).
 #
-#     cp packguard-v1.0.0.tar.gz ~/rpmbuild/SOURCES/
+#     cp packguard-v1.0.1.tar.gz ~/rpmbuild/SOURCES/
 #     rpmbuild -ba packaging/rpm/packguard.spec
 #
 # RPM-based systems use neither APT nor pacman: PackGuard audits packages on
@@ -17,7 +17,7 @@
 %bcond_without check
 
 Name:           packguard
-Version:        1.0.0
+Version:        1.0.1
 Release:        1%{?dist}
 Summary:        Pre-installation package security auditor
 # PackGuard is GPL-3.0-or-later; the vendored tree-sitter Bash grammar is MIT.
@@ -100,7 +100,7 @@ exit 0
 
 %files
 %license COPYING tree-sitter-bash.LICENSE
-%doc README.md SECURITY.md
+%doc README.md SECURITY.md CHANGELOG.md docs examples
 %{_bindir}/packguard
 %dir %{_sysconfdir}/packguard
 %config(noreplace) %attr(0640,root,_packguard) %{_sysconfdir}/packguard/policy.toml
@@ -116,5 +116,23 @@ exit 0
 %{_sysusersdir}/packguard.conf
 
 %changelog
+* Sun Dec 13 2026 PackGuard Contributors <packguard@example.org> - 1.0.1-1
+- Release 1.0.1: calibration against a 239-package field sweep; exit and
+  error codes, rule identifiers, report schema 1.0, configuration formats
+  and policy keys unchanged, no new dependencies.
+- Analyzers: C1 one AST-OBF-004 per literal with wrapped base64/base32 blocks
+  joined (compression header named); C2 same-directory own renames are
+  inert; C3 instances of shipped template units are the package's own; C4
+  drop-ins for shipped units are INFO (/run) or LOW (/etc); C5 /etc files
+  run by the declarative loader nft are INFO; C6 setuid under /usr/local is
+  CRITICAL.
+- Default rule pack: R1 AST-SEC-013 and R2 AST-SEC-022 cover
+  dpkg-statoverride --add with setuid/setgid modes; R3 AST-SEC-015 no longer
+  duplicates AST-SEC-014.
+- Scoring: S1 per-rule diminishing returns (0.5^(k-1)); thresholds,
+  severities, exit codes and prompt -> block escalation unchanged.
+- Calibration regression suite (34 fixtures, 41 tests); site examples under
+  /usr/share/doc/packguard/examples; CHANGELOG.md and docs/ guides.
+
 * Sun Nov 29 2026 PackGuard Contributors <packguard@example.org> - 1.0.0-1
 - Release 1.0.0: report schema 1.0 and rule identifiers frozen.

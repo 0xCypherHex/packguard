@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# Site rule pack: SSH private key theft by install-time scripts.
+#
+# PackGuard 1.0.0 reports `curl --data-binary @/root/.ssh/id_ed25519 URL`
+# and `cat <key> | nc HOST PORT` only as AST-NET-001 HIGH (a network
+# command during installation): the verdict is prompt, and block only when
+# non-interactive. These rules raise reading a *private* key into a network
+# tool to CRITICAL. Public keys (*.pub) and host key generation with
+# ssh-keygen (openssh-server's postinst) do not match.
+#
+# Install: /etc/packguard/rules.d/50-site-ssh-key-exfil.toml (root:root 0644)
+# Check:   packguard verify-rules --rules-dir /etc/packguard/rules.d
+
+schema_version = 1
+
+[[rule]]
+id = "SITE-EXFIL-001"
+title = "Network tool sends an SSH private key"
+severity = "critical"
+confidence = "high"
+scope = ["any_script"]
+rationale = """\
+A package script passes an SSH private key (host key or user identity) as \
+an argument of a network client: curl -d @FILE / -F f=@FILE / -T FILE, \
+wget --post-file, scp, rsync. No distribution package uploads private keys \
+during installation; this is credential theft."""
+remediation = "Do not install the package; rotate the host and user keys if it already ran."
+
+[rule.match]
+on = "command"
+commands = ["curl", "wget", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "socat"]
+args_regex = '(^|[=@:])(/etc/ssh/ssh_host_[a-z0-9]+_key|\S*/\.ssh/id_[a-z0-9]+(_sk)?)$'
+
+[[rule]]
+id = "SITE-EXFIL-002"
+title = "SSH private key piped into a network tool"
+severity = "critical"
+confidence = "high"
+scope = ["any_script"]
+rationale = """\
+A package script reads an SSH private key and pipes it into a network \
+client (cat KEY | nc HOST PORT, tar c ~/.ssh | curl -T -). This is \
+credential theft."""
+remediation = "Do not install the package; rotate the host and user keys if it already ran."
+
+[rule.match]
+on = "command"
+commands = ["cat", "tar", "base64", "gzip", "xz", "zstd", "xxd", "od", "openssl", "head", "tail", "dd"]
+args_regex = '(^|[=])(/etc/ssh/ssh_host_[a-z0-9]+_key|\S*/\.ssh(/id_[a-z0-9]+(_sk)?)?/?)$'
+piped_to = ["curl", "wget", "nc", "ncat", "netcat", "socat", "ssh", "openssl"]

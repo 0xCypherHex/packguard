@@ -1,6 +1,0 @@
-VERSION 3
-APT::Architecture=amd64
-DPkg::Tools::Options::/usr/bin/packguard::Version=3
-
-oldpkg 1.0 amd64 none > - - none **REMOVE**
-libfoo - - none < 2.0 amd64 same **CONFIGURE**

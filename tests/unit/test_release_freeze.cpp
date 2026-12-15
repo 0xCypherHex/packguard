@@ -187,7 +187,7 @@ TEST_CASE("The v1.0 error codes and exit codes are frozen", "[release][freeze]")
 
 TEST_CASE("The release version is consistent across the tree", "[release][packaging]") {
   const std::string version{packguard::kVersion};
-  CHECK(version == "1.0.0");
+  CHECK(version == "1.0.1");
   CHECK(version.starts_with("1."));  // the 1.x interface frozen above
 
   const fs::path packaging = source_dir() / "packaging";

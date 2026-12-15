@@ -93,7 +93,13 @@ if(COMPLETIONS)
   expect_file("${fishdir}/packguard.fish" 644 "${SOURCE_DIR}/completions/packguard.fish")
 endif()
 if(DOCS)
-  foreach(doc COPYING README.md SECURITY.md)
+  foreach(doc COPYING README.md SECURITY.md CHANGELOG.md)
+    expect_file("${docdir}/${doc}" 644 "${SOURCE_DIR}/${doc}")
+  endforeach()
+  # 1.0.1: operational guides and site examples (documentation, never in FULL_CONFDIR).
+  foreach(doc docs/allowlist.md docs/site-rule-packs.md docs/upgrading-to-1.0.1.md
+              examples/allowlist.toml examples/rules.d/50-site-ssh-key-exfil.toml
+              examples/rules.d/51-site-statoverride-setuid.toml)
     expect_file("${docdir}/${doc}" 644 "${SOURCE_DIR}/${doc}")
   endforeach()
 endif()
@@ -306,6 +312,24 @@ foreach(check "verify-policy;${STAGING}${FULL_CONFDIR}/policy.toml;policy OK"
     fail_check("installed packguard ${check}: exit ${rc}\n${out}${err}")
   endif()
 endforeach()
+# 1.0.1: the installed site examples are valid for the installed binary and
+# inactive: the example allowlist has no active entry, and nothing of them is
+# in the configuration directory (the manifest above is exact).
+if(DOCS)
+  foreach(check "verify-rules;--rules-dir;${STAGING}${docdir}/examples/rules.d;SITE-SUID-002"
+                "verify-rules;--rules-dir;${STAGING}${docdir}/examples/rules.d;SITE-EXFIL-002"
+                "verify-allowlist;${STAGING}${docdir}/examples/allowlist.toml;0 entries")
+    list(POP_BACK check want)
+    execute_process(
+      COMMAND "${staged_binary}" ${check}
+      RESULT_VARIABLE rc
+      OUTPUT_VARIABLE out
+      ERROR_VARIABLE err)
+    if(NOT rc EQUAL 0 OR NOT out MATCHES "${want}")
+      fail_check("installed packguard ${check}: exit ${rc}\n${out}${err}")
+    endif()
+  endforeach()
+endif()
 
 # --- cmake --install --prefix <other> is refused ---------------------------------------------
 set(guard "${STAGING}-prefix-guard")
