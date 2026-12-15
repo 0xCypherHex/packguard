@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# 1.0.1: an allowlist without entries. The CLI tests pass it explicitly
+# where they used to rely on the default allowlist path, so the allowlist of
+# a PackGuard installed on the build host never suppresses a test finding.
+schema_version = 1

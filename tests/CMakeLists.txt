@@ -192,12 +192,60 @@ file(WRITE "${PG_FIXTURES}/pacman_names.txt" "linux\n")
 set(PG_EXPECT "${CMAKE_CURRENT_SOURCE_DIR}/cli/expect_exit.cmake")
 set(PG_DATA "${CMAKE_CURRENT_SOURCE_DIR}/data")
 
+# 1.0.1: the CLI tests are hermetic. Without --policy, --allowlist or
+# --rules-dir, packguard reads the system configuration under the install
+# prefix (/etc/packguard for a distribution build). On a host where PackGuard
+# is already installed that configuration either cannot be read by the build
+# user (the packages install rules.d as root:_packguard 0750, so every scan
+# exited 1) or, as root, adds the site's rule packs and allowlist to every
+# test. packguard_cli_test() therefore passes each option a test leaves out,
+# right after the subcommand: the built-in defaults as a file, an empty
+# allowlist and an empty rules directory. Tests that pass an option keep
+# their own value. cli.hermetic_configuration checks every registered command.
+set(PG_HERMETIC_POLICY "${PG_DATA}/policy_builtin_defaults.toml")
+set(PG_HERMETIC_ALLOWLIST "${PG_DATA}/allowlist_empty.toml")
+set(PG_HERMETIC_RULES "${CMAKE_CURRENT_BINARY_DIR}/rules-none")
+# Fixed modes: as root, the loader refuses group- or world-writable directories.
+file(MAKE_DIRECTORY "${PG_HERMETIC_RULES}")
+file(CHMOD "${PG_HERMETIC_RULES}" DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+     GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+# Subcommands that read the configuration, and which options each accepts.
+set(PG_CONFIG_SUBCOMMANDS scan scan-pkgbuild diff scan-hook verify-rules)
+
 # packguard_cli_test(<name> <expected-exit> [STDIN <file>] [STDOUT_REGEX <re>]
 #                    [RUNNER <program>] ARGS <args...>)
 # RUNNER (Phase 5A) runs another program than packguard with ARGS, e.g. the
 # fake pacman parent of a hook.
 function(packguard_cli_test name expected)
   cmake_parse_arguments(PARSE_ARGV 2 T "" "STDIN;STDOUT_REGEX;STDERR_REGEX;RUNNER" "ARGS")
+  set(subcommand_at -1)
+  set(i 0)
+  foreach(arg IN LISTS T_ARGS)
+    if(arg IN_LIST PG_CONFIG_SUBCOMMANDS)
+      set(subcommand_at ${i})
+      break()
+    endif()
+    math(EXPR i "${i} + 1")
+  endforeach()
+  if(subcommand_at GREATER -1 AND NOT "--help" IN_LIST T_ARGS)
+    list(GET T_ARGS ${subcommand_at} subcommand)
+    set(hermetic "")
+    if(NOT subcommand STREQUAL "verify-rules")
+      if(NOT "--policy" IN_LIST T_ARGS)
+        list(APPEND hermetic --policy "${PG_HERMETIC_POLICY}")
+      endif()
+      if(NOT "--allowlist" IN_LIST T_ARGS)
+        list(APPEND hermetic --allowlist "${PG_HERMETIC_ALLOWLIST}")
+      endif()
+    endif()
+    if(NOT "--rules-dir" IN_LIST T_ARGS)
+      list(APPEND hermetic --rules-dir "${PG_HERMETIC_RULES}")
+    endif()
+    if(hermetic)
+      math(EXPR insert_at "${subcommand_at} + 1")
+      list(INSERT T_ARGS ${insert_at} ${hermetic})
+    endif()
+  endif()
   string(REPLACE ";" "|" joined_args "${T_ARGS}")
   if(NOT T_RUNNER)
     set(T_RUNNER "$<TARGET_FILE:packguard>")
@@ -939,3 +987,11 @@ add_test(
     "${CMAKE_CURRENT_SOURCE_DIR}/cli/calibration_reproducible.cmake")
 set_tests_properties(cli.calibration_fixtures_reproducible
                      PROPERTIES REQUIRED_FILES "${PG_CALIBRATION}/SHA256SUMS" TIMEOUT 300)
+
+# 1.0.1: every registered CLI test that runs a configuration-reading
+# subcommand passes an explicit policy, allowlist and rules directory (see
+# packguard_cli_test()). Reads the generated CTestTestfile.cmake, so a test
+# added with a bare add_test() is caught too.
+add_test(NAME cli.hermetic_configuration
+         COMMAND ${CMAKE_COMMAND} "-DTEST_FILE=${CMAKE_CURRENT_BINARY_DIR}/CTestTestfile.cmake"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cli/check_hermetic.cmake")

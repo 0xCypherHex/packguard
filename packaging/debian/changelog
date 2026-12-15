@@ -28,12 +28,15 @@ packguard (1.0.1-1) unstable; urgency=medium
       escalation are unchanged (passwd: 180 -> 60).
   * Calibration regression suite: 34 fixtures built at test time with
     libarchive, 41 CTests calibration.<fixture>.<config>.
+  * The test suite never reads the build host's /etc/packguard: builds on a
+    host with PackGuard installed failed 172 CLI tests (dh_auto_test) when
+    run unprivileged, and would have used the site's rule packs as root.
   * Site examples installed under /usr/share/doc/packguard/examples (never
     active): SSH key exfiltration pack, revised statoverride pack
     (SITE-SUID-002 only), commented base-passwd allowlist entries.
   * Install CHANGELOG.md as the upstream changelog and the guides in docs/.
 
- -- PackGuard Contributors <packguard@example.org>  Sun, 13 Dec 2026 12:00:00 +0000
+ -- PackGuard Contributors <packguard@example.org>  Tue, 15 Dec 2026 12:00:00 +0000
 
 packguard (1.0.0-1) unstable; urgency=medium
 

@@ -12,7 +12,21 @@ are scored. `CHANGELOG.md` lists every change.
 
 1. **Upgrade the package** (`apt install ./packguard_1.0.1-1_amd64.deb`,
    `pacman -U packguard-1.0.1-1-x86_64.pkg.tar.zst`, …). The configuration in `/etc/packguard`
-   is kept.
+   is kept. Build the package on the release you install it on (see README, "Distribution
+   packages"): a `.deb` built on another release can depend on library packages that do not
+   exist on yours.
+
+   The installed 1.0.0 hook audits the new PackGuard package like any other package. Installed
+   from a local file, it has no cached 1.0.0 package to compare against, so it scans it in full
+   and reports **AST-PERSIST-008 HIGH** at `control/postinst`: the line that links
+   `/etc/apt/apt.conf.d/99packguard` to `/usr/share/packguard/hooks/99packguard`. This is
+   PackGuard's own hook, so it is expected. 1.0.0 and 1.0.1 give the same result. Run the
+   upgrade from a terminal, check that the report shows only that finding, and answer `y` at
+   the prompt. Unattended, the verdict is `block`. For an unattended upgrade, first add an
+   allowlist entry for AST-PERSIST-008 with the `sha256` and `package_name` shown in the report.
+   The digest depends on the debhelper version that built the package, so take it from your own
+   build. The Arch package ships its hook as a package file rather than writing it from a
+   script, so it reports nothing and the pacman hook allows it.
 2. **Replace `51-site-statoverride-setuid.toml`** if you deployed the 1.0.0 version from the QA
    bundle. 1.0.1's default pack covers its SITE-SUID-001 and SITE-SGID-001 (R1, R2), so the old
    file would count every `dpkg-statoverride` setuid/setgid grant twice. Install the 1.0.1

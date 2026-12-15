@@ -116,7 +116,7 @@ exit 0
 %{_sysusersdir}/packguard.conf
 
 %changelog
-* Sun Dec 13 2026 PackGuard Contributors <packguard@example.org> - 1.0.1-1
+* Tue Dec 15 2026 PackGuard Contributors <packguard@example.org> - 1.0.1-1
 - Release 1.0.1: calibration against a 239-package field sweep; exit and
   error codes, rule identifiers, report schema 1.0, configuration formats
   and policy keys unchanged, no new dependencies.
@@ -131,6 +131,8 @@ exit 0
   duplicates AST-SEC-014.
 - Scoring: S1 per-rule diminishing returns (0.5^(k-1)); thresholds,
   severities, exit codes and prompt -> block escalation unchanged.
+- The test suite never reads the build host's /etc/packguard (172 CLI tests
+  failed when built unprivileged on a host with PackGuard installed).
 - Calibration regression suite (34 fixtures, 41 tests); site examples under
   /usr/share/doc/packguard/examples; CHANGELOG.md and docs/ guides.
 

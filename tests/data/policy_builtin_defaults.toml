@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# 1.0.1: the built-in defaults, as a file. The CLI tests pass it explicitly
+# where they used to rely on the default policy path, so they never read
+# the policy of a PackGuard installed on the build host (see
+# packguard_cli_test() in tests/CMakeLists.txt). An empty policy yields the
+# built-in defaults (unit test "Empty policy yields built-in defaults").
+schema_version = 1

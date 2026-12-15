@@ -7,7 +7,7 @@ All notable changes to PackGuard. Every 1.x release keeps the interfaces frozen 
 report schema 1.0, rule identifiers, exit codes, error codes and the version-1 policy,
 allowlist and rule-pack formats (see "Compatibility (v1.x)" in `README.md`).
 
-## 1.0.1 (2026-12-13)
+## 1.0.1 (2026-12-15)
 
 This release calibrates 1.0.0 against a field sweep of 239 official packages: 179 Debian 13.8
 `.deb` and 60 Arch Linux `.pkg.tar.zst`. Run unattended, 1.0.0 blocked 12 of them and warned
@@ -111,6 +111,14 @@ rule differently (S1). See `docs/upgrading-to-1.0.1.md`.
   cover every false positive of the sweep, the hostile controls and three fail-closed
   controls, and the site rows load the shipped example rule packs. A host without the sandbox
   reports these tests as skipped, never as passed.
+* The CLI tests no longer depend on the build host's PackGuard installation. A test that left
+  out `--policy`, `--allowlist` or `--rules-dir` read the system configuration, which is
+  `/etc/packguard` in a distribution build. When an earlier PackGuard package was installed,
+  unprivileged builds could not read its `rules.d` (`root:_packguard` 0750), and 172 tests
+  failed. 1.0.0 has the same defect. Root builds would instead have loaded the site's rule
+  packs and allowlist into the tests. `packguard_cli_test()` now passes every left-out option
+  explicitly: the built-in defaults as a file, an empty allowlist and an empty rules directory.
+  The new test `cli.hermetic_configuration` checks every registered command.
 * New unit tests for C1–C6, R1–R3, S1, the site examples and these release notes. The
   1.0.0 test "Cumulative score raises verdicts but never the exit code" now builds its findings
   under distinct rule identifiers. Under S1 only repetitions of one rule decay, so the test
@@ -120,7 +128,11 @@ rule differently (S1). See `docs/upgrading-to-1.0.1.md`.
 
 * This `CHANGELOG.md` and the guides in `docs/`: allowlist operations (`docs/allowlist.md`),
   site rule packs (`docs/site-rule-packs.md`) and the 1.0.0 → 1.0.1 upgrade
-  (`docs/upgrading-to-1.0.1.md`). They are installed with the packages.
+  (`docs/upgrading-to-1.0.1.md`). They are installed with the packages. The upgrade guide
+  explains the AST-PERSIST-008 finding (PackGuard's own APT hook link) that the installed 1.0.0
+  hook reports when it audits the 1.0.1 Debian package.
+* README: build each distribution package on the release it is installed on, because the
+  binary package's library dependencies come from the build host.
 * `packguard-policy(5)` documents S1. `packguard-rules(5)` documents R1–R3 and the C1–C6
   behaviour.
 
