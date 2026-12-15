@@ -22,7 +22,14 @@
 #   /usr/share/bash-completion/completions/packguard
 #   /usr/share/zsh/site-functions/_packguard          (Debian: zsh/vendor-completions)
 #   /usr/share/fish/vendor_completions.d/packguard.fish
-#   /usr/share/doc/packguard/{README.md,SECURITY.md,COPYING}  PACKGUARD_INSTALL_DOCS=ON
+#   /usr/share/doc/packguard/{README.md,SECURITY.md,CHANGELOG.md,COPYING}
+#   /usr/share/doc/packguard/docs/*.md               operational guides
+#   /usr/share/doc/packguard/examples/               site examples, never active:
+#       allowlist.toml, rules.d/50-site-ssh-key-exfil.toml,
+#       rules.d/51-site-statoverride-setuid.toml     (docs: PACKGUARD_INSTALL_DOCS=ON;
+#                                                     Debian and RPM install the same
+#                                                     files through debian/docs,
+#                                                     debian/examples and %doc)
 #
 # Configuration files are installed root:root 0644 / 0755 (when installed as
 # root): CMake cannot know whether the _packguard group exists yet. The
@@ -37,7 +44,9 @@ option(PACKGUARD_INSTALL_PACMAN_HOOK
        "Also install the pacman hook into <DATADIR>/libalpm/hooks (Arch Linux packages)" OFF)
 option(PACKGUARD_INSTALL_MANPAGES "Install the manual pages" ON)
 option(PACKGUARD_INSTALL_COMPLETIONS "Install the bash, zsh and fish completions" ON)
-option(PACKGUARD_INSTALL_DOCS "Install README.md, SECURITY.md and COPYING into DOCDIR" ON)
+option(PACKGUARD_INSTALL_DOCS
+       "Install README.md, SECURITY.md, CHANGELOG.md, COPYING, docs/ and the site examples into DOCDIR"
+       ON)
 set(PACKGUARD_BASH_COMPLETION_DIR
     "${CMAKE_INSTALL_DATADIR}/bash-completion/completions"
     CACHE STRING "bash completion directory (relative to the prefix, or absolute)")
@@ -161,6 +170,15 @@ if(PACKGUARD_INSTALL_COMPLETIONS)
   install(FILES completions/_packguard DESTINATION "${PACKGUARD_ZSH_COMPLETION_DIR}")
   install(FILES completions/packguard.fish DESTINATION "${PACKGUARD_FISH_COMPLETION_DIR}")
 endif()
+# 1.0.1: the operational guides and the site examples. The examples are
+# documentation: they go to DOCDIR/examples, never into the configuration
+# directory, so none of them is active until an administrator copies it.
+set(PACKGUARD_DOC_GUIDES docs/allowlist.md docs/site-rule-packs.md docs/upgrading-to-1.0.1.md)
+set(PACKGUARD_EXAMPLE_RULE_PACKS examples/rules.d/50-site-ssh-key-exfil.toml
+                                 examples/rules.d/51-site-statoverride-setuid.toml)
 if(PACKGUARD_INSTALL_DOCS)
-  install(FILES COPYING README.md SECURITY.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+  install(FILES COPYING README.md SECURITY.md CHANGELOG.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+  install(FILES ${PACKGUARD_DOC_GUIDES} DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
+  install(FILES examples/allowlist.toml DESTINATION ${CMAKE_INSTALL_DOCDIR}/examples)
+  install(FILES ${PACKGUARD_EXAMPLE_RULE_PACKS} DESTINATION ${CMAKE_INSTALL_DOCDIR}/examples/rules.d)
 endif()

@@ -184,6 +184,43 @@ TEST_CASE("FS-PERM-001: setuid/setgid files and escalation to critical", "[fs][p
   CHECK(only_rule(analyse(again, false), kRuleFsSetuid).severity == Severity::High);
 }
 
+TEST_CASE("FS-PERM-001: /usr/local is not a privileged program directory (1.0.1 C6)",
+          "[fs][perm][c6]") {
+  Phase4Manifest b;
+  b.file("./usr/local/bin/helper", corpus::minimal_elf(), 04755);
+  b.file("./usr/local/sbin/helper", corpus::minimal_elf(), 04755);
+  b.file("./usr/local/lib/pkg/helper", corpus::minimal_elf(), 04755);
+  b.file("./usr/local/libexec/helper", corpus::minimal_elf(), 04755);
+  b.file("./usr/local/games/helper", corpus::minimal_elf(), 02755, 0, 60);
+  b.file("./opt/vendor/bin/chrome-sandbox", corpus::minimal_elf(), 04755);
+  b.file("./var/lib/pkg/helper", corpus::minimal_elf(), 04755);
+  b.file("./usr/bin/helper", corpus::minimal_elf(), 04755);
+  b.file("./usr/libexec/helper", corpus::minimal_elf(), 04755);
+  b.file("./usr/lib/dbus-1.0/dbus-daemon-launch-helper", corpus::minimal_elf(), 04754);
+  const std::vector<Finding> f = analyse(b);
+  std::map<std::string, const Finding*> by_path;
+  for (const Finding& x : f) {
+    if (x.rule_id == kRuleFsSetuid) {
+      by_path[x.artifact_path] = &x;
+    }
+  }
+  REQUIRE(by_path.size() == 10);
+  for (const char* path : {"data/usr/local/bin/helper", "data/usr/local/sbin/helper",
+                           "data/usr/local/lib/pkg/helper", "data/usr/local/libexec/helper",
+                           "data/usr/local/games/helper", "data/var/lib/pkg/helper"}) {
+    INFO(path);
+    CHECK(by_path.at(path)->severity == Severity::Critical);
+    CHECK(contains(by_path.at(path)->evidence, "unusual location for a privileged program"));
+  }
+  // /opt stays a standard location (third-party setuid sandboxes live there).
+  for (const char* path : {"data/opt/vendor/bin/chrome-sandbox", "data/usr/bin/helper",
+                           "data/usr/libexec/helper",
+                           "data/usr/lib/dbus-1.0/dbus-daemon-launch-helper"}) {
+    INFO(path);
+    CHECK(by_path.at(path)->severity == Severity::High);
+  }
+}
+
 TEST_CASE("FS-PERM-002 and FS-PERM-003: modes and ownership", "[fs][perm]") {
   Phase4Manifest b;
   b.file("./usr/share/x/state", "s", 0666);

@@ -81,6 +81,8 @@ add_executable(
   # Phase 5B: v1.0.0 interface freeze, release metadata, install defaults
   unit/test_release_freeze.cpp
   unit/test_install_defaults.cpp
+  # 1.0.1: site examples and release notes
+  unit/test_site_examples.cpp
   # Exit-code normalisation: a failure is never reported as CTest's skip code 4.
   unit/catch_main.cpp)
 
@@ -825,3 +827,115 @@ packguard_cli_test(help_files 0 STDOUT_REGEX "policy +${PACKGUARD_DEFAULT_POLICY
 packguard_cli_test(help_data_dir 0 STDOUT_REGEX "data +${PACKGUARD_INSTALL_FULL_PKGDATADIR} "
                    ARGS --help)
 
+
+# --- 1.0.1: calibration regression suite -------------------------------------------------
+# tests/data/calibration/fixtures.toml declares 34 minimal .deb packages: the
+# false positives of the QA week-2 sweep (fp-*), the hostile controls that
+# every calibration must keep detecting (tp-*) and three fail-closed controls
+# (gate-*). expected.tsv holds the required outcome of each of its 41 rows;
+# CTest runs one test per row, calibration.<fixture>.<config>. The fixtures
+# are built at test time with libarchive, without dpkg-deb, openssl or Python
+# (none is available in Arch checkdepends or RPM %check), and the setuid
+# payload is the tiny ELF built here. No third-party binary is committed.
+set(PG_CALIBRATION_DATA "${PG_DATA}/calibration")
+set(PG_CALIBRATION "${CMAKE_CURRENT_BINARY_DIR}/calibration-fixtures")
+
+# The payload is always hardened and never instrumented, whatever the build
+# type: like the /usr/bin/true of the original QA fixtures, it must give
+# FS-PERM-001 nothing to report but its mode and location.
+add_executable(packguard_calibration_payload calibration/payload.cpp)
+target_compile_options(packguard_calibration_payload PRIVATE -O2 -fPIE -fno-sanitize=all)
+target_link_options(packguard_calibration_payload PRIVATE -pie -fno-sanitize=all -Wl,-z,relro
+                    -Wl,-z,now -Wl,-z,noexecstack)
+set_target_properties(packguard_calibration_payload PROPERTIES SKIP_BUILD_RPATH ON)
+
+# Fixtures that ship the payload declare the host's Debian architecture, so
+# the ELF analyzer sees a native object ("all" for an unknown port, which the
+# analyzer treats as architecture-independent).
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _pg_cpu)
+if(_pg_cpu MATCHES "^(x86_64|amd64)$")
+  set(PG_CALIBRATION_ARCH amd64)
+elseif(_pg_cpu MATCHES "^(aarch64|arm64)$")
+  set(PG_CALIBRATION_ARCH arm64)
+elseif(_pg_cpu MATCHES "^i[3-6]86$")
+  set(PG_CALIBRATION_ARCH i386)
+elseif(_pg_cpu MATCHES "^armv7")
+  set(PG_CALIBRATION_ARCH armhf)
+elseif(_pg_cpu MATCHES "^(ppc64le|powerpc64le)$")
+  set(PG_CALIBRATION_ARCH ppc64el)
+elseif(_pg_cpu MATCHES "^(s390x|riscv64)$")
+  set(PG_CALIBRATION_ARCH "${_pg_cpu}")
+elseif(_pg_cpu MATCHES "^loongarch64$")
+  set(PG_CALIBRATION_ARCH loong64)
+else()
+  set(PG_CALIBRATION_ARCH all)
+endif()
+
+add_executable(packguard_calibration_fixtures tools/calibration_fixtures.cpp)
+target_link_libraries(packguard_calibration_fixtures PRIVATE packguard_corpus packguard_lib
+                                                             packguard_build_options)
+add_custom_command(
+  OUTPUT "${PG_CALIBRATION}/SHA256SUMS"
+  COMMAND packguard_calibration_fixtures --spec "${PG_CALIBRATION_DATA}/fixtures.toml" --elf
+          "$<TARGET_FILE:packguard_calibration_payload>" --arch "${PG_CALIBRATION_ARCH}" --out
+          "${PG_CALIBRATION}"
+  DEPENDS packguard_calibration_fixtures packguard_calibration_payload
+          "${PG_CALIBRATION_DATA}/fixtures.toml"
+  COMMENT "Generating the calibration fixtures"
+  VERBATIM)
+add_custom_target(packguard_calibration_fixture_set ALL DEPENDS "${PG_CALIBRATION}/SHA256SUMS")
+
+# Runs one row; the site rows load the shipped examples/rules.d packs from the
+# source tree (no copies are kept under tests/).
+add_executable(packguard_calibration_check tools/calibration_check.cpp)
+target_link_libraries(packguard_calibration_check PRIVATE nlohmann_json::nlohmann_json
+                                                          packguard_build_options)
+
+set_property(
+  DIRECTORY
+  APPEND
+  PROPERTY CMAKE_CONFIGURE_DEPENDS "${PG_CALIBRATION_DATA}/expected.tsv")
+file(READ "${PG_CALIBRATION_DATA}/expected.tsv" _pg_tsv)
+# Only the first two columns are read here; ';' (the checks separator) is
+# CMake's list separator.
+string(REPLACE ";" "," _pg_tsv "${_pg_tsv}")
+string(REPLACE "\n" ";" _pg_rows "${_pg_tsv}")
+set(_pg_calibration_tests 0)
+foreach(_pg_row IN LISTS _pg_rows)
+  if(_pg_row STREQUAL "" OR _pg_row MATCHES "^#" OR _pg_row MATCHES "^fixture\t")
+    continue()
+  endif()
+  if(NOT _pg_row MATCHES "^([a-z0-9][a-z0-9.+-]*)\t([a-z-]+)\t")
+    message(FATAL_ERROR "tests/data/calibration/expected.tsv: malformed row '${_pg_row}'")
+  endif()
+  set(_pg_name "calibration.${CMAKE_MATCH_1}.${CMAKE_MATCH_2}")
+  add_test(
+    NAME "${_pg_name}"
+    COMMAND
+      packguard_calibration_check --packguard "$<TARGET_FILE:packguard>" --expected
+      "${PG_CALIBRATION_DATA}/expected.tsv" --fixtures "${PG_CALIBRATION}" --fixture
+      "${CMAKE_MATCH_1}" --config "${CMAKE_MATCH_2}" --policy "${PG_SANDBOX_POLICY}" --site-rules
+      "${PROJECT_SOURCE_DIR}/examples/rules.d")
+  # 77: the host cannot provide the sandbox (reported as skipped, never passed).
+  set_tests_properties(
+    "${_pg_name}" PROPERTIES REQUIRED_FILES "${PG_CALIBRATION}/SHA256SUMS" SKIP_RETURN_CODE 77
+                             TIMEOUT 300 LABELS calibration)
+  math(EXPR _pg_calibration_tests "${_pg_calibration_tests} + 1")
+endforeach()
+if(_pg_calibration_tests EQUAL 0)
+  message(FATAL_ERROR "tests/data/calibration/expected.tsv defines no calibration test")
+endif()
+message(STATUS "Calibration suite: ${_pg_calibration_tests} tests (tests/data/calibration)")
+
+# The fixtures are reproducible: a second build gives byte-identical files.
+add_test(
+  NAME cli.calibration_fixtures_reproducible
+  COMMAND
+    ${CMAKE_COMMAND} "-DGENERATOR=$<TARGET_FILE:packguard_calibration_fixtures>"
+    "-DSPEC=${PG_CALIBRATION_DATA}/fixtures.toml"
+    "-DELF=$<TARGET_FILE:packguard_calibration_payload>" "-DARCH=${PG_CALIBRATION_ARCH}"
+    "-DREFERENCE=${PG_CALIBRATION}/SHA256SUMS"
+    "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/calibration-reproducible" -P
+    "${CMAKE_CURRENT_SOURCE_DIR}/cli/calibration_reproducible.cmake")
+set_tests_properties(cli.calibration_fixtures_reproducible
+                     PROPERTIES REQUIRED_FILES "${PG_CALIBRATION}/SHA256SUMS" TIMEOUT 300)

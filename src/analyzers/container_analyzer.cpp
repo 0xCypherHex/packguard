@@ -12,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -158,6 +159,21 @@ constexpr RuleInfo kMagic{
     "files evade reviews and tools that trust extensions.",
     "Inspect the file. If it is not an intentional, documented part of the package, treat the "
     "package as tampered with."};
+// 1.0.1 (C5): the same rule, reported as INFO for a configuration file under
+// /etc whose "#!" line names a declarative configuration loader.
+constexpr RuleInfo kMagicConfigLoader{
+    kRuleMagic, Severity::Info,
+    "The file is named like configuration and starts with a \"#!\" line, but the interpreter is "
+    "a declarative configuration loader (for example `nft -f` for an nftables ruleset), which "
+    "reads the file as data rather than running it as a program. Reported for visibility.",
+    "Nothing to do if the file is the package's documented configuration; it is loaded by the "
+    "named tool."};
+
+// 1.0.1 (C5): interpreters that read a "#!" configuration file as
+// declarative data. Closed list; an entry needs evidence from a distribution
+// package (nftables ships /etc/nftables.conf with "#!/usr/sbin/nft -f").
+// Shells, `env` and every other interpreter run code and stay HIGH.
+constexpr std::array<std::string_view, 1> kDeclarativeConfigLoaders = {"nft"};
 
 struct DataTree {
   std::string_view prefix;
@@ -258,6 +274,41 @@ struct StreamState {
 bool path_within(std::string_view path, std::string_view root) noexcept {
   return path == root ||
          (path.size() > root.size() && path.starts_with(root) && path[root.size()] == '/');
+}
+
+// 1.0.1 (C5): the basename of the interpreter named by a "#!" line when it
+// is a declarative configuration loader (kDeclarativeConfigLoaders), for a
+// regular payload file under etc/ (data/etc/... in a .deb, etc/... in an
+// Arch package). The interpreter must be an absolute path whose first token
+// is complete within the probed head; anything else is not a loader.
+std::optional<std::string_view> declarative_config_loader(const ManifestEntry& e,
+                                                          const NormalizedPath& np,
+                                                          std::string_view head) noexcept {
+  if (e.type != EntryType::Regular || e.content != ContentKind::Script ||
+      (e.stream != EntryStream::DebData && e.stream != EntryStream::ArchPackage) || np.escapes ||
+      np.absolute || np.has_parent_ref || !np.path.starts_with("etc/") ||
+      !head.starts_with("#!")) {
+    return std::nullopt;
+  }
+  std::string_view rest = head.substr(2);
+  while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+    rest.remove_prefix(1);
+  }
+  const std::size_t end = rest.find_first_of(" \t\r\n");
+  if (end == std::string_view::npos) {
+    return std::nullopt;  // the interpreter line does not end within the probe
+  }
+  const std::string_view interpreter = rest.substr(0, end);
+  if (!interpreter.starts_with("/")) {
+    return std::nullopt;
+  }
+  const std::string_view base = interpreter.substr(interpreter.rfind('/') + 1);
+  for (const std::string_view loader : kDeclarativeConfigLoaders) {
+    if (base == loader) {
+      return loader;
+    }
+  }
+  return std::nullopt;
 }
 
 class Analyzer {
@@ -485,9 +536,16 @@ class Analyzer {
       magic_fired = true;
       const Confidence c =
           (e.content == ContentKind::Elf || exec_bit) ? Confidence::High : Confidence::Medium;
-      out_.add(kMagic, c, where,
-               squote(e.path) + " is named like a data file but its magic bytes identify " + kind +
-                   (exec_bit ? " (mode has execute bits)" : ""));
+      if (const auto loader = declarative_config_loader(e, np, *head); loader.has_value()) {
+        out_.add(kMagicConfigLoader, c, where,
+                 squote(e.path) + " is named like a data file and is an interpreter script (#!) " +
+                     "for the declarative configuration loader '" + std::string(*loader) + "'" +
+                     (exec_bit ? " (mode has execute bits)" : ""));
+      } else {
+        out_.add(kMagic, c, where,
+                 squote(e.path) + " is named like a data file but its magic bytes identify " +
+                     kind + (exec_bit ? " (mode has execute bits)" : ""));
+      }
     }
     if (executable_content && !magic_fired &&
         (e.stream == EntryStream::DebData || e.stream == EntryStream::ArchPackage)) {

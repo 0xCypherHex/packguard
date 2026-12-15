@@ -3,7 +3,7 @@
 .\"
 .\" packguard-rules(5). Paths are written for the distribution layout
 .\" (prefix /usr); the build rewrites them for other install prefixes.
-.TH PACKGUARD-RULES 5 2026-11-29 "PackGuard 1.0.0" "File Formats"
+.TH PACKGUARD-RULES 5 2026-12-13 "PackGuard 1.0.1" "File Formats"
 .SH NAME
 packguard\-rules \- PackGuard rule packs, rule identifiers and report formats
 .SH SYNOPSIS
@@ -241,6 +241,36 @@ and
 (staging during a PKGBUILD's
 .BR package ()),
 which are ignored by default.
+.PP
+Some operations add no new content and match no file\-operation rule:
+writing a backup name that no consumer reads
+.RI ( *.dpkg\-old ,
+.IR *.ucf\-dist ,
+.IR *.pacnew ,
+.IR *~ ,
+\&...), moving or copying a saved copy of a file back into place, and,
+since 1.0.1, a
+.B mv
+or
+.B cp
+between
+.I NAME
+and
+.IR NAME . EXT
+in the same directory, in either direction, when
+.I EXT
+is a single alphanumeric suffix and
+.I NAME
+names the package (procps restores its old
+.I /etc/init.d/procps
+as
+.I procps.sh
+this way).
+Writing new content, a rename from another directory
+.RI ( /var/tmp
+to
+.IR /etc/init.d )
+and a rename between unrelated names still match.
 .SS Matching strings: on = "string"
 Any string literal or here\-document body.
 .TP
@@ -295,7 +325,20 @@ Dynamic evaluation of computed code.
 Inline interpreter code (python \-c, perl \-e, awk with system(), ...).
 .TP
 .B AST\-OBF\-004
-High\-entropy encoded string literals.
+High\-entropy encoded string literals, at most one finding per literal or
+here\-document (1.0.1).
+Consecutive lines of base64 or base32 text wrapped at 60, 64 or 76 columns
+are joined into one blob first; such a finding reads
+.RI \(lq N " lines, " M " encoded chars, " H " bits/char" \(rq,
+followed by
+.RB \(lq ", gzip header" \(rq
+(or xz, zstd, bzip2) when the decoded data starts with a compression
+header.
+A literal that is one long token keeps the 1.0.0 form
+.RI \(lq N "\-byte literal with " H " bits/char: ..." \(rq.
+The severity is unchanged, and decoded data piped into a shell or
+interpreter is still
+.BR AST\-OBF\-001 .
 .TP
 .B AST\-NET\-001
 Network access (download tools, sockets,
@@ -304,6 +347,23 @@ critical when the data reaches a shell or interpreter.
 .TP
 .B AST\-PERSIST\-007
 systemd units, generators and targets written, linked or enabled.
+A unit counts as shipped when the payload holds it in a systemd unit
+directory; since 1.0.1 an instance
+.IB name @ instance . type
+also counts as shipped when the payload holds its template
+.IB name @. type
+(decided from the payload's files, never from the package name).
+A drop\-in
+.IB unit .d/*.conf
+for a unit the package ships is INFO under
+.I /run/systemd/
+(removed at reboot) and LOW under
+.I /etc/systemd/
+(1.0.1), even for a core unit such as
+.BR dbus\-broker ;
+drop\-ins for units the package does not ship keep their severity (HIGH for
+another package's
+.BR ssh.service ).
 .TP
 .B PERL\-EXEC\-001
 Perl string eval, s///ee, do/require of computed or writable files,
@@ -402,13 +462,28 @@ Disables an AppArmor profile.
 Stops, disables or masks a security service.
 .TP
 .B AST\-SEC\-013
-Creates a setuid binary.
+Creates a setuid binary:
+.B chmod
+and
+.B install
+with a setuid mode, and since 1.0.1
+.B dpkg\-statoverride
+.BI \-\-add " user group mode"
+with a setuid mode
+.RB ( 0*[4\-7][0\-7]{3} ),
+which makes a program that the payload ships as 0755 setuid at configure
+time.
 .TP
 .B AST\-SEC\-014
 Grants a dangerous file capability.
 .TP
 .B AST\-SEC\-015
 Grants a file capability.
+Since 1.0.1 an argument that carries a capability
+.B AST\-SEC\-014
+reports is not reported again here; benign grants such as
+.B cap_net_raw+p
+still are.
 .TP
 .B AST\-SEC\-016
 Deletes, truncates or redirects system logs.
@@ -429,7 +504,13 @@ Writes kernel parameters under /proc/sys.
 Adds host\-name overrides to /etc/hosts.
 .TP
 .B AST\-SEC\-022
-Sets the setgid bit.
+Sets the setgid bit; since 1.0.1 also
+.B dpkg\-statoverride
+.BI \-\-add " user group mode"
+with a setgid\-only mode
+.RB ( 0*[23][0\-7]{3} ,
+cron's
+.BR crontab ).
 .TP
 .B AST\-SEC\-023
 Rewrites the resolver configuration.
@@ -459,6 +540,20 @@ Executables hidden in data\-only trees; files that embed an ELF header.
 .TP
 .B CONT\-MAGIC\-001
 A name that contradicts the magic bytes.
+Since 1.0.1 a regular payload file under
+.I etc/
+whose
+.B #!
+line names a declarative configuration loader is INFO, and the evidence
+names the loader.
+The loader is the basename of the first token, which must be an absolute
+path, and the list is closed:
+.BR nft ,
+as in nftables'
+.IR /etc/nftables.conf .
+ELF content, shells,
+.B env
+and every other interpreter stay HIGH.
 .TP
 .B CONT\-BOMB\-001
 Decompression bomb (the scan aborts with exit status 2).
@@ -479,7 +574,13 @@ Packed executables (UPX and high\-entropy executable segments).
 Malformed or inconsistent ELF files, parser disagreement.
 .TP
 .B FS\-PERM\-001
-setuid and setgid files.
+setuid and setgid files: HIGH, or CRITICAL for a weakly hardened ELF, a
+group\- or world\-writable file, a hidden path, or an unusual location.
+Since 1.0.1 everything under
+.I /usr/local
+is an unusual location (distribution packages never install there);
+.I /opt
+is still a standard one.
 .TP
 .B FS\-PERM\-002
 World\-writable files and directories without the sticky bit.
@@ -742,6 +843,29 @@ Validate the set:
 packguard verify\-rules \-\-rules\-dir /etc/packguard/rules.d
 .EE
 .RE
+.PP
+The PackGuard documentation ships two site packs as examples, which are
+never active until an administrator copies them into
+.IR /etc/packguard/rules.d/ :
+.I examples/rules.d/50\-site\-ssh\-key\-exfil.toml
+.RB ( SITE\-EXFIL\-001 ,
+.BR SITE\-EXFIL\-002 :
+an SSH private key sent with a network tool, critical) and
+.I examples/rules.d/51\-site\-statoverride\-setuid.toml
+.RB ( SITE\-SUID\-002 :
+a setuid mode granted with
+.B dpkg\-statoverride
+outside the standard program directories, critical).
+The distribution packages install them under
+.IR /usr/share/doc/packguard/examples/ ;
+.I docs/site\-rule\-packs.md
+next to them explains how to deploy them.
+The 1.0.0 version of the second pack also defined SITE\-SUID\-001 and
+SITE\-SGID\-001, which
+.B AST\-SEC\-013
+and
+.B AST\-SEC\-022
+cover since 1.0.1: replace it with the 1.0.1 example.
 .SH FILES
 .TP
 .I /etc/packguard/rules.d/*.toml

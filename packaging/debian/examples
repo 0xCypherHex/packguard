@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# Site examples, installed under /usr/share/doc/packguard/examples/ and never
+# active: the administrator copies what they reviewed into /etc/packguard.
+examples/allowlist.toml
+examples/rules.d

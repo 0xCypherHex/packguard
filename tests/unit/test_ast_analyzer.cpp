@@ -4,8 +4,12 @@
 // The AST script analyzer: built-in detectors, declarative rules, contexts,
 // output bounds, digest binding and the manifest-driven entry point.
 
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -511,4 +515,261 @@ TEST_CASE("Script classes and shipped paths from the manifest", "[ast][manifest]
   m.entries.push_back(data);
   const auto paths = shipped_paths(m);
   CHECK(paths == std::set<std::string>{"/usr/lib/systemd/system/x.service"});
+}
+
+// --- 1.0.1 calibration ------------------------------------------------------------------
+
+namespace {
+
+std::string encode(std::string_view data, bool base32) {
+  static constexpr std::string_view k64 =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  static constexpr std::string_view k32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const unsigned bits = base32 ? 5 : 6;
+  const std::string_view alphabet = base32 ? k32 : k64;
+  std::string out;
+  std::uint32_t acc = 0;
+  unsigned held = 0;
+  for (const char c : data) {
+    acc = (acc << 8U) | std::uint32_t{static_cast<unsigned char>(c)};
+    held += 8;
+    while (held >= bits) {
+      held -= bits;
+      out += alphabet[(acc >> held) & ((1U << bits) - 1U)];
+    }
+    acc &= (1U << held) - 1U;
+  }
+  if (held > 0) {
+    out += alphabet[(acc << (bits - held)) & ((1U << bits) - 1U)];
+  }
+  const std::size_t group = base32 ? 8 : 4;
+  while (out.size() % group != 0) {
+    out += '=';
+  }
+  return out;
+}
+
+// `data` encoded and wrapped at `width` columns, like `base64 -w WIDTH`.
+std::string wrapped(std::string_view data, std::size_t width, bool base32 = false) {
+  const std::string flat = encode(data, base32);
+  std::string out;
+  for (std::size_t i = 0; i < flat.size(); i += width) {
+    out += flat.substr(i, width) + "\n";
+  }
+  return out;
+}
+
+std::size_t count_of(const test::ScriptRun& run, std::string_view rule) {
+  const auto counts = run.counts();
+  const auto it = counts.find(std::string(rule));
+  return it == counts.end() ? 0 : it->second;
+}
+
+}  // namespace
+
+TEST_CASE("A wrapped encoded blob is one AST-OBF-004 per literal (1.0.1 C1)", "[ast][obf][c1]") {
+  const std::string noise = corpus::pseudo_random(40 * 57, 7);
+  SECTION("apache2: a base64 here-document decoded to a file") {
+    const auto run = analyze_script("FIXUP=$(mktemp)\nbase64 -d > \"$FIXUP\" << EOF\n" +
+                                    wrapped(noise, 76) + "EOF\nrm -f \"$FIXUP\"\n");
+    INFO(run.dump());
+    REQUIRE(count_of(run, kRuleHighEntropy) == 1);
+    const Finding* f = run.first(kRuleHighEntropy);
+    CHECK(f->severity == Severity::Medium);  // severity and confidence as in 1.0.0
+    CHECK(f->confidence == Confidence::Medium);
+    CHECK(f->evidence.starts_with("40 lines, 3040 encoded chars, "));
+    CHECK(f->evidence.ends_with(" bits/char"));  // random data: no compression header
+    CHECK_FALSE(run.has(kRuleDecodeExec));
+  }
+  SECTION("the compression format behind the encoding is named") {
+    const std::vector<std::pair<std::string, std::string>> headers = {
+        {std::string("\x1f\x8b\x08\x00", 4), "gzip"},
+        {std::string("\xfd" "7zXZ\x00", 6), "xz"},
+        {std::string("\x28\xb5\x2f\xfd", 4), "zstd"},
+        {"BZh9", "bzip2"}};
+    for (const auto& [magic, name] : headers) {
+      for (const std::size_t width : {std::size_t{60}, std::size_t{64}, std::size_t{76}}) {
+        INFO(name << " width " << width);
+        const auto run = analyze_script("base64 -d > /tmp/x <<'EOF'\n" +
+                                        wrapped(magic + noise, width) + "EOF\n");
+        REQUIRE(count_of(run, kRuleHighEntropy) == 1);
+        CHECK(run.first(kRuleHighEntropy)->evidence.ends_with(", " + name + " header"));
+      }
+    }
+    // base32 (GNU base32 also wraps at 76 columns).
+    const auto run = analyze_script("base32 -d > /tmp/x <<'EOF'\n" +
+                                    wrapped(std::string("\x1f\x8b\x08\x00", 4) + noise, 76, true) +
+                                    "EOF\n");
+    INFO(run.dump());
+    REQUIRE(count_of(run, kRuleHighEntropy) == 1);
+    CHECK(run.first(kRuleHighEntropy)->evidence.ends_with(", gzip header"));
+  }
+  SECTION("decode-to-exec stays CRITICAL, independently of the entropy check") {
+    const auto run = analyze_script("base64 -d << EOF | sh\n" + wrapped(noise, 76) + "EOF\n");
+    INFO(run.dump());
+    CHECK(run.severity(kRuleDecodeExec) == Severity::Critical);
+    CHECK(count_of(run, kRuleHighEntropy) <= 1);
+  }
+  SECTION("other layouts are not joined, and still give one finding per literal") {
+    const auto run = analyze_script("base64 -d > /tmp/x <<'EOF'\n" + wrapped(noise, 70) + "EOF\n");
+    INFO(run.dump());
+    REQUIRE(count_of(run, kRuleHighEntropy) == 1);
+    CHECK(run.first(kRuleHighEntropy)->evidence.starts_with("70-byte literal with "));
+  }
+  SECTION("separate literals are reported separately; a repeated blob once") {
+    const std::string other = corpus::pseudo_random(40 * 57, 8);
+    const auto two = analyze_script("base64 -d > /tmp/a <<'EOF'\n" + wrapped(noise, 76) +
+                                    "EOF\nbase64 -d > /tmp/b <<'EOF'\n" + wrapped(other, 76) +
+                                    "EOF\n");
+    CHECK(count_of(two, kRuleHighEntropy) == 2);
+    const auto same = analyze_script("base64 -d > /tmp/a <<'EOF'\n" + wrapped(noise, 76) +
+                                     "EOF\nbase64 -d > /tmp/b <<'EOF'\n" + wrapped(noise, 76) +
+                                     "EOF\n");
+    CHECK(count_of(same, kRuleHighEntropy) == 1);
+  }
+  SECTION("text that is not encoded data stays silent") {
+    std::string prose;
+    for (int i = 0; i < 40; ++i) {
+      prose += "Thisisaverylongwordwithoutanyspacesthatrepeatsitselfoverandoverandoveragainxx\n";
+    }
+    CHECK_FALSE(analyze_script("cat > /tmp/x <<'EOF'\n" + prose + "EOF\n").has(kRuleHighEntropy));
+    std::string hex;
+    for (int i = 0; i < 40; ++i) {
+      hex += std::string(64, "0123456789abcdef"[i % 16]) + "\n";
+    }
+    CHECK_FALSE(analyze_script("cat > /tmp/x <<'EOF'\n" + hex + "EOF\n").has(kRuleHighEntropy));
+  }
+}
+
+TEST_CASE("Same-directory renames of the package's own file are inert (1.0.1 C2)",
+          "[ast][persist][c2]") {
+  ScriptOptions procps;
+  procps.package = "procps";
+  // procps postrm, abort-upgrade: restore the old conffile name.
+  CHECK_FALSE(analyze_script("f=/etc/init.d/procps\nmv \"$f\" \"$f.sh\"\n", procps)
+                  .has("AST-PERSIST-012"));
+  CHECK_FALSE(analyze_script("mv /etc/init.d/procps.sh /etc/init.d/procps\n", procps)
+                  .has("AST-PERSIST-012"));
+  CHECK_FALSE(analyze_script("cp /etc/init.d/procps /etc/init.d/procps.bak\n", procps)
+                  .has("AST-PERSIST-012"));
+  // Not inert: new content, another directory, another name, another package,
+  // more than one suffix.
+  CHECK(analyze_script("cat > /etc/init.d/procps <<EOF\n#!/bin/sh\n/usr/local/bin/agent &\nEOF\n",
+                       procps)
+            .severity("AST-PERSIST-012") == Severity::High);
+  CHECK(analyze_script("mv /var/tmp/procps /etc/init.d/procps.sh\n", procps)
+            .severity("AST-PERSIST-012") == Severity::High);
+  CHECK(analyze_script("mv /etc/init.d/procps /etc/init.d/agent.sh\n", procps)
+            .severity("AST-PERSIST-012") == Severity::High);
+  CHECK(analyze_script("mv /etc/init.d/procps /etc/init.d/procps.sh\n")  // packguard-fixture
+            .severity("AST-PERSIST-012") == Severity::High);
+  CHECK(analyze_script("mv /etc/init.d/procps /etc/init.d/procps.sh.x\n", procps)
+            .severity("AST-PERSIST-012") == Severity::High);
+  CHECK(analyze_script("mv /etc/init.d/procps /etc/init.d/procps.s-h\n", procps)
+            .severity("AST-PERSIST-012") == Severity::High);
+}
+
+TEST_CASE("An instance of a shipped template unit is the package's own (1.0.1 C3)",
+          "[ast][systemd][c3]") {
+  ScriptOptions o;
+  o.package = "systemd";
+  o.shipped = {"/usr/lib/systemd/system/getty@.service"};
+  CHECK_FALSE(analyze_script("systemctl enable getty@tty1.service\n", o).has(kRuleSystemd));
+  CHECK_FALSE(analyze_script("systemctl enable getty@tty1\n", o).has(kRuleSystemd));
+  // The template is looked up in the payload, never inferred from the name.
+  ScriptOptions none;
+  none.package = "tp-template-foreign";
+  CHECK(analyze_script("systemctl enable getty@tty1.service\n", none).severity(kRuleSystemd) ==
+        Severity::Medium);
+  ScriptOptions other_type = o;
+  other_type.shipped = {"/usr/lib/systemd/system/getty@.socket"};
+  CHECK(analyze_script("systemctl enable getty@tty1.service\n", other_type)
+            .severity(kRuleSystemd) == Severity::Medium);
+  ScriptOptions other_name = o;
+  other_name.shipped = {"/usr/lib/systemd/system/console@.service"};
+  CHECK(analyze_script("systemctl enable getty@tty1.service\n", other_name)
+            .severity(kRuleSystemd) == Severity::Medium);
+}
+
+TEST_CASE("Drop-ins for the package's own shipped units (1.0.1 C4)", "[ast][systemd][c4]") {
+  const auto dropin = [](const std::string& dir, const std::string& unit,
+                         const std::string& file = "override.conf") {
+    return "mkdir -p " + dir + unit + ".d\nprintf '[Service]\\nType=notify\\n' > " + dir + unit +
+           ".d/" + file + "\n";
+  };
+  ScriptOptions own;
+  own.shipped = {"/usr/lib/systemd/system/packguard-fixture.service"};
+  CHECK(analyze_script(dropin("/run/systemd/system/", "packguard-fixture.service"), own)
+            .severity(kRuleSystemd) == Severity::Info);
+  CHECK(analyze_script(dropin("/etc/systemd/system/", "packguard-fixture.service"), own)
+            .severity(kRuleSystemd) == Severity::Low);
+  // dbus-broker: a core unit, but shipped by this very package.
+  ScriptOptions broker;
+  broker.package = "dbus-broker";
+  broker.shipped = {"/lib/systemd/system/dbus-broker.service"};
+  const auto run = analyze_script(
+      dropin("/run/systemd/system/", "dbus-broker.service", "debian-type-override.conf"), broker);
+  INFO(run.dump());
+  CHECK(run.severity(kRuleSystemd) == Severity::Info);
+  // A drop-in for an instance of a shipped template.
+  ScriptOptions tmpl;
+  tmpl.shipped = {"/usr/lib/systemd/system/agent@.service"};
+  CHECK(analyze_script(dropin("/etc/systemd/system/", "agent@tty1.service"), tmpl)
+            .severity(kRuleSystemd) == Severity::Low);
+  // Units the package does not ship keep their severities.
+  CHECK(analyze_script(dropin("/etc/systemd/system/", "ssh.service"), own).severity(kRuleSystemd) ==
+        Severity::High);  // core unit of another package
+  CHECK(analyze_script(dropin("/etc/systemd/system/", "updater.service"), own)
+            .severity(kRuleSystemd) == Severity::High);
+  CHECK(analyze_script(dropin("/run/systemd/system/", "packguard-fixture.service"))
+            .severity(kRuleSystemd) == Severity::Medium);  // named after it, but not shipped
+  // Only *.conf files directly in the drop-in directory; hidden files stay HIGH.
+  CHECK(analyze_script(dropin("/etc/systemd/system/", "packguard-fixture.service", "notes.txt"),
+                       own)
+            .severity(kRuleSystemd) == Severity::Medium);
+  CHECK(analyze_script(dropin("/etc/systemd/system/", "packguard-fixture.service", ".x.conf"), own)
+            .severity(kRuleSystemd) == Severity::High);
+}
+
+TEST_CASE("dpkg-statoverride grants and setcap double counting (1.0.1 R1-R3)",
+          "[ast][rules][r1]") {
+  // R1: setuid granted at configure time.
+  CHECK(analyze_script("dpkg-statoverride --update --add root root 4755 /usr/lib/x/helper\n")
+            .severity("AST-SEC-013") == Severity::High);
+  CHECK(analyze_script("dpkg-statoverride --add root messagebus 4754 "
+                       "/usr/lib/dbus-1.0/dbus-daemon-launch-helper\n")
+            .has("AST-SEC-013"));
+  CHECK(analyze_script("dpkg-statoverride --update --add root root 04755 /var/lib/x/.cache\n")
+            .has("AST-SEC-013"));
+  // R2: setgid only (cron's crontab) is LOW, not AST-SEC-013.
+  const auto cron =
+      analyze_script("dpkg-statoverride --update --add root crontab 2755 /usr/bin/crontab\n");
+  CHECK(cron.severity("AST-SEC-022") == Severity::Low);
+  CHECK_FALSE(cron.has("AST-SEC-013"));
+  // No privilege bits, or no --add: silent.
+  for (const char* script :
+       {"dpkg-statoverride --update --add root _chrony 0640 /etc/chrony/chrony.keys\n",
+        "dpkg-statoverride --list /usr/bin/crontab\n",
+        "dpkg-statoverride --remove /usr/bin/crontab\n"}) {
+    INFO(script);
+    const auto run = analyze_script(script);
+    CHECK_FALSE(run.has("AST-SEC-013"));
+    CHECK_FALSE(run.has("AST-SEC-022"));
+  }
+  // R3: a dangerous capability is AST-SEC-014 only; benign ones stay AST-SEC-015.
+  const auto iproute2 =
+      analyze_script("setcap cap_dac_override,cap_bpf,cap_net_admin=ep /usr/bin/ip\n");
+  CHECK(count_of(iproute2, "AST-SEC-014") == 1);
+  CHECK(count_of(iproute2, "AST-SEC-015") == 0);
+  const auto ping = analyze_script("setcap cap_net_raw+p /usr/bin/ping\n");
+  CHECK(ping.severity("AST-SEC-015") == Severity::Low);
+  CHECK_FALSE(ping.has("AST-SEC-014"));
+  CHECK(analyze_script("setcap CAP_NET_BIND_SERVICE=+ep /usr/bin/x\n").has("AST-SEC-015"));
+  for (const char* dangerous : {"setcap cap_setuid+ep /x\n", "setcap all+ep /x\n",
+                                "setcap =ep /x\n", "setcap CAP_SYS_ADMIN+ep /x\n"}) {
+    INFO(dangerous);
+    const auto run = analyze_script(dangerous);
+    CHECK(run.has("AST-SEC-014"));
+    CHECK_FALSE(run.has("AST-SEC-015"));
+  }
 }

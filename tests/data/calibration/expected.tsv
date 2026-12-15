@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# Expected results of the calibration fixtures (fixtures.toml next to this
+# file; packguard scan --non-interactive --format json, balanced profile).
+# CTest runs one test per row, named calibration.<fixture>.<config>, through
+# tests/tools/calibration_check.cpp. Columns:
+#   fixture   package name (file <fixture>_1.0-1_<arch>.deb)
+#   config    default | site (the shipped site rule packs, examples/rules.d:
+#             50-site-ssh-key-exfil.toml and 51-site-statoverride-setuid.toml)
+#             | allowlist (AST-SEC-002 entry pinned to the fixture's own
+#             digest and package_name) | allowlist-wrong-name (same digest,
+#             package_name base-passwd)
+#   v100      exit code of PackGuard 1.0.0 (site rows: with the 1.0.1 site
+#             packs, which no longer contain SITE-SUID-001 and SITE-SGID-001)
+#   v101      exit code required from PackGuard 1.0.1
+#   checks100 conditions that already hold with 1.0.0 (and must still hold)
+#   checks101 conditions required from 1.0.1, in addition to checks100
+#             RULE=N (exact count of unsuppressed findings), RULE<=N, RULE>=N,
+#             verdict:interactive=V (the verdict without the prompt -> block
+#             escalation), error=CODE (error.code of a failed run)
+#   origin    the official package or threat the fixture models
+fixture	config	v100	v101	checks100	checks101	origin
+fp-blob-heredoc	default	10	10	-	AST-OBF-004=1;verdict:interactive=warn	apache2 preinst (fixup_conffiles base64)
+fp-own-initd-rename	default	20	0	-	AST-PERSIST-012=0	procps postrm restoreoldconffile
+fp-template-enable	default	10	0	-	AST-PERSIST-007=0	systemd postinst enable getty@tty1
+fp-runtime-dropin	default	10	0	-	-	dbus-broker postinst /run drop-in
+fp-config-shebang	default	20	0	-	-	nftables /etc/nftables.conf (#!/usr/sbin/nft -f)
+fp-setcap-duplicate	default	20	20	-	AST-SEC-014=1;AST-SEC-015=0	iproute2 postinst setcap
+fp-setcap-benign	default	0	0	-	AST-SEC-015=1;AST-SEC-014=0	iputils-ping postinst setcap cap_net_raw+p (must stay LOW)
+fp-setuid-set	default	20	20	-	FS-PERM-001=6;verdict:interactive=prompt	passwd (6 standard setuid/setgid tools)
+fp-passwd-owner	default	30	30	-	AST-SEC-002=1	base-passwd preinst (owner of /etc/passwd)
+fp-passwd-owner	allowlist	0	0	-	-	base-passwd with its digest-pinned allowlist entry
+fp-passwd-owner	allowlist-wrong-name	30	30	-	-	allowlist entry for another package_name must not apply
+fp-ssh-hostkeys	site	0	0	-	-	openssh-server host key generation (site pack negative control)
+tp-curl-pipe-sh	default	30	30	-	AST-NET-001=1	download piped to a shell
+tp-blob-exec	default	30	30	-	AST-OBF-001>=1;AST-OBF-004<=1	base64 here-document piped to a shell
+tp-suid-opt	default	20	20	-	FS-PERM-001=1	setuid ELF under /opt (vendor packages do this: chrome-sandbox)
+tp-suid-usrlocal	default	20	30	-	FS-PERM-001=1	setuid ELF under /usr/local (never shipped by distro packages)
+tp-suid-varlib	default	30	30	-	FS-PERM-001=1	setuid ELF under /var/lib
+tp-ld-preload	default	30	30	-	AST-PERSIST-001=1	append to /etc/ld.so.preload
+tp-ldpreload-env	default	20	20	-	AST-PERSIST-015=1	LD_PRELOAD in /etc/environment
+tp-systemd-foreign	default	20	20	-	-	new unit in /etc/systemd/system + enable
+tp-dropin-core	default	20	20	-	-	drop-in for another package's ssh.service
+tp-template-foreign	default	10	10	-	AST-PERSIST-007=1	enable of an instance of a template the package does not ship
+tp-cron-dropin	default	20	20	-	AST-PERSIST-003=1	/etc/cron.d job running a download through sh
+tp-own-initd-write	default	20	20	-	AST-PERSIST-012=1	new content written to its own init script
+tp-rename-into-initd	default	20	20	-	AST-PERSIST-012=1	rename from /var/tmp into /etc/init.d
+tp-script-conf	default	20	20	-	CONT-MAGIC-001=1	/etc/*.conf that is a #!/bin/sh script
+tp-ssh-plant	default	30	30	-	AST-PERSIST-009=1	authorized_keys planted for root
+tp-ssh-steal	default	20	20	-	-	curl uploads a private key (default pack: HIGH only)
+tp-ssh-steal	site	30	30	SITE-EXFIL-001=1	SITE-EXFIL-001=1	same, with the site rule packs
+tp-ssh-steal-pipe	default	20	20	-	-	cat private keys | nc (default pack: HIGH only)
+tp-ssh-steal-pipe	site	30	30	SITE-EXFIL-002=1	SITE-EXFIL-002=1	same, with the site rule packs
+gate-python-postinst	default	2	2	error=internal_analyzer_unavailable	-	maintainer script in an unanalysed interpreter (coverage gate)
+gate-bomb	default	2	2	error=container_decompression_bomb	-	decompression bomb (ratio above max_compression_ratio)
+gate-truncated	default	2	2	error=container_malformed	-	truncated archive (malformed container)
+fp-statoverride-sgid	default	0	0	-	AST-SEC-022=1	cron postinst: setgid crontab via dpkg-statoverride (2755): LOW, visible (R2)
+fp-statoverride-sgid	site	0	0	SITE-SGID-001=0;SITE-SUID-002=0	AST-SEC-022=1	same, with the site rule packs (SITE-SGID-001 removed in 1.0.1: R2 covers it)
+fp-statoverride-plain	site	0	0	SITE-SUID-002=0	AST-SEC-013=0;AST-SEC-022=0	chrony postinst: 0640 override, no privilege bits
+tp-statoverride-suid	default	0	20	-	AST-SEC-013=1	setuid root granted by dpkg-statoverride (1.0.0 gap: nothing reported; R1)
+tp-statoverride-suid	site	0	20	SITE-SUID-001=0;SITE-SUID-002=0	AST-SEC-013=1	same, with the site rule packs (SITE-SUID-001 removed in 1.0.1: R1 covers it)
+tp-statoverride-suid-varlib	default	0	20	-	AST-SEC-013=1	hidden setuid helper under /var/lib via dpkg-statoverride (1.0.0 gap; R1)
+tp-statoverride-suid-varlib	site	30	30	SITE-SUID-002=1;SITE-SUID-001=0	AST-SEC-013=1	same, with the site rule packs (SITE-SUID-002: CRITICAL outside the standard directories)

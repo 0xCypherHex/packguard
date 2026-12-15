@@ -1,4 +1,0 @@
-VERSION 2
-APT::Architecture=amd64
-
-packguard-fixture 1.0-1 < 2.0-1 /home/Cypher/Documentos/packguard/build-release/tests/corpus-fixtures/upgrade-unchanged-v2.deb

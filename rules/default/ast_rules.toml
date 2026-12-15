@@ -495,8 +495,10 @@ that are easy to miss."""
 remediation = "Verify the binary and why it needs root; prefer file capabilities or dpkg-statoverride."
 [rule.match]
 on = "command"
-commands = ["chmod", "install"]
-line_regex = '^chmod\s+(\S+\s+)*(([ugoa]*[ua][ugoa]*)?[+=][rwxXt]*s[rwxXst]*(,\S+)?|0*[4-7][0-7]{3})(\s|$)|^install\s+(?!(\S+\s+)*(-d|--directory)(\s|$))(\S+\s+)*(-m|--mode)(\s+|=)(0*[4-7][0-7]{3}|([ugoa]*[ua][ugoa]*)?[+=]\S*s\S*)(\s|$)'
+commands = ["chmod", "install", "dpkg-statoverride"]
+# 1.0.1: dpkg-statoverride --add USER GROUP MODE PATH grants the bit at
+# configure time while the payload stays 0755 (FS-PERM-001 cannot see it).
+line_regex = '^chmod\s+(\S+\s+)*(([ugoa]*[ua][ugoa]*)?[+=][rwxXt]*s[rwxXst]*(,\S+)?|0*[4-7][0-7]{3})(\s|$)|^install\s+(?!(\S+\s+)*(-d|--directory)(\s|$))(\S+\s+)*(-m|--mode)(\s+|=)(0*[4-7][0-7]{3}|([ugoa]*[ua][ugoa]*)?[+=]\S*s\S*)(\s|$)|^dpkg-statoverride\s+(\S+\s+)*--add\s+\S+\s+\S+\s+0*[4-7][0-7]{3}(\s|$)'
 
 [[rule]]
 id = "AST-SEC-022"
@@ -511,8 +513,8 @@ directories such as /usr/local/share/fonts). Reported for visibility."""
 remediation = "Check whether the target is a shared directory or a binary that needs the group."
 [rule.match]
 on = "command"
-commands = ["chmod", "install"]
-line_regex = '^chmod\s+(\S+\s+)*(g[+=][rwxXt]*s\S*|0*[23][0-7]{3})(\s|$)|^install\s+(\S+\s+)*(-m|--mode)(\s+|=)(0*[23][0-7]{3}|g[+=]\S*s\S*)(\s|$)'
+commands = ["chmod", "install", "dpkg-statoverride"]
+line_regex = '^chmod\s+(\S+\s+)*(g[+=][rwxXt]*s\S*|0*[23][0-7]{3})(\s|$)|^install\s+(\S+\s+)*(-m|--mode)(\s+|=)(0*[23][0-7]{3}|g[+=]\S*s\S*)(\s|$)|^dpkg-statoverride\s+(\S+\s+)*--add\s+\S+\s+\S+\s+0*[23][0-7]{3}(\s|$)'
 
 [[rule]]
 id = "AST-SEC-014"
@@ -544,7 +546,9 @@ remediation = "Confirm the capability matches the program's documented needs."
 [rule.match]
 on = "command"
 commands = ["setcap"]
-args_regex = '(?i)cap_[a-z_]+'
+# 1.0.1: an argument that carries a dangerous capability is AST-SEC-014's;
+# reporting it twice only inflated the score (iproute2: 30 + 2).
+args_regex = '(?i)^(?!.*(cap_setuid|cap_setgid|cap_sys_admin|cap_dac_override|cap_dac_read_search|cap_sys_ptrace|cap_sys_module|cap_sys_rawio|cap_chown|cap_fowner|cap_setfcap|cap_setpcap|cap_bpf|cap_sys_boot))(?!all[=+])(?!=e?p).*cap_[a-z_]+'
 
 [[rule]]
 id = "AST-SEC-016"

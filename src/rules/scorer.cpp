@@ -3,8 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <map>
+#include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include <packguard/rules/allowlist.hpp>
 #include <packguard/rules/scorer.hpp>
@@ -72,6 +76,43 @@ bool diff_order(const ScoredFinding& a, const ScoredFinding& b) {
                s.finding.artifact_path, s.finding.location.value_or(SourceLocation{})};
   };
   return key(a) < key(b);
+}
+
+// 1.0.1 (S1): diminishing returns for repetitions of one rule. Within each
+// rule_id, the contributions of the findings that count (unsuppressed; in a
+// diff, Added or Escalated) are ranked from largest to smallest, ties in
+// report order, and the k-th is multiplied by 0.5^(k-1) and rounded to the
+// nearest integer (std::lround). Each counted finding carries its decayed
+// contribution, and the risk score is their sum. Findings that do not count
+// are not ranked and keep the contribution they would have on their own (for
+// audit); they never add to the score. Severities, the maximum severity, the
+// exit code, the thresholds and the prompt -> block escalation are untouched:
+// six HIGH setuid programs score 30+15+8+4+2+1 = 60 (prompt) instead of 180
+// (block), while findings of *different* rules still add up in full.
+std::uint64_t apply_repeat_decay(std::vector<ScoredFinding>& findings) {
+  // Keys view the findings' own rule_id strings, which outlive the map.
+  std::map<std::string_view, std::vector<std::size_t>> by_rule;
+  for (std::size_t i = 0; i < findings.size(); ++i) {
+    if (findings[i].counted()) {
+      by_rule[findings[i].finding.rule_id].push_back(i);
+    }
+  }
+  std::uint64_t total = 0;
+  for (auto& [rule, ranked] : by_rule) {
+    static_cast<void>(rule);
+    std::stable_sort(ranked.begin(), ranked.end(), [&](std::size_t a, std::size_t b) {
+      return findings[a].score_contribution > findings[b].score_contribution;
+    });
+    for (std::size_t k = 0; k < ranked.size(); ++k) {
+      ScoredFinding& s = findings[ranked[k]];
+      // k < kMaxFindingsPerArtifact, so the exponent fits an int.
+      const double decayed =
+          std::ldexp(static_cast<double>(s.score_contribution), -static_cast<int>(k));
+      s.score_contribution = static_cast<std::uint32_t>(std::lround(decayed));
+      total += s.score_contribution;
+    }
+  }
+  return total;
 }
 
 void resolve_verdict(Assessment& out, const Policy& policy, const ScoringOptions& options) {
@@ -205,7 +246,6 @@ Result<Assessment> assess(std::vector<Finding> findings, const Policy& policy,
       ++out.counts.suppressed;
     } else {
       ++out.counts.active[static_cast<std::size_t>(finding.severity)];
-      out.risk_score += scored.score_contribution;
       if (!out.max_severity.has_value() || finding.severity > *out.max_severity) {
         out.max_severity = finding.severity;
       }
@@ -215,6 +255,7 @@ Result<Assessment> assess(std::vector<Finding> findings, const Policy& policy,
   }
 
   std::stable_sort(out.findings.begin(), out.findings.end(), finding_order);
+  out.risk_score = apply_repeat_decay(out.findings);
   resolve_verdict(out, policy, options);
   return out;
 }
@@ -287,7 +328,6 @@ Result<Assessment> assess_diff(std::vector<DeltaFinding> findings, const Policy&
     scored.delta = std::move(d.delta);
     if (scored.counted()) {
       ++out.counts.active[static_cast<std::size_t>(d.finding.severity)];
-      out.risk_score += scored.score_contribution;
       if (!out.max_severity.has_value() || d.finding.severity > *out.max_severity) {
         out.max_severity = d.finding.severity;
       }
@@ -296,6 +336,7 @@ Result<Assessment> assess_diff(std::vector<DeltaFinding> findings, const Policy&
     out.findings.push_back(std::move(scored));
   }
   std::stable_sort(out.findings.begin(), out.findings.end(), diff_order);
+  out.risk_score = apply_repeat_decay(out.findings);
   resolve_verdict(out, policy, candidate);
   return out;
 }

@@ -285,6 +285,16 @@ bool in_standard_exec_dir(std::string_view path) {
   return false;
 }
 
+// 1.0.1 (C6): directories where a distribution package may install a
+// privileged (setuid/setgid) program: the standard program directories
+// except /usr/local, which belongs to the administrator (Debian Policy
+// 9.1.2; Arch packages never install there either). /opt stays standard
+// because third-party packages ship setuid sandboxes there (chrome-sandbox).
+// kStandardExecDirs keeps listing usr/local/* for shipped_programs_.
+bool in_privileged_program_dir(std::string_view path) {
+  return !path.starts_with("usr/local/") && in_standard_exec_dir(path);
+}
+
 bool has_hidden_component(std::string_view path) {
   std::size_t at = 0;
   while (at < path.size()) {
@@ -525,7 +535,7 @@ class FsAnalyzer {
           "writable by group or others: anyone who can write it gains its "
           "privileges");
     }
-    if (!in_standard_exec_dir(path)) {
+    if (!in_privileged_program_dir(path)) {
       critical.push_back("unusual location for a privileged program");
     } else if (has_hidden_component(path)) {
       critical.push_back("hidden path component");

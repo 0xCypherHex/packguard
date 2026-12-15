@@ -2,7 +2,9 @@
 // Copyright (C) 2026 PackGuard Contributors
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
+#include <string>
 #include <optional>
 #include <vector>
 
@@ -45,6 +47,17 @@ std::vector<Finding> repeat(const Finding& f, std::size_t n) {
     Finding copy = f;
     copy.artifact_path = "file" + std::to_string(i);
     out.push_back(copy);
+  }
+  return out;
+}
+
+// 1.0.1: n findings like `f`, each under its own rule identifier
+// (<rule_id>-<i>). Findings of different rules add up in full; repetitions
+// of one rule decay (S1, see "Repetitions of one rule ...").
+std::vector<Finding> distinct(const Finding& f, std::size_t n) {
+  std::vector<Finding> out = repeat(f, n);
+  for (std::size_t i = 0; i < n; ++i) {
+    out[i].rule_id += "-" + std::to_string(i);
   }
   return out;
 }
@@ -130,24 +143,24 @@ TEST_CASE("Score contributions combine severity, confidence and weight", "[score
 TEST_CASE("Cumulative score raises verdicts but never the exit code", "[scorer]") {
   SECTION("balanced: many mediums escalate warn -> prompt -> block") {
     const Finding medium = make_finding("PG-M-1", Severity::Medium);
-    auto a = assess(repeat(medium, 3), policy_with(Profile::Balanced), interactive(true));
+    auto a = assess(distinct(medium, 3), policy_with(Profile::Balanced), interactive(true));
     REQUIRE(a.has_value());
     CHECK(a->risk_score == 30);
     CHECK(a->verdict == Verdict::Warn);
 
-    a = assess(repeat(medium, 4), policy_with(Profile::Balanced), interactive(true));
+    a = assess(distinct(medium, 4), policy_with(Profile::Balanced), interactive(true));
     REQUIRE(a.has_value());
     CHECK(a->risk_score == 40);
     CHECK(a->verdict == Verdict::Prompt);
 
-    a = assess(repeat(medium, 12), policy_with(Profile::Balanced), interactive(true));
+    a = assess(distinct(medium, 12), policy_with(Profile::Balanced), interactive(true));
     REQUIRE(a.has_value());
     CHECK(a->risk_score == 120);
     CHECK(a->verdict == Verdict::Block);
     CHECK(a->exit_code == ExitCode::Medium);
   }
   SECTION("strict: many low findings prompt while the exit code stays clean") {
-    const auto a = assess(repeat(make_finding("PG-L-1", Severity::Low), 10),
+    const auto a = assess(distinct(make_finding("PG-L-1", Severity::Low), 10),
                           policy_with(Profile::Strict), interactive(true));
     REQUIRE(a.has_value());
     CHECK(a->risk_score == 20);
@@ -155,7 +168,7 @@ TEST_CASE("Cumulative score raises verdicts but never the exit code", "[scorer]"
     CHECK(a->exit_code == ExitCode::Clean);
   }
   SECTION("permissive: score floor turns low findings into a warning") {
-    const auto a = assess(repeat(make_finding("PG-L-1", Severity::Low), 13),
+    const auto a = assess(distinct(make_finding("PG-L-1", Severity::Low), 13),
                           policy_with(Profile::Permissive), interactive(true));
     REQUIRE(a.has_value());
     CHECK(a->risk_score == 26);
@@ -284,4 +297,147 @@ TEST_CASE("Finding-count limit", "[scorer]") {
   const auto a = assess(std::move(many), Policy{}, {});
   REQUIRE_FALSE(a.has_value());
   CHECK(a.error().code == ErrorCode::InternalProtocol);
+}
+
+// --- 1.0.1 (S1): diminishing returns for repetitions of one rule -------------------------
+
+namespace {
+
+std::uint64_t counted_sum(const packguard::rules::Assessment& a) {
+  std::uint64_t sum = 0;
+  for (const auto& s : a.findings) {
+    if (s.counted()) {
+      sum += s.score_contribution;
+    }
+  }
+  return sum;
+}
+
+}  // namespace
+
+TEST_CASE("Repetitions of one rule decay by half, rank by rank", "[scorer][s1]") {
+  SECTION("passwd: six HIGH setuid programs score 60 (prompt), not 180 (block)") {
+    const auto a = assess(repeat(make_finding("FS-PERM-001", Severity::High), 6),
+                          policy_with(Profile::Balanced), interactive(true));
+    REQUIRE(a.has_value());
+    CHECK(a->risk_score == 30 + 15 + 8 + 4 + 2 + 1);  // lround(7.5) = 8, 3.75 -> 4, ...
+    CHECK(a->verdict == Verdict::Prompt);
+    CHECK(a->exit_code == ExitCode::High);
+    CHECK(a->counts.of(Severity::High) == 6);  // every finding is still reported
+    REQUIRE(a->findings.size() == 6);
+    // Ties keep report order: file0 is ranked first.
+    const std::uint32_t want[] = {30, 15, 8, 4, 2, 1};
+    for (std::size_t i = 0; i < 6; ++i) {
+      INFO(i);
+      CHECK(a->findings[i].finding.artifact_path == "file" + std::to_string(i));
+      CHECK(a->findings[i].score_contribution == want[i]);
+    }
+    CHECK(counted_sum(*a) == a->risk_score);
+    // Unattended: the HIGH severity alone still means prompt -> block.
+    const auto batch = assess(repeat(make_finding("FS-PERM-001", Severity::High), 6),
+                              policy_with(Profile::Balanced), interactive(false));
+    REQUIRE(batch.has_value());
+    CHECK(batch->verdict == Verdict::Block);
+    CHECK(batch->prompt_escalated);
+  }
+  SECTION("mount 45, base-passwd 150 (still block: CRITICAL)") {
+    auto a = assess(repeat(make_finding("FS-PERM-001", Severity::High), 2),
+                    policy_with(Profile::Balanced), interactive(true));
+    REQUIRE(a.has_value());
+    CHECK(a->risk_score == 45);
+    a = assess(repeat(make_finding("AST-SEC-002", Severity::Critical), 4),
+               policy_with(Profile::Balanced), interactive(true));
+    REQUIRE(a.has_value());
+    CHECK(a->risk_score == 80 + 40 + 20 + 10);
+    CHECK(a->verdict == Verdict::Block);
+    CHECK(a->exit_code == ExitCode::Critical);
+  }
+  SECTION("different rules add up in full") {
+    const auto a = assess({make_finding("AST-PERSIST-011", Severity::High),
+                           make_finding("AST-PERSIST-015", Severity::High, Confidence::Medium)},
+                          policy_with(Profile::Balanced), interactive(true));
+    REQUIRE(a.has_value());
+    CHECK(a->risk_score == 30 + 24);
+    CHECK(counted_sum(*a) == a->risk_score);
+  }
+  SECTION("within a rule the largest contribution ranks first") {
+    Finding small = make_finding("PG-X-1", Severity::Medium, Confidence::Medium);  // 8
+    small.artifact_path = "a";
+    Finding big = make_finding("PG-X-1", Severity::Medium, Confidence::High, 3.0);  // 30
+    big.artifact_path = "b";
+    const auto a = assess({small, big}, policy_with(Profile::Balanced), interactive(true));
+    REQUIRE(a.has_value());
+    REQUIRE(a->findings.size() == 2);
+    CHECK(a->findings[0].finding.artifact_path == "a");  // report order: by path
+    CHECK(a->findings[0].score_contribution == 4);       // ranked second: 8 * 0.5
+    CHECK(a->findings[1].score_contribution == 30);      // ranked first
+    CHECK(a->risk_score == 34);
+  }
+  SECTION("long runs fade to zero without overflow") {
+    const auto a = assess(repeat(make_finding("PG-X-1", Severity::Critical), 200),
+                          policy_with(Profile::Strict), interactive(true));
+    REQUIRE(a.has_value());
+    CHECK(a->risk_score == 80 + 40 + 20 + 10 + 5 + 3 + 1 + 1);  // 2.5 -> 3, 1.25, 0.625 -> 1
+    CHECK(a->findings.back().score_contribution == 0);
+    CHECK(counted_sum(*a) == a->risk_score);
+  }
+}
+
+TEST_CASE("Suppressed findings are neither ranked nor counted", "[scorer][s1]") {
+  Finding first = make_finding("FS-PERM-001", Severity::High, Confidence::High, 1.0, "approved");
+  first.artifact_path = "a";
+  Finding second = make_finding("FS-PERM-001", Severity::High, Confidence::High, 1.0, "other");
+  second.artifact_path = "b";
+  Finding third = second;
+  third.artifact_path = "c";
+  Policy policy = policy_with(Profile::Balanced);
+  packguard::rules::AllowlistEntry entry;
+  entry.rule_id = "FS-PERM-001";
+  entry.sha256 = packguard::test::digest_of("approved");
+  entry.reason = "reviewed";
+  policy.allowlist.push_back(entry);
+
+  const auto a = assess({first, second, third}, policy, interactive(true));
+  REQUIRE(a.has_value());
+  REQUIRE(a->findings.size() == 3);
+  CHECK(a->counts.suppressed == 1);
+  // b and c are ranked among themselves: 30 and 15.
+  CHECK(a->findings[0].finding.artifact_path == "b");
+  CHECK(a->findings[0].score_contribution == 30);
+  CHECK(a->findings[1].score_contribution == 15);
+  REQUIRE(a->findings[2].suppressed());
+  CHECK(a->findings[2].score_contribution == 30);  // its own value, kept for audit
+  CHECK(a->risk_score == 45);
+  CHECK(counted_sum(*a) == a->risk_score);
+}
+
+TEST_CASE("In a diff only the introduced findings are ranked", "[scorer][s1][diff]") {
+  using packguard::rules::assess_diff;
+  using packguard::rules::DeltaFinding;
+  using packguard::rules::DeltaKind;
+  const auto delta = [](const char* path, DeltaKind kind) {
+    DeltaFinding d;
+    d.finding = make_finding("FS-PERM-001", Severity::High);
+    d.finding.artifact_path = path;
+    d.delta.kind = kind;
+    if (kind == DeltaKind::Unchanged) {
+      d.delta.baseline_severity = Severity::High;
+    }
+    return d;
+  };
+  const auto a = assess_diff({delta("a", DeltaKind::Unchanged), delta("b", DeltaKind::Added),
+                              delta("c", DeltaKind::Added), delta("d", DeltaKind::Resolved)},
+                             policy_with(Profile::Balanced), interactive(true), {});
+  REQUIRE(a.has_value());
+  CHECK(a->risk_score == 30 + 15);
+  CHECK(counted_sum(*a) == a->risk_score);
+  for (const auto& s : a->findings) {
+    INFO(s.finding.artifact_path);
+    if (s.finding.artifact_path == "a" || s.finding.artifact_path == "d") {
+      CHECK_FALSE(s.counted());
+      CHECK(s.score_contribution == 30);  // not ranked: its own value
+    }
+  }
+  CHECK(a->exit_code == ExitCode::High);
+  CHECK(a->verdict == Verdict::Prompt);
 }

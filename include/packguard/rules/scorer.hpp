@@ -6,7 +6,10 @@
 //   contribution(f) = round(severity_points(f.severity)
 //                           * confidence_factor(f.confidence)
 //                           * f.score_weight)
-//   risk_score      = sum of contributions of UNSUPPRESSED findings
+//   1.0.1: within each rule_id, the contributions of the counted findings
+//   (UNSUPPRESSED; for a diff, Added or Escalated) are ranked largest first
+//   (ties in report order) and the k-th becomes round(contribution * 0.5^(k-1))
+//   risk_score      = sum of those decayed contributions
 //
 //   verdict = max(profile.verdict_for[max_unsuppressed_severity],
 //                 profile score floor for risk_score)
@@ -88,7 +91,10 @@ struct FindingDelta {
 
 struct ScoredFinding {
   Finding finding;
-  std::uint32_t score_contribution{0};  // computed even when suppressed, for audit
+  // Counted findings: the decayed contribution (they sum to risk_score).
+  // Others (suppressed, unchanged, resolved): the finding's own contribution,
+  // kept for audit; they are not ranked and never add to the score.
+  std::uint32_t score_contribution{0};
   std::optional<Suppression> suppression;
   std::optional<FindingDelta> delta{};  // diff reports only
 
