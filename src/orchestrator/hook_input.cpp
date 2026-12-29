@@ -17,6 +17,12 @@ constexpr std::size_t kMaxPathLength = 4096;
 constexpr std::string_view kConfigure = "**CONFIGURE**";
 constexpr std::string_view kRemove = "**REMOVE**";
 constexpr std::string_view kAptError = "**ERROR**";
+// The full tag APT's Configuration::Dump() writes for the anonymous entries
+// of the DPkg::Pre-Install-Pkgs list, lower-cased (APT keys are
+// case-insensitive).
+constexpr std::string_view kAptPreInstallListKey = "dpkg::pre-install-pkgs::";
+constexpr std::size_t kMaxReportedCommands = 8;
+constexpr std::size_t kMaxReportedCommandBytes = 256;
 
 std::vector<std::string_view> split_lines(std::string_view input) {
   std::vector<std::string_view> lines;
@@ -260,6 +266,16 @@ Result<HookTransaction> parse_apt(const std::vector<std::string_view>& lines) {
             archives = *value;
           }
         }
+        // 1.0.2: every list entry counts, decodable or not, for the order
+        // check (check_apt_hook_order).
+        if (key == kAptPreInstallListKey) {
+          if (tx.apt_pre_install_commands.size() == kMaxAptPreInstallCommands) {
+            return bad_line(i + 1, "more than " + std::to_string(kMaxAptPreInstallCommands) +
+                                       " DPkg::Pre-Install-Pkgs commands");
+          }
+          tx.apt_pre_install_commands.push_back(
+              value.has_value() ? std::move(*value) : std::string(line.substr(eq + 1)));
+        }
       }
       ++i;
     }
@@ -425,6 +441,101 @@ bool should_scan_target(const HookTarget& target, bool only_third_party) noexcep
     return true;
   }
   return !target.first_party.value_or(false);
+}
+
+bool is_packguard_hook_command(std::string_view command) {
+  std::vector<std::string_view> words;
+  while (!command.empty()) {
+    const auto start = command.find_first_not_of(" \t");
+    if (start == std::string_view::npos) {
+      break;
+    }
+    command.remove_prefix(start);
+    const auto end = command.find_first_of(" \t");
+    words.push_back(command.substr(0, end));
+    if (end == std::string_view::npos) {
+      break;
+    }
+    command.remove_prefix(end);
+  }
+  if (words.empty() || words.front().empty() || words.front().front() != '/') {
+    return false;
+  }
+  const std::string_view program = words.front();
+  const auto slash = program.rfind('/');
+  if (program.substr(slash + 1) != "packguard") {
+    return false;
+  }
+  return std::find(words.begin() + 1, words.end(), std::string_view("scan-hook")) != words.end();
+}
+
+AptHookPosition apt_hook_position(const std::vector<std::string>& commands) {
+  AptHookPosition position;
+  for (std::size_t i = 0; i < commands.size(); ++i) {
+    if (is_packguard_hook_command(commands[i])) {
+      position.own_index = i;
+      position.preceding.assign(commands.begin(),
+                                commands.begin() + static_cast<std::ptrdiff_t>(i));
+      break;
+    }
+  }
+  return position;
+}
+
+namespace {
+
+// A command as it appears in an error message: control characters replaced,
+// clipped.
+std::string printable_command(std::string_view command) {
+  std::string out;
+  for (const char c : command.substr(0, kMaxReportedCommandBytes)) {
+    const auto u = static_cast<unsigned char>(c);
+    out += (u < 0x20U || u == 0x7FU) ? '?' : c;
+  }
+  if (command.size() > kMaxReportedCommandBytes) {
+    out += "...";
+  }
+  return out;
+}
+
+}  // namespace
+
+Result<void> check_apt_hook_order(const HookTransaction& tx) {
+  // Without a package file to install (configure and remove actions only)
+  // no command receives package content, and refusing would only stop
+  // removals, `apt remove packguard` included.
+  if (tx.flavor != HookFlavor::Apt || tx.apt_pre_install_commands.empty() || tx.targets.empty()) {
+    return ok();
+  }
+  const AptHookPosition position = apt_hook_position(tx.apt_pre_install_commands);
+  if (!position.own_index.has_value()) {
+    return fail(ErrorCode::PolicyInvalidValue,
+                "APT's DPkg::Pre-Install-Pkgs list (" +
+                    std::to_string(tx.apt_pre_install_commands.size()) +
+                    " command(s)) has no command that starts with the absolute path of packguard "
+                    "and runs scan-hook, so PackGuard cannot verify that it audits the packages "
+                    "before the other commands handle them; check `apt-config dump "
+                    "DPkg::Pre-Install-Pkgs`");
+  }
+  if (position.preceding.empty()) {
+    return ok();
+  }
+  std::string listed;
+  for (std::size_t i = 0; i < position.preceding.size() && i < kMaxReportedCommands; ++i) {
+    listed += (i == 0 ? "" : "; ") + ("'" + printable_command(position.preceding[i]) + "'");
+  }
+  if (position.preceding.size() > kMaxReportedCommands) {
+    listed += "; and " + std::to_string(position.preceding.size() - kMaxReportedCommands) + " more";
+  }
+  return fail(ErrorCode::PolicyInvalidValue,
+              "APT runs " + std::to_string(position.preceding.size()) +
+                  " DPkg::Pre-Install-Pkgs command(s) before PackGuard: " + listed +
+                  ". They have already handled this transaction's packages as root without an "
+                  "audit (dpkg-preconfigure, for one, executes debconf config scripts), and "
+                  "PackGuard refuses the transaction. PackGuard's hook must be read first: "
+                  "the Debian package links it as /etc/apt/apt.conf.d/00packguard (before 1.0.2: "
+                  "99packguard, which ran last); rename any entry that sorts before it, then "
+                  "check `apt-config dump DPkg::Pre-Install-Pkgs`");
 }
 
 }  // namespace packguard::orchestrator

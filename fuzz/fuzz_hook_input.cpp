@@ -91,6 +91,19 @@ void check(std::string_view text, HookFlavor flavor, packguard::ArtifactKind exp
   if (tx->apt_native_architecture.has_value()) {
     require(is_valid_hook_architecture(*tx->apt_native_architecture));
   }
+  // 1.0.2: the DPkg::Pre-Install-Pkgs order check. Only APT dumps fill the
+  // list; the check passes exactly when the list is empty or PackGuard's
+  // command comes first, and its message never echoes control characters.
+  require(tx->apt_pre_install_commands.size() <= kMaxAptPreInstallCommands);
+  require(flavor == HookFlavor::Apt || tx->apt_pre_install_commands.empty());
+  const auto order = check_apt_hook_order(*tx);
+  const AptHookPosition position = apt_hook_position(tx->apt_pre_install_commands);
+  const bool first =
+      tx->apt_pre_install_commands.empty() || position.own_index == std::optional<std::size_t>(0);
+  require(order.has_value() == first);
+  if (!order) {
+    require(printable_ascii(order.error().message));
+  }
 }
 
 void check_names(std::string_view text) {

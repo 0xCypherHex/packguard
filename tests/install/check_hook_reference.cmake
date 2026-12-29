@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PackGuard Contributors
 #
-# Phase 5B: packaging/hooks/99packguard and 99-packguard.hook are the
+# Phase 5B: packaging/hooks/00packguard and 99-packguard.hook are the
 # configure_file() templates packaging/hooks/*.in rendered for the
 # distribution layout (prefix /usr). The Phase 5A lint tests read the
 # rendered files; this check keeps them byte-identical to the templates, so
@@ -21,7 +21,7 @@ set(PACKGUARD_INSTALL_FULL_PKGDATADIR "/usr/share/packguard")
 set(PACKGUARD_DEFAULT_POLICY_PATH "/etc/packguard/policy.toml")
 
 set(failures "")
-foreach(hook 99packguard 99-packguard.hook)
+foreach(hook 00packguard 99-packguard.hook)
   set(template "${SOURCE_DIR}/packaging/hooks/${hook}.in")
   set(reference "${SOURCE_DIR}/packaging/hooks/${hook}")
   set(rendered "${WORK_DIR}/${hook}")

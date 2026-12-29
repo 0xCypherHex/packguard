@@ -131,7 +131,18 @@ TEST_CASE("The release notes describe this version", "[release][docs]") {
     INFO(doc);
     CHECK(packguard::test::read_file(source_dir() / doc).find(version) != std::string::npos);
   }
-  for (const char* guide : {"allowlist.md", "site-rule-packs.md", "upgrading-to-1.0.1.md"}) {
+  // 1.0.2: the APT hook order fix.
+  const std::size_t v101 = changelog.find("\n## 1.0.1 ");
+  REQUIRE(v101 != std::string::npos);
+  CHECK(current < v101);
+  for (const char* item : {"H1", "H2", "H3"}) {
+    INFO(item);
+    const std::size_t at = changelog.find(std::string("**") + item + "**");
+    CHECK(at != std::string::npos);
+    CHECK(at < v101);
+  }
+  for (const char* guide :
+       {"allowlist.md", "site-rule-packs.md", "upgrading-to-1.0.1.md", "upgrading-to-1.0.2.md"}) {
     INFO(guide);
     CHECK(fs::is_regular_file(source_dir() / "docs" / guide));
   }

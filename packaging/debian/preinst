@@ -1,0 +1,49 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# preinst for packguard.
+#
+# 1.0.2 renamed the APT hook link from /etc/apt/apt.conf.d/99packguard,
+# which APT read after every other DPkg::Pre-Install-Pkgs entry, to
+# /etc/apt/apt.conf.d/00packguard, which it reads first. Unpacking 1.0.2
+# removes the old template /usr/share/packguard/hooks/99packguard, so the old
+# link dangles from then until postinst replaces it; if dpkg stopped in
+# between, no PackGuard hook would be active. On an upgrade that still has
+# the old link, the new link is therefore created here, before the unpack:
+# it dangles until the new template arrives (APT skips a dangling link, and
+# the old link keeps working until then). postinst removes the old link.
+# A disabled hook (an empty file at either name) is left alone.
+
+set -e
+
+APT_HOOK=/etc/apt/apt.conf.d/00packguard
+APT_HOOK_TEMPLATE=/usr/share/packguard/hooks/00packguard
+OLD_APT_HOOK=/etc/apt/apt.conf.d/99packguard
+OLD_APT_HOOK_TEMPLATE=/usr/share/packguard/hooks/99packguard
+
+prepare_apt_hook() {
+    if [ ! -L "$OLD_APT_HOOK" ] || [ "$(readlink "$OLD_APT_HOOK")" != "$OLD_APT_HOOK_TEMPLATE" ]; then
+        return 0
+    fi
+    if [ -e "$APT_HOOK" ] || [ -L "$APT_HOOK" ]; then
+        return 0
+    fi
+    ln -s "$APT_HOOK_TEMPLATE" "$APT_HOOK"
+}
+
+case "$1" in
+    upgrade)
+        prepare_apt_hook
+        ;;
+    install | abort-upgrade)
+        ;;
+    *)
+        echo "preinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

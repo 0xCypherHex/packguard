@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 PackGuard Contributors
 //
-// PackGuard APT integration (generated from packaging/hooks/99packguard.in).
+// PackGuard APT integration (generated from packaging/hooks/00packguard.in).
 //
-// Packages ship this file as /usr/share/packguard/hooks/99packguard
+// Packages ship this file as /usr/share/packguard/hooks/00packguard
 // and enable it with a symbolic link that the package itself manages:
 //
-//     /etc/apt/apt.conf.d/99packguard -> /usr/share/packguard/hooks/99packguard
+//     /etc/apt/apt.conf.d/00packguard -> /usr/share/packguard/hooks/00packguard
 //
 // The link is created when the package is configured and removed when it is
 // removed or purged, so the hook never outlives the binary: a hook whose
@@ -14,6 +14,17 @@
 // reinstall PackGuard (APT skips a dangling link). Do not copy this file
 // into /etc/apt/apt.conf.d/. To keep PackGuard installed with the hook
 // disabled, replace the link with an empty file; upgrades leave it alone.
+//
+// The name must sort first. APT reads apt.conf.d in alphabetical order and
+// runs the DPkg::Pre-Install-Pkgs commands in the order it read them, each
+// with the same package files. A command that runs before PackGuard handles
+// unaudited packages as root: dpkg-preconfigure (70debconf) executes every
+// package's debconf "config" script, apt-listchanges (20listchanges) and
+// apt-listbugs (10apt-listbugs) parse the archives. PackGuard therefore
+// checks, on every run, that its command is the first one in the list APT
+// passes it, and aborts the transaction (exit 1) when another command came
+// first. Until PackGuard 1.0.1 the link was named 99packguard and ran last;
+// the 1.0.2 package renames it when it is configured.
 //
 // APT runs every DPkg::Pre-Install-Pkgs command after downloading the
 // packages and before dpkg unpacks anything, as root, with the transaction on
@@ -38,11 +49,13 @@
 // PackGuard with `dpkg --remove packguard`, which runs no APT hook.
 //
 // Protocol version 3 gives PackGuard the installed version and architecture
-// of every package, which it needs to find the installed baseline. The
-// Version option is looked up under the command's first word, so the command
-// must start with the absolute path of the binary.
+// of every package, which it needs to find the installed baseline, and APT's
+// configuration, which it needs to check the order above. The Version option
+// is looked up under the command's first word, so the command must start
+// with the absolute path of the binary.
 //
-// Validate the effective configuration with:
+// Validate the effective configuration with (PackGuard's command must be
+// the first DPkg::Pre-Install-Pkgs entry):
 //     apt-config dump DPkg::Pre-Install-Pkgs DPkg::Tools::Options
 //     packguard verify-policy /etc/packguard/policy.toml
 

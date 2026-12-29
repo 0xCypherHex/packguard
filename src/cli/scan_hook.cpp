@@ -209,6 +209,15 @@ int cmd_scan_hook(const PolicyOptions& popts, const HookOptions& hopts) {
     print_error(tx.error());
     return to_int(exit_code_for(tx.error()));
   }
+  // 1.0.2: APT runs its DPkg::Pre-Install-Pkgs commands in order with the same
+  // package files; PackGuard's must be the first one, or unaudited packages
+  // have already been handled as root (fail closed).
+  if (hopts.apt) {
+    if (auto order = orchestrator::check_apt_hook_order(*tx); !order) {
+      print_error(order.error());
+      return to_int(exit_code_for(order.error()));
+    }
+  }
   if (hopts.only_third_party) {
     std::cerr << "packguard: note: the hook protocol does not carry repository origin; every "
                  "target is treated as third-party\n";

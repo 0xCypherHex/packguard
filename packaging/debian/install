@@ -3,8 +3,8 @@
 #
 # Everything `cmake --install` puts into debian/tmp (dh_missing fails the
 # build on anything left out), plus the sysusers.d(5) account definition.
-# /etc/apt/apt.conf.d/99packguard is not shipped: postinst links it to
-# /usr/share/packguard/hooks/99packguard and postrm removes the link.
+# /etc/apt/apt.conf.d/00packguard is not shipped: postinst links it to
+# /usr/share/packguard/hooks/00packguard and postrm removes the link.
 usr/bin/packguard
 etc/packguard/policy.toml
 etc/packguard/allowlist.toml

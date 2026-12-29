@@ -2,7 +2,7 @@
 # Copyright (C) 2026 PackGuard Contributors
 #
 # Arch Linux package for PackGuard, built from the source tree this file
-# belongs to (a git checkout or the extracted packguard-v1.0.1.tar.gz):
+# belongs to (a git checkout or the extracted packguard-v1.0.2.tar.gz):
 #
 #     cd packaging/arch && makepkg -si
 #
@@ -17,7 +17,7 @@
 # Maintainer: PackGuard Contributors <packguard@example.org>
 
 pkgname=packguard
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 pkgdesc='Pre-installation package security auditor with a pacman hook and sandboxed analysis'
 arch=('x86_64' 'aarch64')

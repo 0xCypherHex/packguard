@@ -9,9 +9,9 @@
 #   /usr/share/packguard/rules/default/ast_rules.toml  reference copy (the pack
 #                                                     is compiled into the binary)
 #   /usr/share/packguard/schema/report-1.0.schema.json
-#   /usr/share/packguard/hooks/99packguard            APT hook, configured; enabled
+#   /usr/share/packguard/hooks/00packguard            APT hook, configured; enabled
 #                                                     by the package as a symlink
-#                                                     /etc/apt/apt.conf.d/99packguard
+#                                                     /etc/apt/apt.conf.d/00packguard
 #   /usr/share/packguard/hooks/99-packguard.hook      pacman hook, configured
 #   /usr/share/libalpm/hooks/99-packguard.hook        PACKGUARD_INSTALL_PACMAN_HOOK=ON
 #   /etc/packguard/policy.toml                        0644 (packages: root:_packguard 0640)
@@ -84,11 +84,11 @@ endif()")
 
 # --- Configured files ----------------------------------------------------------------------
 # Hook templates: the binary path is the configured install location, never
-# a hard-coded /usr/bin. The checked-in packaging/hooks/99packguard and
+# a hard-coded /usr/bin. The checked-in packaging/hooks/00packguard and
 # 99-packguard.hook are these templates rendered for the distribution layout
 # (prefix /usr); CTest install.hook_templates_reference keeps them identical.
 set(PACKGUARD_CONFIGURED_DIR "${PROJECT_BINARY_DIR}/configured")
-foreach(_pg_hook 99packguard 99-packguard.hook)
+foreach(_pg_hook 00packguard 99-packguard.hook)
   configure_file("${PROJECT_SOURCE_DIR}/packaging/hooks/${_pg_hook}.in"
                  "${PACKGUARD_CONFIGURED_DIR}/hooks/${_pg_hook}" @ONLY)
 endforeach()
@@ -129,7 +129,7 @@ endforeach()
 install(TARGETS packguard RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES rules/default/ast_rules.toml DESTINATION ${CMAKE_INSTALL_DATADIR}/packguard/rules/default)
 install(FILES schema/report-1.0.schema.json DESTINATION ${CMAKE_INSTALL_DATADIR}/packguard/schema)
-install(FILES "${PACKGUARD_CONFIGURED_DIR}/hooks/99packguard"
+install(FILES "${PACKGUARD_CONFIGURED_DIR}/hooks/00packguard"
               "${PACKGUARD_CONFIGURED_DIR}/hooks/99-packguard.hook"
         DESTINATION ${CMAKE_INSTALL_DATADIR}/packguard/hooks)
 if(PACKGUARD_INSTALL_PACMAN_HOOK)
@@ -173,7 +173,9 @@ endif()
 # 1.0.1: the operational guides and the site examples. The examples are
 # documentation: they go to DOCDIR/examples, never into the configuration
 # directory, so none of them is active until an administrator copies it.
-set(PACKGUARD_DOC_GUIDES docs/allowlist.md docs/site-rule-packs.md docs/upgrading-to-1.0.1.md)
+# 1.0.2: the upgrade notes for the APT hook order fix.
+set(PACKGUARD_DOC_GUIDES docs/allowlist.md docs/site-rule-packs.md docs/upgrading-to-1.0.1.md
+                         docs/upgrading-to-1.0.2.md)
 set(PACKGUARD_EXAMPLE_RULE_PACKS examples/rules.d/50-site-ssh-key-exfil.toml
                                  examples/rules.d/51-site-statoverride-setuid.toml)
 if(PACKGUARD_INSTALL_DOCS)

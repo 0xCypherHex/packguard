@@ -187,7 +187,7 @@ TEST_CASE("The v1.0 error codes and exit codes are frozen", "[release][freeze]")
 
 TEST_CASE("The release version is consistent across the tree", "[release][packaging]") {
   const std::string version{packguard::kVersion};
-  CHECK(version == "1.0.1");
+  CHECK(version == "1.0.2");
   CHECK(version.starts_with("1."));  // the 1.x interface frozen above
 
   const fs::path packaging = source_dir() / "packaging";
@@ -224,18 +224,31 @@ TEST_CASE("The distribution packaging agrees on the account, paths and headers",
   CHECK(packguard::test::read_file(packaging / "rpm" / "sysusers.d" / "packguard.conf") ==
         sysusers);
 
-  // Debian: the hook is a link managed by postinst/postrm, never a conffile.
+  // Debian: the hook is a link managed by the maintainer scripts, never a
+  // conffile. 1.0.2: the link is 00packguard, so that APT runs PackGuard
+  // before every other DPkg::Pre-Install-Pkgs command (dpkg-preconfigure
+  // executes debconf config scripts); the pre-1.0.2 name 99packguard is
+  // migrated by preinst/postinst and cleaned up by postrm.
+  const std::string preinst = packguard::test::read_file(packaging / "debian" / "preinst");
   const std::string postinst = packguard::test::read_file(packaging / "debian" / "postinst");
   const std::string postrm = packguard::test::read_file(packaging / "debian" / "postrm");
   const std::string install = packguard::test::read_file(packaging / "debian" / "install");
-  for (const std::string* script : {&postinst, &postrm}) {
-    CHECK(script->find("APT_HOOK=/etc/apt/apt.conf.d/99packguard\n") != std::string::npos);
-    CHECK(script->find("APT_HOOK_TEMPLATE=/usr/share/packguard/hooks/99packguard\n") !=
+  for (const std::string* script : {&preinst, &postinst, &postrm}) {
+    CHECK(script->find("APT_HOOK=/etc/apt/apt.conf.d/00packguard\n") != std::string::npos);
+    CHECK(script->find("APT_HOOK_TEMPLATE=/usr/share/packguard/hooks/00packguard\n") !=
+          std::string::npos);
+    CHECK(script->find("OLD_APT_HOOK=/etc/apt/apt.conf.d/99packguard\n") != std::string::npos);
+    CHECK(script->find("OLD_APT_HOOK_TEMPLATE=/usr/share/packguard/hooks/99packguard\n") !=
           std::string::npos);
     CHECK(script->find("set -e\n") != std::string::npos);
     CHECK(script->find("#DEBHELPER#\n") != std::string::npos);
   }
   CHECK(postinst.find("ln -s \"$APT_HOOK_TEMPLATE\" \"$APT_HOOK\"") != std::string::npos);
+  CHECK(postinst.find("    migrate_apt_hook\n") != std::string::npos);
+  CHECK(preinst.find("    upgrade)\n        prepare_apt_hook\n") != std::string::npos);
+  CHECK(postrm.find(
+            "    disable_hook_path \"$APT_HOOK\"\n    disable_hook_path \"$OLD_APT_HOOK\"\n") !=
+        std::string::npos);
   CHECK(postrm.find("    remove | abort-install | disappear)\n        disable_apt_hook\n") !=
         std::string::npos);
   CHECK(postrm.find("    purge)\n        disable_apt_hook\n") != std::string::npos);
@@ -281,6 +294,7 @@ TEST_CASE("The distribution packaging agrees on the account, paths and headers",
       {packaging / "debian" / "rules", "#"},
       {packaging / "debian" / "install", "#"},
       {packaging / "debian" / "docs", "#"},
+      {packaging / "debian" / "preinst", "#"},
       {packaging / "debian" / "postinst", "#"},
       {packaging / "debian" / "postrm", "#"},
       {packaging / "debian" / "sysusers.d" / "packguard.conf", "#"},
@@ -290,7 +304,7 @@ TEST_CASE("The distribution packaging agrees on the account, paths and headers",
       {packaging / "arch" / "tmpfiles.d" / "packguard.conf", "#"},
       {packaging / "rpm" / "packguard.spec", "#"},
       {packaging / "rpm" / "sysusers.d" / "packguard.conf", "#"},
-      {packaging / "hooks" / "99packguard.in", "//"},
+      {packaging / "hooks" / "00packguard.in", "//"},
       {packaging / "hooks" / "99-packguard.hook.in", "#"},
       {source_dir() / "completions" / "packguard.bash", "#"},
       {source_dir() / "completions" / "packguard.fish", "#"},
@@ -306,8 +320,8 @@ TEST_CASE("The distribution packaging agrees on the account, paths and headers",
 
   // Maintainer scripts and debian/rules must be executable in the tree.
   for (const fs::path& script :
-       {packaging / "debian" / "rules", packaging / "debian" / "postinst",
-        packaging / "debian" / "postrm"}) {
+       {packaging / "debian" / "rules", packaging / "debian" / "preinst",
+        packaging / "debian" / "postinst", packaging / "debian" / "postrm"}) {
     INFO(script.string());
     const auto perms = fs::status(script).permissions();
     CHECK((perms & fs::perms::owner_exec) != fs::perms::none);

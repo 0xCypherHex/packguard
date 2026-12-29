@@ -3,7 +3,7 @@
 #
 # RPM package for PackGuard (Fedora, openSUSE Tumbleweed).
 #
-#     cp packguard-v1.0.1.tar.gz ~/rpmbuild/SOURCES/
+#     cp packguard-v1.0.2.tar.gz ~/rpmbuild/SOURCES/
 #     rpmbuild -ba packaging/rpm/packguard.spec
 #
 # RPM-based systems use neither APT nor pacman: PackGuard audits packages on
@@ -17,7 +17,7 @@
 %bcond_without check
 
 Name:           packguard
-Version:        1.0.1
+Version:        1.0.2
 Release:        1%{?dist}
 Summary:        Pre-installation package security auditor
 # PackGuard is GPL-3.0-or-later; the vendored tree-sitter Bash grammar is MIT.
@@ -116,6 +116,14 @@ exit 0
 %{_sysusersdir}/packguard.conf
 
 %changelog
+* Tue Dec 15 2026 PackGuard Contributors <packguard@example.org> - 1.0.2-1
+- Security (Debian/APT integration): the APT hook is linked as
+  /etc/apt/apt.conf.d/00packguard so that it runs before the other
+  DPkg::Pre-Install-Pkgs commands (dpkg-preconfigure executed debconf
+  config scripts before the audit), and scan-hook --apt refuses a
+  transaction in which another command runs first. The RPM package ships
+  no APT hook link; its behaviour is otherwise unchanged.
+
 * Tue Dec 15 2026 PackGuard Contributors <packguard@example.org> - 1.0.1-1
 - Release 1.0.1: calibration against a 239-package field sweep; exit and
   error codes, rule identifiers, report schema 1.0, configuration formats

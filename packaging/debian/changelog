@@ -1,3 +1,32 @@
+packguard (1.0.2-1) unstable; urgency=high
+
+  * Security: the APT hook ran after the other DPkg::Pre-Install-Pkgs
+    commands. APT reads /etc/apt/apt.conf.d in alphabetical order and runs
+    those commands one after the other with the same package files, so
+    dpkg-preconfigure (70debconf) executed every package's debconf config
+    script as root before PackGuard audited the package (found on a
+    Debian 13.8 QA host: a config script wrote a marker as uid 0, then
+    PackGuard blocked the package with exit 30).
+    - The hook link is now /etc/apt/apt.conf.d/00packguard, read before
+      10apt-listbugs, 20listchanges and 70debconf; the template is
+      /usr/share/packguard/hooks/00packguard.
+    - preinst creates the new link before an upgrade unpacks, so that no
+      moment passes without an active hook; postinst removes the
+      pre-1.0.2 link 99packguard, moves an empty file at that name (a
+      disabled hook) to the new name, and renames an administrator's own
+      file there that runs scan-hook to 99packguard.dpkg-bak; postrm
+      cleans up both names.
+    - scan-hook --apt reads APT's DPkg::Pre-Install-Pkgs list from the
+      protocol 2/3 configuration dump and refuses a transaction that
+      installs package files (policy_invalid_value, exit 1) when another
+      command comes before its own or when its own command is not listed;
+      configure/remove-only transactions pass.
+  * Exit codes, error codes, rule identifiers, report schema 1.0,
+    configuration formats, policy keys and /etc/packguard/policy.toml are
+    unchanged; no new dependencies.
+
+ -- PackGuard Contributors <packguard@example.org>  Tue, 15 Dec 2026 23:00:00 +0000
+
 packguard (1.0.1-1) unstable; urgency=medium
 
   * New upstream release 1.0.1: calibration against a field sweep of 239

@@ -75,7 +75,7 @@ endmacro()
 expect_file("${bindir}/packguard" 755 -)
 expect_file("${datadir}/packguard/rules/default/ast_rules.toml" 644 "${SOURCE_DIR}/rules/default/ast_rules.toml")
 expect_file("${datadir}/packguard/schema/report-1.0.schema.json" 644 "${SOURCE_DIR}/schema/report-1.0.schema.json")
-expect_file("${datadir}/packguard/hooks/99packguard" 644 "${CONFIGURED_DIR}/hooks/99packguard")
+expect_file("${datadir}/packguard/hooks/00packguard" 644 "${CONFIGURED_DIR}/hooks/00packguard")
 expect_file("${datadir}/packguard/hooks/99-packguard.hook" 644 "${CONFIGURED_DIR}/hooks/99-packguard.hook")
 if(PACMAN_HOOK)
   expect_file("${datadir}/libalpm/hooks/99-packguard.hook" 644 "${CONFIGURED_DIR}/hooks/99-packguard.hook")
@@ -97,8 +97,9 @@ if(DOCS)
     expect_file("${docdir}/${doc}" 644 "${SOURCE_DIR}/${doc}")
   endforeach()
   # 1.0.1: operational guides and site examples (documentation, never in FULL_CONFDIR).
+  # 1.0.2: upgrade notes for the APT hook order fix.
   foreach(doc docs/allowlist.md docs/site-rule-packs.md docs/upgrading-to-1.0.1.md
-              examples/allowlist.toml examples/rules.d/50-site-ssh-key-exfil.toml
+              docs/upgrading-to-1.0.2.md examples/allowlist.toml examples/rules.d/50-site-ssh-key-exfil.toml
               examples/rules.d/51-site-statoverride-setuid.toml)
     expect_file("${docdir}/${doc}" 644 "${SOURCE_DIR}/${doc}")
   endforeach()
@@ -219,7 +220,7 @@ file(READ "${staged_binary}" magic LIMIT 4 HEX)
 if(NOT magic STREQUAL "7f454c46")
   fail_check("${bindir}/packguard is not an ELF file")
 endif()
-file(READ "${STAGING}${datadir}/packguard/hooks/99packguard" apt_hook)
+file(READ "${STAGING}${datadir}/packguard/hooks/00packguard" apt_hook)
 file(READ "${STAGING}${datadir}/packguard/hooks/99-packguard.hook" pacman_hook)
 foreach(text_var apt_hook pacman_hook)
   if("${${text_var}}" MATCHES "@[A-Z_]+@")
@@ -248,7 +249,7 @@ if(NOT BINARY_FULL STREQUAL "/usr/bin/packguard")
 endif()
 if(MANPAGES)
   file(READ "${STAGING}${mandir}/man1/packguard.1" man1)
-  foreach(path "${DEFAULT_POLICY}" "${DEFAULT_ALLOWLIST}" "${DEFAULT_RULES_DIR}" "${PKGDATADIR_FULL}/hooks/99packguard")
+  foreach(path "${DEFAULT_POLICY}" "${DEFAULT_ALLOWLIST}" "${DEFAULT_RULES_DIR}" "${PKGDATADIR_FULL}/hooks/00packguard")
     string(REPLACE "-" "\\-" roff_path "${path}")
     string(FIND "${man1}" "${roff_path}" pos)
     if(pos EQUAL -1)
@@ -260,7 +261,7 @@ endif()
 find_program(APT_CONFIG_PROGRAM apt-config)
 if(APT_CONFIG_PROGRAM)
   execute_process(
-    COMMAND "${APT_CONFIG_PROGRAM}" -c "${STAGING}${datadir}/packguard/hooks/99packguard" dump
+    COMMAND "${APT_CONFIG_PROGRAM}" -c "${STAGING}${datadir}/packguard/hooks/00packguard" dump
     RESULT_VARIABLE rc
     OUTPUT_VARIABLE dump
     ERROR_VARIABLE err)

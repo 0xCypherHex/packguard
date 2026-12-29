@@ -33,7 +33,7 @@ bool has_spdx_header(const std::string& text, std::string_view comment) {
 }  // namespace
 
 TEST_CASE("The APT hook template uses protocol 3 for the packguard command", "[hook][templates]") {
-  const std::string text = packguard::test::read_file(hooks_dir() / "99packguard");
+  const std::string text = packguard::test::read_file(hooks_dir() / "00packguard");
   REQUIRE_FALSE(text.empty());
   CHECK(has_spdx_header(text, "//"));
 

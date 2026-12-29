@@ -4,7 +4,7 @@
 .\"
 .\" packguard(1). Paths are written for the distribution layout (prefix
 .\" /usr); the build rewrites them for other install prefixes.
-.TH PACKGUARD 1 2026-12-15 "PackGuard 1.0.1" "User Commands"
+.TH PACKGUARD 1 2026-12-15 "PackGuard 1.0.2" "User Commands"
 .SH NAME
 packguard \- audit Debian and Arch Linux packages before they are installed
 .SH SYNOPSIS
@@ -165,7 +165,7 @@ exit with status 0.
 .TP
 .B \-\-version
 Print
-.RB \(lq "packguard 1.0.1" \(rq
+.RB \(lq "packguard 1.0.2" \(rq
 and exit with status 0.
 .SS Configuration options
 Accepted by
@@ -492,9 +492,9 @@ proceeds; end of file, a signal, a hang\-up or 120 seconds without an
 answer refuse.
 .SS APT
 The Debian package ships the hook as
-.I /usr/share/packguard/hooks/99packguard
+.I /usr/share/packguard/hooks/00packguard
 and enables it with a symbolic link
-.IR /etc/apt/apt.conf.d/99packguard ,
+.IR /etc/apt/apt.conf.d/00packguard ,
 created when the package is configured and removed when it is removed or
 purged.
 The hook therefore never outlives the binary (APT skips a dangling link).
@@ -505,6 +505,50 @@ To keep
 .B packguard
 installed with the hook disabled, replace the link with an empty file;
 upgrades leave it alone.
+.PP
+The link name sorts before every other
+.I apt.conf.d
+entry that registers a
+.B DPkg::Pre\-Install\-Pkgs
+command.
+APT runs these commands in the order it reads them, each with the same
+package files, and a command that runs first handles unaudited packages as
+root:
+.BR dpkg\-preconfigure (8)
+(from
+.IR 70debconf )
+executes every package's debconf
+.B config
+script, and
+.B apt\-listchanges
+and
+.B apt\-listbugs
+parse the archives.
+On every run
+.B scan\-hook \-\-apt
+reads the command list from APT's configuration (protocol 2 and 3) and
+refuses a transaction that installs package files with
+.B policy_invalid_value
+(exit status 1) when another command comes before its own, or when no
+command in the list starts with the absolute path of
+.B packguard
+and runs
+.BR scan\-hook .
+The commands that came first have then already run; the message names them.
+Transactions that only configure or remove packages pass, so that
+.B apt remove packguard
+works on a misordered system.
+Up to version 1.0.1 the link was
+.IR /etc/apt/apt.conf.d/99packguard ,
+which ran last; the 1.0.2 package renames it, keeps a disabled hook
+disabled, and renames an administrator's own file at the old name that runs
+.B scan\-hook
+to
+.IR 99packguard.dpkg\-bak .
+Check the order with
+.BR "apt\-config dump DPkg::Pre\-Install\-Pkgs" :
+.B packguard
+must be the first entry.
 .PP
 A non\-zero exit status makes APT stop before dpkg runs
 .RB (\(lq "E: Sub\-process /usr/bin/packguard returned an error code (" \c
@@ -728,9 +772,9 @@ JSON Schema of the
 .B \-\-format json
 reports.
 .TP
-.I /usr/share/packguard/hooks/99packguard
+.I /usr/share/packguard/hooks/00packguard
 The APT hook, enabled by the link
-.IR /etc/apt/apt.conf.d/99packguard .
+.IR /etc/apt/apt.conf.d/00packguard .
 .TP
 .I /usr/share/packguard/hooks/99\-packguard.hook
 The pacman hook, installed as

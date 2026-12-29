@@ -134,7 +134,7 @@ Root, and anyone who can write root-owned configuration or caches, is trusted: s
 
 ### Deployment checklist
 
-1. Install from the distribution package, so the account, the modes and the hook lifecycle are set up; check `packguard --version` and `ls -l /etc/apt/apt.conf.d/99packguard` (Debian) or `/usr/share/libalpm/hooks/99-packguard.hook` (Arch).
+1. Install from the distribution package, so the account, the modes and the hook lifecycle are set up; check `packguard --version` and `ls -l /etc/apt/apt.conf.d/00packguard` (Debian; `apt-config dump DPkg::Pre-Install-Pkgs` must list PackGuard first) or `/usr/share/libalpm/hooks/99-packguard.hook` (Arch).
 2. Keep `/etc/packguard` root-owned and validate every change with `packguard verify-policy`, `verify-allowlist` and `verify-rules` before the next transaction.
 3. Choose the profile deliberately: `balanced` for workstations, `strict` for servers, build hosts and CI; leave `allow_nobody_fallback = false`.
 4. Make sure the sandbox is complete: run `packguard scan` on any package and confirm that no "sandbox degraded" warning appears.
@@ -146,8 +146,19 @@ Root, and anyone who can write root-owned configuration or caches, is trusted: s
 
 | Version | Security fixes |
 |---|---|
-| 1.0.1 (latest 1.0.x) | yes |
-| 1.0.0 | no: upgrade to 1.0.1, a drop-in replacement with the same interfaces (`docs/upgrading-to-1.0.1.md`) |
-| earlier development snapshots (phases 1 to 5A) | no: upgrade to 1.0.1 |
+| 1.0.2 (latest 1.0.x) | yes |
+| 1.0.1 | no: upgrade to 1.0.2, which fixes the APT hook order (see "Fixed vulnerabilities"; `docs/upgrading-to-1.0.2.md`) |
+| 1.0.0 | no: upgrade to 1.0.2, a drop-in replacement with the same interfaces (`docs/upgrading-to-1.0.1.md`, then `docs/upgrading-to-1.0.2.md`) |
+| earlier development snapshots (phases 1 to 5A) | no: upgrade to 1.0.2 |
 
-Fixes are released as 1.0.x updates that keep the frozen 1.x interfaces (report schema 1.0, rule identifiers, exit and error codes, configuration format 1; see "Compatibility" in `README.md`). Only the latest 1.0.x release receives fixes. 1.0.1 changed detection and scoring without changing an interface; `CHANGELOG.md` lists what changed.
+Fixes are released as 1.0.x updates that keep the frozen 1.x interfaces (report schema 1.0, rule identifiers, exit and error codes, configuration format 1; see "Compatibility" in `README.md`). Only the latest 1.0.x release receives fixes. 1.0.1 changed detection and scoring without changing an interface; 1.0.2 changed the APT hook's link name and added its order check; `CHANGELOG.md` lists what changed.
+
+## Fixed vulnerabilities
+
+### 1.0.2: the APT hook ran after other `DPkg::Pre-Install-Pkgs` commands
+
+* **Affected:** the Debian package of 1.0.0 and 1.0.1, and any APT setup that links the hook under a name that sorts after another `DPkg::Pre-Install-Pkgs` entry. The pacman hook and the CLI are not affected.
+* **Impact:** APT runs the `DPkg::Pre-Install-Pkgs` commands in the order it reads `/etc/apt/apt.conf.d` (alphabetical), each with the same package files. With the hook linked as `99packguard`, `dpkg-preconfigure` (`70debconf`) ran first and executed, as root, the debconf `config` script of every package in the transaction before PackGuard audited it. PackGuard's later verdict stopped dpkg, but could not undo what the script had done. `apt-listchanges` and `apt-listbugs` also parsed the unaudited archives as root. This is a bypass of the pre-installation guarantee for any package that ships debconf templates and a `config` script.
+* **Found:** 2026-12-15, on the Debian 13.8 QA host, with a test package whose `config` script wrote a marker as uid 0; PackGuard then blocked the package with exit 30.
+* **Fix:** the hook is linked as `00packguard`; the maintainer scripts migrate existing installations; `scan-hook --apt` refuses a transaction (exit 1) in which another command runs before its own (`CHANGELOG.md`, H1–H3).
+* **Check a system:** `apt-config dump DPkg::Pre-Install-Pkgs`. PackGuard's command must be the first entry.

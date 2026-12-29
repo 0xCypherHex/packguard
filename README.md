@@ -7,7 +7,7 @@ PackGuard (`packguard`) audits packages for security problems **before they are 
 
 It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. When it is unsure, it fails closed: if an artifact could not be fully analysed, PackGuard never reports it as clean.
 
-## Status: v1.0.1
+## Status: v1.0.2
 
 | Component | State |
 |---|---|
@@ -32,6 +32,7 @@ It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. 
 | `GNUInstallDirs` install rules (configured hook templates, prefix-derived default paths), Debian, Arch Linux and RPM packaging with a hook lifecycle that never outlives the binary, manual pages `packguard(1)`, `packguard-policy(5)`, `packguard-rules(5)`, bash/zsh/fish completions | ✅ Phase 5B |
 | v1.0.0 freeze: report schema 1.0, 74 rule identifiers, error and exit codes, policy/allowlist/rule-pack format version 1 | ✅ Phase 5B |
 | v1.0.1 calibration against a 239-package field sweep: analyzer fixes C1–C6, default-pack matchers R1–R3, per-rule score decay S1, 41-test calibration suite, site examples (see [`CHANGELOG.md`](CHANGELOG.md)) | ✅ 1.0.1 |
+| v1.0.2 security fix: the APT hook runs before every other `DPkg::Pre-Install-Pkgs` command (`00packguard`; `dpkg-preconfigure` used to execute debconf `config` scripts before the audit), migration in the maintainer scripts, and a fail-closed order check in `scan-hook --apt` | ✅ 1.0.2 |
 
 Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, every ELF binary, file modes, owners and capabilities, and package metadata, and the result is a full verdict (exit 0/10/20/30). `packguard diff` runs that complete analysis for both package versions and judges what the new version introduces (see "Package diff" below).
 
@@ -45,9 +46,9 @@ The packaging lives in `packaging/`; each package is built from this source tree
 
 | Distribution | Build | Install |
 |---|---|---|
-| Debian 12/13 (and Ubuntu) | `cp -r packaging/debian debian && dpkg-buildpackage -b --no-sign` | `sudo apt install ../packguard_1.0.1-1_amd64.deb` |
-| Arch Linux | `cd packaging/arch && makepkg -s` | `sudo pacman -U packguard-1.0.1-1-x86_64.pkg.tar.zst` |
-| Fedora, openSUSE Tumbleweed | `cp packguard-v1.0.1.tar.gz ~/rpmbuild/SOURCES/ && rpmbuild -ba packaging/rpm/packguard.spec` | `sudo dnf install packguard-1.0.1-1.*.rpm` (or `zypper install`) |
+| Debian 12/13 (and Ubuntu) | `cp -r packaging/debian debian && dpkg-buildpackage -b --no-sign` | `sudo apt install ../packguard_1.0.2-1_amd64.deb` |
+| Arch Linux | `cd packaging/arch && makepkg -s` | `sudo pacman -U packguard-1.0.2-1-x86_64.pkg.tar.zst` |
+| Fedora, openSUSE Tumbleweed | `cp packguard-v1.0.2.tar.gz ~/rpmbuild/SOURCES/ && rpmbuild -ba packaging/rpm/packguard.spec` | `sudo dnf install packguard-1.0.2-1.*.rpm` (or `zypper install`) |
 
 Every package:
 
@@ -70,7 +71,7 @@ sudo cmake --install build
 sudo systemd-sysusers packaging/arch/sysusers.d/packguard.conf   # or: sudo adduser --system --group --no-create-home _packguard
 ```
 
-A source install enables no hook. To enable the APT hook, link it (`sudo ln -s /usr/share/packguard/hooks/99packguard /etc/apt/apt.conf.d/99packguard`) and **remove that link before you remove the binary**; for pacman configure with `-DPACKGUARD_INSTALL_PACMAN_HOOK=ON`.
+A source install enables no hook. To enable the APT hook, link it (`sudo ln -s /usr/share/packguard/hooks/00packguard /etc/apt/apt.conf.d/00packguard`; the name must sort before every other `apt.conf.d` entry that registers a `DPkg::Pre-Install-Pkgs` command, see "Lifecycle") and **remove that link before you remove the binary**; for pacman configure with `-DPACKGUARD_INSTALL_PACMAN_HOOK=ON`.
 
 Everything the binary reads by default follows the configured prefix, and `packguard --help` prints the result:
 
@@ -82,7 +83,7 @@ Everything the binary reads by default follows the configured prefix, and `packg
 | `/etc/packguard/rules.d/` | administrator script rule packs (`--rules-dir`) |
 | `/usr/share/packguard/rules/default/ast_rules.toml` | reference copy of the default rule pack (compiled in) |
 | `/usr/share/packguard/schema/report-1.0.schema.json` | JSON report schema |
-| `/usr/share/packguard/hooks/99packguard`, `99-packguard.hook` | APT and pacman hooks, configured with the installed binary path |
+| `/usr/share/packguard/hooks/00packguard`, `99-packguard.hook` | APT and pacman hooks, configured with the installed binary path |
 | `/usr/share/libalpm/hooks/99-packguard.hook` | pacman hook (`-DPACKGUARD_INSTALL_PACMAN_HOOK=ON`, Arch package) |
 | `/usr/share/man/man1/packguard.1`, `man5/packguard-policy.5`, `man5/packguard-rules.5` | manual pages |
 | `/usr/share/bash-completion/completions/packguard`, `zsh/site-functions/_packguard`, `fish/vendor_completions.d/packguard.fish` | shell completions |
@@ -413,7 +414,8 @@ Since 1.0.1, repetitions of one rule have diminishing returns. Within each rule,
 
 ### Lifecycle
 
-* **APT (Debian package).** The hook is shipped as `/usr/share/packguard/hooks/99packguard` and enabled by a symbolic link `/etc/apt/apt.conf.d/99packguard` that `postinst` creates and `postrm` removes on `remove` and `purge`. The hook therefore cannot outlive the binary: an `apt.conf.d` entry whose command is missing would make every APT run fail, including the one that reinstalls PackGuard, and APT silently skips a dangling link. An administrator's own file at that path that still runs `packguard scan-hook` is renamed to `99packguard.dpkg-bak` (ignored by APT) on removal. To keep PackGuard installed but the hook off, replace the link with an empty file: upgrades leave an existing file alone.
+* **APT (Debian package).** The hook is shipped as `/usr/share/packguard/hooks/00packguard` and enabled by a symbolic link `/etc/apt/apt.conf.d/00packguard` that `postinst` creates and `postrm` removes on `remove` and `purge`. The hook therefore cannot outlive the binary: an `apt.conf.d` entry whose command is missing would make every APT run fail, including the one that reinstalls PackGuard, and APT silently skips a dangling link. An administrator's own file at that path that still runs `packguard scan-hook` is renamed to `00packguard.dpkg-bak` (ignored by APT) on removal. To keep PackGuard installed but the hook off, replace the link with an empty file: upgrades leave an existing file alone.
+  **Order (1.0.2).** APT runs the `DPkg::Pre-Install-Pkgs` commands in the order it reads `apt.conf.d` (alphabetical), each with the same package files, so a command that runs before PackGuard handles unaudited packages as root: `dpkg-preconfigure` (`70debconf`) executes every package's debconf `config` script, and `apt-listchanges` and `apt-listbugs` parse the archives. The link is therefore named `00packguard`, and on every run `scan-hook --apt` reads the command list from APT's configuration (protocol 2/3) and refuses a transaction that installs package files (`policy_invalid_value`, exit 1) when another command comes first or when its own command is not in the list; removal-only transactions pass, so `apt remove packguard` keeps working. Up to 1.0.1 the link was `99packguard`, which ran last; the 1.0.2 package migrates it: `preinst` creates the new link before the unpack, `postinst` removes the old one, keeps a disabled hook disabled and renames an administrator's own file at the old name that runs `scan-hook` to `99packguard.dpkg-bak`. Check with `apt-config dump DPkg::Pre-Install-Pkgs`: PackGuard must be the first entry.
 * **pacman (Arch package).** `/usr/share/libalpm/hooks/99-packguard.hook` is a package file, removed with the package; `pacman -R packguard` does not trigger it. To disable it, link `/etc/pacman.d/hooks/99-packguard.hook` to `/dev/null`. A copy of the hook in `/etc/pacman.d/hooks/` overrides the packaged one and is not owned by the package: on removal the install scriptlet renames such a copy to `.pacsave` when it still runs `packguard`.
 * **A broken configuration** makes the hook exit 1, which stops every APT transaction, removals included, and every pacman installation or upgrade. The packages check the configuration after an upgrade and warn. To recover, repair it (`packguard verify-policy`, `verify-allowlist`, `verify-rules`), or remove PackGuard with `dpkg --remove packguard` (no APT hook runs) or `pacman -R packguard`.
 
@@ -482,7 +484,7 @@ PackGuard 1.0.0 freezes the interfaces that allowlists, dashboards, scripts and 
 * **Exit codes** (`0`, `1`, `2`, `10`, `20`, `30`, and the `scan-hook` decision codes) and the **error codes** of JSON error reports keep their meaning.
 * **Configuration formats**: policy, allowlist and rule-pack `schema_version = 1` files valid for 1.0.0 stay valid with the same meaning.
 
-1.0.1 keeps all of these. It changes what some rules report and how repeated findings of one rule are scored (see [`CHANGELOG.md`](CHANGELOG.md)). Supported versions: 1.0.1 receives security fixes; 1.0.0 users should upgrade (see `SECURITY.md`).
+1.0.1 and 1.0.2 keep all of these. 1.0.1 changed what some rules report and how repeated findings of one rule are scored; 1.0.2 changed the name and the order check of the APT hook (see [`CHANGELOG.md`](CHANGELOG.md)). Supported versions: 1.0.2 receives security fixes; 1.0.0 and 1.0.1 users should upgrade (see `SECURITY.md`).
 
 `tests/data/frozen/` holds the registries (schema digest, identifiers, error codes) that the unit tests compare with the build, so a change can only happen as a deliberate, reviewed edit.
 
@@ -514,7 +516,7 @@ src/                             Implementations, CLI (src/cli), main
 config/policy.toml               Documented default policy
 config/allowlist.toml            Documented (empty) administrator allowlist
 examples/                        Site examples (never active by default): rules.d packs, allowlist
-docs/                            Operational guides: allowlist, site rule packs, upgrading to 1.0.1
+docs/                            Operational guides: allowlist, site rule packs, upgrading to 1.0.1 and 1.0.2
 CHANGELOG.md                     Release notes
 packaging/hooks/                 APT and pacman hook templates (*.in, configure_file()) and their
                                  renderings for the prefix /usr

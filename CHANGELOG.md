@@ -7,6 +7,55 @@ All notable changes to PackGuard. Every 1.x release keeps the interfaces frozen 
 report schema 1.0, rule identifiers, exit codes, error codes and the version-1 policy,
 allowlist and rule-pack formats (see "Compatibility (v1.x)" in `README.md`).
 
+## 1.0.2 (2026-12-15)
+
+Security release for the Debian package's APT integration. Every 1.0.1 user on Debian or
+Ubuntu should upgrade. The Arch Linux and RPM packages are unaffected; they get the version bump
+only.
+
+**The problem.** APT reads `/etc/apt/apt.conf.d` in alphabetical order and runs the
+`DPkg::Pre-Install-Pkgs` commands one after the other, in the order it read them, each with the
+same package files. Up to 1.0.1 PackGuard's link was `/etc/apt/apt.conf.d/99packguard`, so it ran
+**last**. `dpkg-preconfigure` (`70debconf`) runs before it and executes, as root, the debconf
+`config` script of every package in the transaction. `apt-listchanges` (`20listchanges`) and
+`apt-listbugs` (`10apt-listbugs`) also parse the archives before PackGuard sees them. A hostile
+package's `config` script therefore ran before the audit, whatever PackGuard decided afterwards.
+This was found on the Debian 13.8 QA host on 2026-12-15. A test package's `config` script wrote a
+marker as uid 0, and PackGuard then blocked the same package with exit 30. APT stopped and dpkg
+never installed the package, but the script had already run.
+
+**Unchanged.** Exit codes, error codes (none added), rule identifiers, report schema 1.0,
+configuration formats and policy keys. `/etc/packguard/policy.toml` stays byte-for-byte identical,
+so the upgrade raises no conffile prompt. Its comment still names the old link. There are no new
+dependencies, and no analyzer or rule changed: the calibration suite and the 1.0.1 field results
+still apply.
+
+* **H1** The APT hook is `/etc/apt/apt.conf.d/00packguard`, a link to
+  `/usr/share/packguard/hooks/00packguard`. That name is read before `10apt-listbugs`,
+  `20listchanges` and `70debconf`. When PackGuard refuses a transaction, APT stops before the
+  later commands run.
+* **H2** Migration in the Debian maintainer scripts:
+  * `preinst upgrade` creates the new link before the unpack, while the old link still works.
+    Unpacking removes the old template, so without this the old link would dangle and no hook
+    would be active until `postinst` ran (for example after an interrupted dpkg run).
+  * `postinst` removes the 1.x link `99packguard`. An empty file at that name, which is how an
+    administrator disabled the hook, moves to `00packguard`, so the hook stays disabled. An
+    administrator's own file there that runs `scan-hook` is renamed to `99packguard.dpkg-bak`,
+    with a warning. Anything else is left alone.
+  * `postrm` handles both names. On `abort-upgrade` it removes a new link left dangling by a
+    failed unpack.
+* **H3** `scan-hook --apt` reads the `DPkg::Pre-Install-Pkgs` list from APT's protocol 2/3
+  configuration dump, which the shipped hook requests (`Version "3"`). It refuses the
+  transaction with `policy_invalid_value`, exit 1, in two cases: another command comes before
+  its own, or no listed command starts with the absolute path of `packguard` and runs
+  `scan-hook`. The message names the commands that came first; they have already run by then.
+  Without a dump (protocol 1), or with a dump that lists no commands (not a real APT run),
+  nothing can be checked and the hook behaves as before. A transaction that only configures or
+  removes packages hands no package content to any command, so it passes; `apt remove packguard`
+  keeps working on a misordered system.
+
+Upgrade notes: `docs/upgrading-to-1.0.2.md`.
+
 ## 1.0.1 (2026-12-15)
 
 This release calibrates 1.0.0 against a field sweep of 239 official packages: 179 Debian 13.8

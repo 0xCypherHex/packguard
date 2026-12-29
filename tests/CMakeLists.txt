@@ -83,6 +83,8 @@ add_executable(
   unit/test_install_defaults.cpp
   # 1.0.1: site examples and release notes
   unit/test_site_examples.cpp
+  # 1.0.2: the APT hook must run before every other DPkg::Pre-Install-Pkgs command
+  unit/test_hook_order.cpp
   # Exit-code normalisation: a failure is never reported as CTest's skip code 4.
   unit/catch_main.cpp)
 
@@ -755,6 +757,40 @@ packguard_hook_test(apt_identity_mismatch 2 apt-identity.txt
 packguard_hook_test(apt_missing_allowlist 1 apt-fresh-clean.txt
                     --allowlist "${PG_DATA}/does-not-exist.toml")
 
+# 1.0.2: APT runs the DPkg::Pre-Install-Pkgs commands in order with the same
+# package files; PackGuard's must come first (dpkg-preconfigure executes
+# debconf config scripts). The dumps follow APT's protocol-3 configuration
+# lines; the order check refuses before any package is analysed.
+set(PG_PRE_LISTCHANGES
+    "DPkg::Pre-Install-Pkgs::=/usr/bin/apt-listchanges%20--apt%20||%20test%20$?%20-lt%2010\n")
+set(PG_PRE_DEBCONF "DPkg::Pre-Install-Pkgs::=/usr/sbin/dpkg-preconfigure%20--apt%20||%20true\n")
+set(PG_PRE_PACKGUARD "DPkg::Pre-Install-Pkgs::=/usr/bin/packguard%20scan-hook%20--apt\n")
+set(PG_FRESH_CLEAN
+    "packguard-fixture - - none < 2.0-1 amd64 none ${PG_CORPUS}/upgrade-clean-v2.deb\n")
+file(WRITE "${PG_TX}/apt-order-last.txt"
+     "VERSION 3\nAPT::Architecture=amd64\n${PG_PRE_LISTCHANGES}${PG_PRE_DEBCONF}${PG_PRE_PACKGUARD}"
+     "DPkg::Tools::Options::/usr/bin/packguard::Version=3\n\n${PG_FRESH_CLEAN}")
+file(WRITE "${PG_TX}/apt-order-first.txt"
+     "VERSION 3\nAPT::Architecture=amd64\n${PG_PRE_PACKGUARD}${PG_PRE_LISTCHANGES}${PG_PRE_DEBCONF}"
+     "DPkg::Tools::Options::/usr/bin/packguard::Version=3\n\n${PG_FRESH_CLEAN}")
+file(WRITE "${PG_TX}/apt-order-unlisted.txt"
+     "VERSION 3\nAPT::Architecture=amd64\n${PG_PRE_DEBCONF}"
+     "DPkg::Pre-Install-Pkgs::=/usr/bin/nice%20/usr/bin/packguard%20scan-hook%20--apt\n\n"
+     "${PG_FRESH_CLEAN}")
+packguard_hook_test(apt_order_last 1 apt-order-last.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "policy_invalid_value.*APT runs 2 DPkg::Pre-Install-Pkgs command\\(s\\) before PackGuard.*dpkg-preconfigure")
+packguard_hook_test(apt_order_last_not_analysed 1 apt-order-last.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "^[^\n]*policy_invalid_value[^\n]*\n?$")
+packguard_hook_test(apt_order_first 0 apt-order-first.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "ALLOW  packguard-fixture 2\\.0-1: full scan \\(fresh install\\)")
+packguard_hook_test(apt_order_unlisted 1 apt-order-unlisted.txt ${PG_APT_CACHE}
+                    STDERR_REGEX "policy_invalid_value.*cannot verify")
+file(WRITE "${PG_TX}/apt-order-last-remove.txt"
+     "VERSION 3\nAPT::Architecture=amd64\n${PG_PRE_DEBCONF}${PG_PRE_PACKGUARD}\n"
+     "packguard 1.0.2-1 amd64 none > - - none **REMOVE**\n")
+packguard_hook_test(apt_order_last_remove_only 0 apt-order-last-remove.txt
+                    STDERR_REGEX "0 package\\(s\\) to install, 0 to configure, 1 to remove")
+
 # pacman: package files on stdin, names resolved through the cache and the
 # local database, and names resolved from the parent `pacman -U`.
 set(PG_PACMAN_DIRS --cache-dir "${PG_HOOK}/pacman-cache" --dbpath "${PG_HOOK}/pacman-db")
@@ -867,6 +903,22 @@ add_test(NAME install.packaging_scripts
                  "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/packaging-check" -P
                  "${PG_INSTALL_CHECKS}/check_packaging.cmake")
 set_tests_properties(install.packaging_scripts PROPERTIES SKIP_REGULAR_EXPRESSION "${PG_SKIPPED_REGEX}")
+
+# 1.0.2: APT reads PackGuard's hook before the other DPkg::Pre-Install-Pkgs
+# entries Debian ships (10apt-listbugs, 20listchanges, 70debconf) ...
+add_test(NAME install.apt_hook_order
+         COMMAND ${CMAKE_COMMAND} "-DHOOK=${PACKGUARD_CONFIGURED_DIR}/hooks/00packguard"
+                 "-DBINARY=${PACKGUARD_INSTALLED_BINARY}"
+                 "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/apt-hook-order" -P
+                 "${PG_INSTALL_CHECKS}/check_apt_hook_order.cmake")
+set_tests_properties(install.apt_hook_order PROPERTIES SKIP_REGULAR_EXPRESSION "${PG_SKIPPED_REGEX}")
+# ... and the maintainer scripts move a 1.0.x installation from 99packguard to
+# 00packguard without a moment without an active hook.
+find_program(PG_SH_PROGRAM sh REQUIRED)
+add_test(NAME install.apt_hook_migration
+         COMMAND "${PG_SH_PROGRAM}" "${PG_INSTALL_CHECKS}/check_apt_hook_migration.sh"
+                 "${PROJECT_SOURCE_DIR}/packaging/debian"
+                 "${CMAKE_CURRENT_BINARY_DIR}/apt-hook-migration")
 
 # v1.0.0: --version and --help report the release and the configured paths.
 packguard_cli_test(release_version 0 STDOUT_REGEX "^packguard ${PROJECT_VERSION}\n$" ARGS --version)

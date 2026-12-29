@@ -41,7 +41,7 @@ find_program(DPKG_PARSECHANGELOG_PROGRAM dpkg-parsechangelog)
 find_program(RPMSPEC_PROGRAM rpmspec)
 find_program(SYSUSERS_PROGRAM systemd-sysusers)
 
-set(maintainer_scripts "${pkg}/debian/postinst" "${pkg}/debian/postrm")
+set(maintainer_scripts "${pkg}/debian/preinst" "${pkg}/debian/postinst" "${pkg}/debian/postrm")
 foreach(script ${maintainer_scripts})
   get_filename_component(name "${script}" NAME)
   file(READ "${script}" text)

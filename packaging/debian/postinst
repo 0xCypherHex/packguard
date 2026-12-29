@@ -8,16 +8,26 @@
 #      with dpkg-statoverride, so that the modes survive upgrades and an
 #      administrator can change them the Debian way;
 #   3. checks the configuration (warning only);
-#   4. enables the APT hook: /etc/apt/apt.conf.d/99packguard becomes a link
-#      to /usr/share/packguard/hooks/99packguard. The link, unlike a copy,
+#   4. enables the APT hook: /etc/apt/apt.conf.d/00packguard becomes a link
+#      to /usr/share/packguard/hooks/00packguard. The link, unlike a copy,
 #      can never outlive the binary: postrm removes it, and APT skips it if
 #      it dangles. An existing file is left alone, so an administrator
 #      disables the hook by replacing the link with an empty file.
+#
+# The name sorts before every other apt.conf.d entry that registers a
+# DPkg::Pre-Install-Pkgs command (10apt-listbugs, 20listchanges,
+# 70debconf): APT runs those commands in the order it reads them, and a
+# command that runs first handles unaudited packages as root (dpkg-preconfigure
+# executes each package's debconf config script). Up to 1.0.1 the link was
+# /etc/apt/apt.conf.d/99packguard, which ran last; migrate_apt_hook() moves an
+# existing installation to the new name and keeps a disabled hook disabled.
 
 set -e
 
-APT_HOOK=/etc/apt/apt.conf.d/99packguard
-APT_HOOK_TEMPLATE=/usr/share/packguard/hooks/99packguard
+APT_HOOK=/etc/apt/apt.conf.d/00packguard
+APT_HOOK_TEMPLATE=/usr/share/packguard/hooks/00packguard
+OLD_APT_HOOK=/etc/apt/apt.conf.d/99packguard
+OLD_APT_HOOK_TEMPLATE=/usr/share/packguard/hooks/99packguard
 CONFDIR=/etc/packguard
 
 # The account is also declared in /usr/lib/sysusers.d/packguard.conf, so
@@ -63,10 +73,42 @@ check_configuration() {
     fi
 }
 
+# 1.0.2: the hook used to be $OLD_APT_HOOK, which APT read after every
+# other DPkg::Pre-Install-Pkgs entry.
+#   * the 1.0.x link (to the old or the new template, dangling or not) is
+#     removed; enable_apt_hook() then creates the new one;
+#   * an empty file (the administrator disabled the hook) moves to the new
+#     name, so the hook stays disabled, unless that name is already taken;
+#   * an administrator's own file that runs `packguard scan-hook` would audit
+#     after the other commands: it is renamed to 99packguard.dpkg-bak, a
+#     name APT ignores, and the shipped hook takes over;
+#   * anything else is not PackGuard's and is left alone.
+migrate_apt_hook() {
+    if [ -L "$OLD_APT_HOOK" ]; then
+        target="$(readlink "$OLD_APT_HOOK")"
+        if [ "$target" = "$OLD_APT_HOOK_TEMPLATE" ] || [ "$target" = "$APT_HOOK_TEMPLATE" ]; then
+            rm -f "$OLD_APT_HOOK"
+        else
+            echo "packguard: $OLD_APT_HOOK links to $target, not to PackGuard's hook; left alone" >&2
+        fi
+    elif [ -f "$OLD_APT_HOOK" ]; then
+        if [ ! -s "$OLD_APT_HOOK" ]; then
+            if [ ! -e "$APT_HOOK" ] && [ ! -L "$APT_HOOK" ]; then
+                mv -f "$OLD_APT_HOOK" "$APT_HOOK"
+                echo "packguard: the APT hook stays disabled: moved the empty $OLD_APT_HOOK to $APT_HOOK" >&2
+            fi
+        elif grep -q 'scan-hook' "$OLD_APT_HOOK"; then
+            mv -f "$OLD_APT_HOOK" "$OLD_APT_HOOK.dpkg-bak"
+            echo "packguard: renamed $OLD_APT_HOOK to $OLD_APT_HOOK.dpkg-bak: it ran packguard after the other DPkg::Pre-Install-Pkgs commands; $APT_HOOK replaces it" >&2
+        fi
+    fi
+}
+
 enable_apt_hook() {
     if [ ! -d /etc/apt/apt.conf.d ]; then
         return 0
     fi
+    migrate_apt_hook
     if [ -L "$APT_HOOK" ]; then
         if [ "$(readlink "$APT_HOOK")" != "$APT_HOOK_TEMPLATE" ]; then
             echo "packguard: $APT_HOOK links to $(readlink "$APT_HOOK"), not to $APT_HOOK_TEMPLATE; left alone" >&2
