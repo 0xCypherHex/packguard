@@ -7,6 +7,65 @@ All notable changes to PackGuard. Every 1.x release keeps the interfaces frozen 
 report schema 1.0, rule identifiers, exit codes, error codes and the version-1 policy,
 allowlist and rule-pack formats (see "Compatibility (v1.x)" in `README.md`).
 
+## 1.0.3 (2026-12-27)
+
+Analyzer release from the field test with real Debian 13 security updates (QA week 4). Two shell
+analyzer limits made legitimate packages fail closed or block when nobody can answer a prompt:
+`unattended-upgrades` could not be installed through the APT hook at all (exit 2), and every
+kernel security update was blocked in unattended mode (AST-OBF-002 HIGH). Upgrading is
+recommended for every user, above all servers with unattended upgrades.
+
+**Unchanged.** Exit codes, error codes, rule identifiers, report schema 1.0, configuration formats,
+policy keys, the APT and pacman hooks and their lifecycle, and `/etc/packguard/policy.toml`
+(byte-for-byte). There are no new dependencies. No rule changed; the shell model and the parser
+did.
+
+* **P1** A glob inside a plain word of a `[ ... ]` test, such as
+  `[ -f /etc/rc0.d/K[0-9][0-9]unattended-upgrades ]` (`unattended-upgrades` 2.12 `postinst`), is
+  one word for bash: `[` is an ordinary command. The Bash grammar ended the test at the `]` of the
+  bracket expression, the parse failed, and the script was reported as not analysable
+  (`internal_analyzer_unavailable`, exit 2). The verifier now repairs it in the private parse
+  buffer, like the existing repairs: when the closing `]` of a test is glued to other word
+  characters, the `[` and `]` of that word become `_` (same length, still one word, the same
+  boundaries for bash); node text and offsets stay those of the original script. Only plain
+  words are repaired: a quote, `$`, `` ` ``, `\` or a brace in the word keeps the parse failing
+  closed, as before.
+* **L1** `eval` inside a `for` loop over literal words, such as the purge step of the Debian
+  kernel image's `postrm`
+  (`for extra_file in modules.dep ... modules.\*.bin; do eval rm -f /lib/modules/$version/$extra_file; done`),
+  runs one of a few static texts. The shell model now binds the loop variable to the words while
+  it models the body, recomputes the eval's arguments for each value (at most 64 combinations,
+  within the nested-code budget) and analyses each text as nested code with every rule
+  (`Origin::how` is `eval (static loop values)`), instead of reporting the eval as computed text
+  (AST-OBF-002 HIGH). A Debian kernel security update installs a new package
+  (`linux-image-<version>+deb13-<flavour>`), so the hook always scans it in full; with 1.0.2 each
+  one was a `prompt`, and a `block` for `unattended-upgrades`. The binding is used only when it
+  can be proved:
+  * the list words are literal (no expansion, no unquoted glob, brace or tilde);
+  * the eval arguments are literal text, strings and parameter expansions that neither assign,
+    nor read indirectly, nor index (no command, process or arithmetic substitution);
+  * nothing in the loop body before the eval can write the variable: no assignment to it, no
+    `read`, `printf -v`, `mapfile`, `getopts`, `declare`/`local`/`export`, `unset`, `eval`,
+    `source`, no call to a function of the script, no arithmetic command, coprocess or assigning
+    `${...}`;
+  * the script, nested code included, has no `trap`, no nameref or attribute declaration and no
+    assignment of `IFS`. Facts found only in nested code revoke the binding after the model is
+    complete (`eval (loop values not provable)`), and the eval is reported as before.
+
+  A value that does not parse is opaque code (AST-OBF-002), and a download among the values is
+  reported like any download (`for c in 'curl ... | sh'; do eval "$c"; done`: AST-NET-001
+  CRITICAL).
+* **D1** Debian packaging: `debian/packguard.lintian-overrides` for the four
+  `spelling-error-in-binary` tags that GCC 14 triggers on Debian 13 (it stores some strings as
+  16-byte inline immediates, and `strings` sees fragments such as `invalid user nam`). The
+  packaging check allows only these four overrides.
+* **Calibration.** Five fixtures from the week-4 cases (`fp-loop-eval-kernel`, `fp-glob-test`,
+  `tp-loop-eval-download`, `tp-loop-eval-trap`, `gate-glob-test-quoted`); 46 calibration tests.
+* **Known limitation (unchanged from 1.0.0).** When `eval` gets an unquoted glob, bash expands it
+  to file names before `eval` parses them, so a file name that is shell code would run. The model
+  analyses the glob pattern, for static `eval` text as for loop values. Checking the names a
+  package ships or creates against such globs is planned for 1.1.
+
 ## 1.0.2 (2026-12-15)
 
 Security release for the Debian package's APT integration. Every 1.0.1 user on Debian or

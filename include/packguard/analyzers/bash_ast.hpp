@@ -30,6 +30,10 @@
 //   * '{' not followed by a blank is word material for bash (brace
 //     expansion such as {curl,-s,URL}), never a group; repaired by
 //     replacing it with '_' in the parse buffer;
+//   * a bracket expression inside a plain word of a `[ ... ]` test
+//     ([ -f /etc/rc0.d/K[0-9][0-9]x ]) is a glob for bash, but the grammar
+//     ends the test at its ']'; repaired by replacing that word's '[' and
+//     ']' with '_' in the parse buffer (1.0.3);
 //   * a literal '$' before ')' and the '<>' redirection operator, which the
 //     grammar cannot parse, are replaced by lexically equivalent bytes;
 //   * every here-document must end exactly where bash would end it.

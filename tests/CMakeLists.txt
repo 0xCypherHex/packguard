@@ -929,10 +929,11 @@ packguard_cli_test(help_data_dir 0 STDOUT_REGEX "data +${PACKGUARD_INSTALL_FULL_
 
 
 # --- 1.0.1: calibration regression suite -------------------------------------------------
-# tests/data/calibration/fixtures.toml declares 34 minimal .deb packages: the
-# false positives of the QA week-2 sweep (fp-*), the hostile controls that
-# every calibration must keep detecting (tp-*) and three fail-closed controls
-# (gate-*). expected.tsv holds the required outcome of each of its 41 rows;
+# tests/data/calibration/fixtures.toml declares 39 minimal .deb packages: the
+# false positives of the QA week-2 sweep and, from 1.0.3, of real Debian 13
+# security updates (fp-*), the hostile controls that every calibration must
+# keep detecting (tp-*) and four fail-closed controls (gate-*).
+# expected.tsv holds the required outcome of each of its 46 rows;
 # CTest runs one test per row, calibration.<fixture>.<config>. The fixtures
 # are built at test time with libarchive, without dpkg-deb, openssl or Python
 # (none is available in Arch checkdepends or RPM %check), and the setuid

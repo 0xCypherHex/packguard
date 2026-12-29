@@ -3,7 +3,7 @@
 #
 # RPM package for PackGuard (Fedora, openSUSE Tumbleweed).
 #
-#     cp packguard-v1.0.2.tar.gz ~/rpmbuild/SOURCES/
+#     cp packguard-v1.0.3.tar.gz ~/rpmbuild/SOURCES/
 #     rpmbuild -ba packaging/rpm/packguard.spec
 #
 # RPM-based systems use neither APT nor pacman: PackGuard audits packages on
@@ -17,7 +17,7 @@
 %bcond_without check
 
 Name:           packguard
-Version:        1.0.2
+Version:        1.0.3
 Release:        1%{?dist}
 Summary:        Pre-installation package security auditor
 # PackGuard is GPL-3.0-or-later; the vendored tree-sitter Bash grammar is MIT.
@@ -116,6 +116,12 @@ exit 0
 %{_sysusersdir}/packguard.conf
 
 %changelog
+* Sun Dec 27 2026 PackGuard Contributors <packguard@example.org> - 1.0.3-1
+- Shell analyzer: a glob inside a plain word of a [ ... ] test
+  ([ -f /etc/rc0.d/K[0-9][0-9]name ]) no longer makes the script
+  unanalysable (it failed closed with exit 2), and an eval inside a for
+  loop over literal words is analysed for each value instead of being
+  reported as computed text (AST-OBF-002). No interface changed.
 * Tue Dec 15 2026 PackGuard Contributors <packguard@example.org> - 1.0.2-1
 - Security (Debian/APT integration): the APT hook is linked as
   /etc/apt/apt.conf.d/00packguard so that it runs before the other

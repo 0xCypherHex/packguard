@@ -167,6 +167,17 @@ struct Origin {
 // and $(...) removed, and analysed like any nested code.
 inline constexpr std::string_view kTemplateEval = "eval (split-package function template)";
 
+// Origin::how of an eval inside a `for` loop over literal words (1.0.3):
+//   for f in modules.dep modules.\*.bin; do eval rm -f /lib/modules/$version/$f; done
+// The loop variable holds one of the words when eval runs, so the eval
+// executes one of a few static texts; each is parsed and analysed like any
+// nested code. kLoopEvalRevoked marks such code when the complete model
+// contradicts the binding (a trap, a nameref or attribute, IFS assigned, or
+// a script function called in the body before the eval): its commands stay
+// in the model, but the eval is reported as computed text again.
+inline constexpr std::string_view kLoopEval = "eval (static loop values)";
+inline constexpr std::string_view kLoopEvalRevoked = "eval (loop values not provable)";
+
 // Static code that could not be parsed when it was nested (fed to eval,
 // sh -c, a shell's stdin, ...). Executing opaque code is itself reported.
 struct OpaqueCode {

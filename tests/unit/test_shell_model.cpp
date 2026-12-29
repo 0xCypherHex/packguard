@@ -151,6 +151,92 @@ TEST_CASE("Nested code is parsed and modelled", "[model][nested]") {
   CHECK(opaque.opaque[0].how == "eval");
 }
 
+TEST_CASE("eval in a for loop over literal words is modelled per value (1.0.3)",
+          "[model][nested][loop]") {
+  const auto loop_origins = [](const ScriptModel& m, std::string_view how) {
+    return static_cast<std::size_t>(std::count_if(
+        m.origins.begin(), m.origins.end(), [&](const Origin& o) { return o.how == how; }));
+  };
+  // The shape of the purge step of the Debian kernel's postrm.
+  const ScriptModel m = model_of(
+      "version=6.12.122+deb13-amd64\n"
+      "if [ \"$1\" = purge ]; then\n"
+      "    for extra_file in modules.dep modules.alias \\\n"
+      "                      modules.\\*.bin; do\n"
+      "\teval rm -f /lib/modules/$version/$extra_file\n"
+      "    done\n"
+      "fi\n");
+  CHECK(loop_origins(m, kLoopEval) == 3);
+  CHECK(m.opaque.empty());
+  std::vector<std::string> removed;
+  for (const Command& c : m.commands) {
+    if (c.base == "rm" && c.origin != kNone) {
+      removed.push_back(c.args.back().text);
+    }
+  }
+  CHECK(removed == std::vector<std::string>{"/lib/modules/6.12.122+deb13-amd64/modules.dep",
+                                            "/lib/modules/6.12.122+deb13-amd64/modules.alias",
+                                            "/lib/modules/6.12.122+deb13-amd64/modules.*.bin"});
+  // The eval itself still shows what it is: a word with an unknown part.
+  const Command* eval = find(m, "eval");
+  REQUIRE(eval != nullptr);
+  CHECK_FALSE(eval->args.back().is_static);
+
+  // Two bound variables: every combination, each text once.
+  const ScriptModel two = model_of(
+      "for a in x y; do for b in 1 2; do eval \"echo $a$b\"; done; done\n"
+      "for a in same same; do eval \"echo $a\"; done\n");
+  CHECK(loop_origins(two, kLoopEval) == 5);
+
+  // Nothing is bound when the values or the binding cannot be proved.
+  for (const char* src : {
+           "for f in /etc/*; do eval \"cat $f\"; done\n",     // pathname expansion
+           "for f in {a,b}; do eval \"$f\"; done\n",          // brace expansion
+           "for f in ~x; do eval \"$f\"; done\n",             // tilde expansion
+           "for f in \"$@\"; do eval \"$f\"; done\n",         // expansion in the list
+           "for f in $(ls); do eval \"$f\"; done\n",          // command substitution
+           "for f in a; do f=$(cat /tmp/p); eval \"$f\"; done\n",  // reassigned
+           "for f in a; do read f; eval \"$f\"; done\n",           // read
+           "for f in a; do printf -v f %s x; eval \"$f\"; done\n", // printf -v
+           "for f in a; do . /tmp/x; eval \"$f\"; done\n",         // source
+           "g() { f=x; }\nfor f in a; do g; eval \"$f\"; done\n",  // function call
+           "for f in a; do (( f=1 )); eval \"$f\"; done\n",        // arithmetic command
+           "for f in a; do : ${f=x}; eval \"$f\"; done\n",         // assigning expansion
+           "trap 'f=x' DEBUG\nfor f in a; do eval \"$f\"; done\n", // trap
+           "declare -n r=f\nfor f in a; do eval \"$f\"; done\n",   // nameref
+           "declare -u f\nfor f in a; do eval \"$f\"; done\n",     // attribute
+           "IFS=:\nfor f in a:b; do eval $f; done\n",                // IFS
+           "for f in a; do :; done\neval \"$f\"\n",                 // after the loop
+           "select f in a; do eval \"$f\"; done\n",                 // select
+           "for f in a; do eval \"$(id)$f\"; done\n",               // substitution in eval
+           "for f in a; do eval \"${f:=x}\"; done\n",               // assigning in eval
+           "for a in 1 2 3 4 5 6 7 8 9; do for b in 1 2 3 4 5 6 7 8 9; do eval \"x$a$b\"; done; "
+           "done\n",  // 81 combinations
+       }) {
+    INFO(src);
+    const ScriptModel x = model_of(src);
+    CHECK(loop_origins(x, kLoopEval) == 0);
+  }
+
+  // Facts that appear only in nested code revoke the resolution afterwards:
+  // the generated code stays in the model, the eval is computed text again.
+  for (const char* src : {
+           "eval 't''rap \"f=x\" DEBUG'\nfor f in a; do eval \"$f\"; done\n",
+           "eval 'g() { f=x; }'\nfor f in a; do g; eval \"$f\"; done\n",
+       }) {
+    INFO(src);
+    const ScriptModel x = model_of(src);
+    CHECK(loop_origins(x, kLoopEval) == 0);
+    CHECK(loop_origins(x, kLoopEvalRevoked) == 1);
+  }
+
+  // PKGBUILD evals keep their split-package template handling.
+  const ScriptModel pkgbuild = model_of(
+      "for _l in de fr; do eval \"package_${_l}() { _package ${_l}; }\"; done\n",
+      ScriptKind::ArchPkgbuild);
+  CHECK(loop_origins(pkgbuild, kLoopEval) == 0);
+}
+
 TEST_CASE("Nesting is bounded", "[model][nested][limits]") {
   // eval inside eval inside eval ... beyond max_nesting becomes opaque.
   std::string code = "curl http://x";

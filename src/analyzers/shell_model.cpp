@@ -34,6 +34,10 @@ constexpr std::size_t kMaxBraceWords = 64;
 // count, only by the word size limit).
 constexpr std::size_t kMaxArrayElements = 4096;
 constexpr std::size_t kMaxFileOps = 200'000;
+// 1.0.3: values of a `for` over a literal word list that are bound while its
+// body is modelled, and combinations of bound values one eval may expand to.
+constexpr std::size_t kMaxLoopValues = 64;
+constexpr std::size_t kMaxLoopCombinations = 64;
 
 using Env = std::map<std::string, std::optional<std::string>>;
 
@@ -1073,6 +1077,38 @@ struct NestedRequest {
   std::uint32_t command{kNone};
 };
 
+// 1.0.3: what the model needs to know, over the whole script including its
+// nested code, before it may treat the variable of a `for` over a literal
+// word list as holding exactly those words (see resolve_loop_eval()).
+struct LoopResolution {
+  std::uint32_t eval_command{kNone};  // the eval whose text was expanded per value
+  std::uint32_t first_command{0};     // first command of the loop body
+  std::vector<std::string> variables;
+};
+
+// A variable of an enclosing `for` loop over literal words, while its body is
+// modelled.
+struct LoopBinding {
+  std::string name;
+  std::vector<std::string> values;
+  std::size_t first_command{0};     // ScriptModel::commands size when the body starts
+  std::size_t first_assignment{0};  // ScriptModel::assignments size when the body starts
+  std::uint32_t body_start{0};      // source offset of the body
+  std::string function;
+};
+
+struct LoopFacts {
+  // Any of these anywhere (outer script or nested code) revokes every
+  // resolution: a DEBUG/RETURN trap can rewrite a variable before each
+  // command; a nameref or an attribute (-i, -l, -u, ...) changes what is
+  // stored; a changed IFS changes how unquoted expansions are split.
+  bool trap{false};
+  bool nameref_or_attributes{false};
+  bool ifs{false};
+  std::set<std::string> functions;  // a call may write the variable (dynamic scope)
+  std::vector<LoopResolution> resolutions;
+};
+
 using Outline = std::vector<std::vector<std::uint32_t>>;
 
 struct Pending {
@@ -1255,12 +1291,63 @@ void collect_assigned_names(const ParsedScript& s, std::set<std::string>& out) {
   }
 }
 
+// The LoopFacts visible in the source of one (outer or nested) script before
+// it is modelled: function definitions, `trap`, and declarations with options.
+// The builder records the same facts again on the normalised commands (so a
+// quote-split `t''rap` counts too) and build_model() re-checks at the end.
+void collect_loop_facts(const ParsedScript& s, LoopFacts& facts) {
+  bash::TreeCursor cursor(s.root());
+  for (;;) {
+    const TSNode node = cursor.node();
+    const NodeKind kind = s.kind(node);
+    if (kind == NodeKind::FunctionDefinition) {
+      for (const Child& k : children(node)) {
+        if (k.field != nullptr && std::string_view(k.field) == "name" &&
+            facts.functions.size() < 4096) {
+          facts.functions.emplace(s.text(k.node).substr(0, 256));
+        }
+      }
+    } else if (kind == NodeKind::Command) {
+      for (const Child& k : children(node)) {
+        if (k.field != nullptr && std::string_view(k.field) == "name") {
+          std::string_view name = s.text(k.node);
+          while (!name.empty() &&
+                 (name.front() == '\\' || name.front() == '"' || name.front() == '\'')) {
+            name.remove_prefix(1);
+          }
+          if (name == "trap") {
+            facts.trap = true;
+          }
+        }
+      }
+    } else if (kind == NodeKind::DeclarationCommand) {
+      for (const Child& k : children(node)) {
+        if (ts_node_is_named(k.node) && s.kind(k.node) != NodeKind::VariableAssignment) {
+          const std::string_view w = s.text(k.node);
+          if (w.starts_with("-") || w.starts_with("+")) {
+            facts.nameref_or_attributes = true;
+          }
+        }
+      }
+    }
+    if (cursor.first_child()) {
+      continue;
+    }
+    while (!cursor.next_sibling()) {
+      if (!cursor.parent()) {
+        return;
+      }
+    }
+  }
+}
+
 class Builder {
  public:
   Builder(const ParsedScript& script, ScriptKind kind, const ModelLimits& limits,
           ScriptModel& model, std::vector<std::uint32_t>& subst_depth_of,
           std::vector<NestedRequest>& queue, const std::set<std::string>& assigned,
-          std::uint32_t origin, std::uint32_t depth, Env env, Context context, std::string function)
+          LoopFacts& facts, std::uint32_t origin, std::uint32_t depth, Env env, Context context,
+          std::string function)
       : s_(script),
         kind_(kind),
         limits_(limits),
@@ -1268,6 +1355,7 @@ class Builder {
         subst_depth_of_(subst_depth_of),
         queue_(queue),
         assigned_(assigned),
+        facts_(facts),
         origin_(origin),
         depth_(depth),
         env_(std::move(env)),
@@ -1292,7 +1380,7 @@ class Builder {
   }
 
   void record_literal(std::string_view value, std::uint32_t offset) {
-    if (value.empty()) {
+    if (value.empty() || replaying_) {
       return;
     }
     if (m_.literals.size() >= kMaxLiterals) {
@@ -1478,17 +1566,39 @@ class Builder {
   }
 
   void visit_for(TSNode node) {
+    // 1.0.3: `for NAME in WORD...` over literal words binds NAME to those
+    // words while the body is modelled (see resolve_loop_eval()).
+    std::string variable;
+    bool is_for = false;
+    bool literal = true;
+    std::vector<std::string> values;
     for (const Child& c : children(node)) {
       if (!ts_node_is_named(c.node)) {
+        is_for = is_for || text(c.node) == "for";
         continue;
       }
       const NodeKind k = kind(c.node);
       if (k == NodeKind::VariableName) {
-        env_[std::string(text(c.node))] = std::nullopt;
+        variable = std::string(text(c.node));
+        env_[variable] = std::nullopt;
       } else if (is_word_kind(k)) {
-        static_cast<void>(eval_word(c.node));
+        const Word w = eval_word(c.node);
+        if (literal && w.is_static && is_literal_word(c.node) && values.size() < kMaxLoopValues) {
+          values.push_back(w.text);
+        } else {
+          literal = false;
+        }
       } else if (k == NodeKind::DoGroup) {
+        const bool bind =
+            is_for && literal && !values.empty() && !variable.empty() && loop_binding_allowed();
+        if (bind) {
+          loops_.push_back(LoopBinding{variable, values, m_.commands.size(), m_.assignments.size(),
+                                       start(c.node), function_});
+        }
         visit_generic(c.node);
+        if (bind) {
+          loops_.pop_back();
+        }
       } else if (is_statement_kind(k)) {
         visit_statement(c.node);
       } else {
@@ -1511,6 +1621,9 @@ class Builder {
     }
     if (m_.functions.size() < 4096) {
       m_.functions.push_back(name.substr(0, 256));
+    }
+    if (facts_.functions.size() < 4096) {
+      facts_.functions.insert(name.substr(0, 256));
     }
     if (!have_body) {
       return;
@@ -1563,6 +1676,9 @@ class Builder {
     a.name = name.substr(0, 256);
     a.context = ctx_;
     a.offset = start(node);
+    if (a.name == "IFS") {
+      facts_.ifs = true;
+    }
     a.origin = origin_;
     a.append = append;
     a.function = function_;
@@ -1649,6 +1765,9 @@ class Builder {
         const Word w = eval_word(c.node);
         if (w.text.starts_with("-") && w.text.find('n') != std::string::npos) {
           nameref = true;
+        }
+        if (w.text.starts_with("-") || w.text.starts_with("+") || !w.is_static) {
+          facts_.nameref_or_attributes = true;
         }
       }
     }
@@ -1817,6 +1936,7 @@ class Builder {
       bool expandable;
     };
     std::vector<Raw> raw_args;
+    std::vector<TSNode> arg_nodes;  // the argument words, before brace expansion
     bool expandable_name = false;
     bool seen_name = false;
     const auto kids = children(node);
@@ -1859,6 +1979,7 @@ class Builder {
       if (is_word_kind(k)) {
         cmd.args.push_back(eval_word(c));
         raw_args.push_back(Raw{brace_candidate(c)});
+        arg_nodes.push_back(c);
         continue;
       }
       if (k != NodeKind::Comment) {
@@ -1906,12 +2027,335 @@ class Builder {
         cmd.stdin_dynamic = pending->stdin_dynamic;
       }
     }
+    const bool braces = expandable_name || std::any_of(raw_args.begin(), raw_args.end(),
+                                                       [](const Raw& r) { return r.expandable; });
     unwrap(cmd);
     cmd.base = std::string(basename_of(cmd.name.text));
+    if (cmd.base == "trap") {
+      facts_.trap = true;
+    }
     m_.commands[idx] = std::move(cmd);
     derive_file_ops(idx);
-    extract_nested(idx);
+    if (!resolve_loop_eval(idx, arg_nodes, braces)) {
+      extract_nested(idx);
+    }
     return idx;
+  }
+
+  // --- static loop values (1.0.3) -----------------------------------------------------------
+
+  // True when the raw text of a word has '*', '?', '[', '{' or a leading '~'
+  // outside quotes and escapes: bash would expand it (pathname, brace or
+  // tilde expansion), so its value is not the literal text.
+  static bool has_unquoted_expansion_char(std::string_view raw) noexcept {
+    enum class Q : std::uint8_t { None, Single, Double, AnsiC };
+    Q q = Q::None;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+      const char c = raw[i];
+      switch (q) {
+        case Q::Single:
+          if (c == '\'') {
+            q = Q::None;
+          }
+          continue;
+        case Q::AnsiC:
+          if (c == '\\') {
+            ++i;
+          } else if (c == '\'') {
+            q = Q::None;
+          }
+          continue;
+        case Q::Double:
+          if (c == '\\') {
+            ++i;
+          } else if (c == '"') {
+            q = Q::None;
+          }
+          continue;
+        case Q::None:
+          break;
+      }
+      if (c == '\\') {
+        ++i;
+      } else if (c == '$' && i + 1 < raw.size() && raw[i + 1] == '\'') {
+        q = Q::AnsiC;
+        ++i;
+      } else if (c == '\'') {
+        q = Q::Single;
+      } else if (c == '"') {
+        q = Q::Double;
+      } else if (c == '*' || c == '?' || c == '[' || c == '{' || (c == '~' && i == 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A word made only of literal text: no parameter, command, process or
+  // arithmetic expansion anywhere inside, and nothing bash would expand.
+  bool is_literal_word(TSNode node) const {
+    bash::TreeCursor cursor(node);
+    for (;;) {
+      const TSNode n = cursor.node();
+      if (ts_node_is_named(n)) {
+        switch (kind(n)) {
+          case NodeKind::Word:
+          case NodeKind::RawString:
+          case NodeKind::String:
+          case NodeKind::StringContent:
+          case NodeKind::Concatenation:
+          case NodeKind::AnsiCString:
+          case NodeKind::Number:
+            break;
+          default:
+            if (!is_literal_leaf(n)) {
+              return false;
+            }
+            break;
+        }
+      }
+      if (cursor.first_child()) {
+        continue;
+      }
+      for (;;) {
+        // Never step to a sibling of `node` itself: the cursor may.
+        if (ts_node_eq(cursor.node(), node)) {
+          return !has_unquoted_expansion_char(text(node));
+        }
+        if (cursor.next_sibling()) {
+          break;
+        }
+        if (!cursor.parent()) {
+          return !has_unquoted_expansion_char(text(node));
+        }
+      }
+    }
+  }
+
+  // tree-sitter-bash gives a leading-dash argument ("-f") a hidden
+  // test_operator child; it is literal text like the word around it.
+  static bool is_literal_leaf(TSNode n) noexcept {
+    return ts_node_child_count(n) == 0 && std::strcmp(ts_node_type(n), "test_operator") == 0;
+  }
+
+  // An eval argument whose value can be recomputed without side effects:
+  // literal text, strings and parameter expansions that neither assign
+  // (${X=..}, ${X:=..}) nor read indirectly (${!X}) nor index (${A[i]}).
+  // Adds the names it expands to `refs`.
+  bool is_replayable_word(TSNode node, std::set<std::string>& refs) const {
+    bash::TreeCursor cursor(node);
+    for (;;) {
+      const TSNode n = cursor.node();
+      if (ts_node_is_named(n)) {
+        switch (kind(n)) {
+          case NodeKind::Word:
+          case NodeKind::RawString:
+          case NodeKind::String:
+          case NodeKind::StringContent:
+          case NodeKind::Concatenation:
+          case NodeKind::AnsiCString:
+          case NodeKind::Number:
+          case NodeKind::SimpleExpansion:
+            break;
+          case NodeKind::Expansion: {
+            const std::string_view t = text(n);
+            if (t.find('=') != std::string_view::npos || t.starts_with("${!")) {
+              return false;
+            }
+            break;
+          }
+          case NodeKind::VariableName:
+            refs.emplace(text(n));
+            break;
+          default:
+            if (!is_literal_leaf(n)) {
+              return false;
+            }
+            break;
+        }
+      }
+      if (cursor.first_child()) {
+        continue;
+      }
+      for (;;) {
+        if (ts_node_eq(cursor.node(), node)) {
+          return true;
+        }
+        if (cursor.next_sibling()) {
+          break;
+        }
+        if (!cursor.parent()) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // Nothing in the script so far rules out binding loop variables: no trap,
+  // no nameref or attribute declaration, IFS never assigned. PKGBUILD evals
+  // keep their split-package template handling.
+  bool loop_binding_allowed() const {
+    return kind_ != ScriptKind::ArchPkgbuild && !facts_.trap && !facts_.nameref_or_attributes &&
+           !facts_.ifs && assigned_.count("IFS") == 0 && assigned_.count(std::string(kAnyName)) == 0;
+  }
+
+  // Builtins (and eval/source) that can write a shell variable without an
+  // assignment the model records.
+  static bool writes_variables(const Command& c) {
+    static constexpr std::array<std::string_view, 17> kWriters = {
+        "read",     "readarray", "mapfile", "getopts", "let",    "wait",
+        "local",    "declare",   "typeset", "export",  "readonly", "unset",
+        "eval",     "source",    ".",       "trap",    "coproc"};
+    if (std::find(kWriters.begin(), kWriters.end(), c.base) != kWriters.end()) {
+      return true;
+    }
+    if (c.base == "printf") {
+      return std::any_of(c.args.begin(), c.args.end(),
+                         [](const Word& w) { return !w.is_static || w.text.starts_with("-v"); });
+    }
+    return false;
+  }
+
+  // The binding still describes the variable when command `idx` runs: same
+  // function scope, still unknown to the flow-insensitive environment (an
+  // ${X:=..} or unset would have given it a value), no assignment and no
+  // command that may write variables in the body before it, and no
+  // arithmetic command, coprocess or assigning expansion in that source.
+  bool binding_holds(const LoopBinding& b, std::uint32_t idx) const {
+    if (b.function != function_) {
+      return false;
+    }
+    const auto it = env_.find(b.name);
+    if (it == env_.end() || it->second.has_value()) {
+      return false;
+    }
+    for (std::size_t a = b.first_assignment; a < m_.assignments.size(); ++a) {
+      if (m_.assignments[a].name == b.name) {
+        return false;
+      }
+    }
+    for (std::size_t k = b.first_command; k < idx && k < m_.commands.size(); ++k) {
+      const Command& p = m_.commands[k];
+      if (writes_variables(p) || facts_.functions.count(p.base) != 0) {
+        return false;
+      }
+    }
+    const std::uint32_t at = m_.commands[idx].offset;
+    if (at < b.body_start) {
+      return false;
+    }
+    const std::string_view body = s_.source().substr(b.body_start, at - b.body_start);
+    return body.find("((") == std::string_view::npos &&
+           body.find("coproc") == std::string_view::npos &&
+           body.find("${" + b.name + "=") == std::string_view::npos &&
+           body.find("${" + b.name + ":=") == std::string_view::npos;
+  }
+
+  // 1.0.3. `for f in modules.dep modules.\*.bin ...; do eval rm -f /lib/modules/$version/$f;
+  // done` (the purge step of the Debian kernel's postrm): inside the body the
+  // variable holds one of the literal words, so eval runs one of a few static
+  // texts. Each text is parsed and analysed as nested code (Origin::how ==
+  // kLoopEval), with every rule, instead of the eval being reported as
+  // computed text. Only when the command is eval itself (no wrapper, no brace
+  // expansion), its arguments are replayable words, every variable they
+  // expand is static or bound by an enclosing loop of the same scope and
+  // binding_holds(), and the texts fit kMaxLoopCombinations and the nested
+  // budget. build_model() revokes the result when the complete model shows a
+  // reason against it (see LoopFacts).
+  bool resolve_loop_eval(std::uint32_t idx, const std::vector<TSNode>& nodes, bool braces) {
+    if (loops_.empty() || braces || !loop_binding_allowed()) {
+      return false;
+    }
+    const Command& c = m_.commands[idx];
+    if (c.base != "eval" || !c.wrappers.empty() || c.args.empty() ||
+        nodes.size() != c.args.size() || all_static(c.args)) {
+      return false;
+    }
+    std::set<std::string> refs;
+    for (const TSNode n : nodes) {
+      if (!is_replayable_word(n, refs)) {
+        return false;
+      }
+    }
+    std::vector<const LoopBinding*> bound;
+    for (const std::string& r : refs) {
+      for (auto it = loops_.rbegin(); it != loops_.rend(); ++it) {
+        if (it->name == r) {
+          bound.push_back(&*it);
+          break;
+        }
+      }
+    }
+    if (bound.empty()) {
+      return false;
+    }
+    std::size_t combinations = 1;
+    std::size_t first_command = idx;
+    for (const LoopBinding* b : bound) {
+      if (!binding_holds(*b, idx)) {
+        return false;
+      }
+      combinations *= b->values.size();
+      if (combinations > kMaxLoopCombinations) {
+        return false;
+      }
+      first_command = std::min(first_command, b->first_command);
+    }
+    if (queue_.size() + combinations > limits_.max_nested_scripts) {
+      return false;
+    }
+    struct Text {
+      std::string code;
+      Env env;
+      bool decoded;
+    };
+    std::vector<Text> texts;
+    std::set<std::string> seen;
+    const Env saved = env_;
+    bool ok = true;
+    for (std::size_t n = 0; n < combinations && ok; ++n) {
+      std::size_t rest = n;
+      for (const LoopBinding* b : bound) {
+        env_[b->name] = b->values[rest % b->values.size()];
+        rest /= b->values.size();
+      }
+      replaying_ = true;
+      std::string code;
+      bool decoded = false;
+      for (std::size_t a = 0; a < nodes.size(); ++a) {
+        const Word w = eval_word(nodes[a]);
+        if (!w.is_static) {
+          ok = false;
+          break;
+        }
+        if (a > 0) {
+          code.push_back(' ');  // eval joins its arguments with single spaces
+        }
+        code += w.text;
+        decoded = decoded || w.decoded;
+      }
+      replaying_ = false;
+      if (ok && seen.insert(code).second) {
+        texts.push_back(Text{std::move(code), env_, decoded});
+      }
+    }
+    env_ = saved;
+    if (!ok || texts.empty()) {
+      return false;
+    }
+    for (Text& t : texts) {
+      env_ = std::move(t.env);
+      enqueue(t.code, std::string(kLoopEval), idx, t.decoded);
+    }
+    env_ = saved;
+    LoopResolution r;
+    r.eval_command = idx;
+    r.first_command = static_cast<std::uint32_t>(first_command);
+    for (const LoopBinding* b : bound) {
+      r.variables.push_back(b->name);
+    }
+    facts_.resolutions.push_back(std::move(r));
+    return true;
   }
 
   // An unquoted word whose source has a brace group bash would expand.
@@ -3175,6 +3619,7 @@ class Builder {
   std::vector<std::uint32_t>& subst_depth_of_;
   std::vector<NestedRequest>& queue_;
   const std::set<std::string>& assigned_;
+  LoopFacts& facts_;
   std::uint32_t origin_;
   std::uint32_t depth_;
   Env env_;
@@ -3185,6 +3630,8 @@ class Builder {
   std::vector<std::uint32_t> open_substitutions_;
   std::string assign_target_;
   std::optional<std::string> failure_;
+  std::vector<LoopBinding> loops_;  // enclosing loops over literal words (1.0.3)
+  bool replaying_{false};  // re-evaluating eval arguments: record nothing
 };
 
 // tee / crontab - content comes from the previous pipeline stage.
@@ -3215,6 +3662,37 @@ void resolve_stdin_content(ScriptModel& m, const ModelLimits& limits) {
   }
 }
 
+// 1.0.3: a loop resolution stands only if the complete model, nested code
+// included, shows no trap, nameref or attribute, no assignment of IFS, and no
+// call to a script function (one defined in nested code too) in the loop body
+// before the eval. Otherwise its nested code stays in the model, but the
+// eval is again computed text for the analyzer (Origin::how is renamed).
+void revoke_loop_resolutions(ScriptModel& m, const LoopFacts& facts,
+                             const std::set<std::string>& assigned) {
+  const bool all = facts.trap || facts.nameref_or_attributes || facts.ifs ||
+                   assigned.count("IFS") != 0 || assigned.count(std::string(kAnyName)) != 0;
+  for (const LoopResolution& r : facts.resolutions) {
+    bool revoke = all;
+    for (std::uint32_t k = r.first_command; !revoke && k < r.eval_command && k < m.commands.size();
+         ++k) {
+      revoke = facts.functions.count(m.commands[k].base) != 0;
+    }
+    if (!revoke) {
+      continue;
+    }
+    for (Origin& o : m.origins) {
+      if (o.command == r.eval_command && o.how == kLoopEval) {
+        o.how = std::string(kLoopEvalRevoked);
+      }
+    }
+    for (OpaqueCode& o : m.opaque) {
+      if (o.command == r.eval_command && o.how == kLoopEval) {
+        o.how = std::string(kLoopEvalRevoked);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 Result<ScriptModel> build_model(const ParsedScript& script, ScriptKind kind,
@@ -3224,9 +3702,11 @@ Result<ScriptModel> build_model(const ParsedScript& script, ScriptKind kind,
   std::vector<std::uint32_t> subst_depth_of;
   std::vector<NestedRequest> queue;
   std::set<std::string> assigned;
+  LoopFacts facts;
   {
     collect_assigned_names(script, assigned);
-    Builder b(script, kind, limits, model, subst_depth_of, queue, assigned, kNone, 0, Env{},
+    collect_loop_facts(script, facts);
+    Builder b(script, kind, limits, model, subst_depth_of, queue, assigned, facts, kNone, 0, Env{},
               Context::TopLevel, std::string{});
     b.run();
     if (b.failure().has_value()) {
@@ -3264,7 +3744,9 @@ Result<ScriptModel> build_model(const ParsedScript& script, ScriptKind kind,
     const auto origin = static_cast<std::uint32_t>(model.origins.size());
     model.origins.push_back(Origin{req.how, req.outer_offset, req.depth, req.decoded, req.command});
     collect_assigned_names(*parsed, assigned);
-    Builder nested(*parsed, kind, limits, model, subst_depth_of, queue, assigned, origin, req.depth,
+    collect_loop_facts(*parsed, facts);
+    Builder nested(*parsed, kind, limits, model, subst_depth_of, queue, assigned, facts, origin,
+                   req.depth,
                    std::move(req.env), req.context, std::move(req.function));
     nested.run();
     if (nested.failure().has_value()) {
@@ -3272,6 +3754,7 @@ Result<ScriptModel> build_model(const ParsedScript& script, ScriptKind kind,
                   "script model limit: " + *nested.failure());
     }
   }
+  revoke_loop_resolutions(model, facts, assigned);
   resolve_stdin_content(model, limits);
   return model;
 }

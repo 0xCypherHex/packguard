@@ -146,12 +146,13 @@ Root, and anyone who can write root-owned configuration or caches, is trusted: s
 
 | Version | Security fixes |
 |---|---|
-| 1.0.2 (latest 1.0.x) | yes |
-| 1.0.1 | no: upgrade to 1.0.2, which fixes the APT hook order (see "Fixed vulnerabilities"; `docs/upgrading-to-1.0.2.md`) |
-| 1.0.0 | no: upgrade to 1.0.2, a drop-in replacement with the same interfaces (`docs/upgrading-to-1.0.1.md`, then `docs/upgrading-to-1.0.2.md`) |
-| earlier development snapshots (phases 1 to 5A) | no: upgrade to 1.0.2 |
+| 1.0.3 (latest 1.0.x) | yes |
+| 1.0.2 | no: upgrade to 1.0.3, a drop-in replacement (shell analyzer fixes; see `CHANGELOG.md`) |
+| 1.0.1 | no: upgrade to 1.0.3, which includes the 1.0.2 APT hook order fix (see "Fixed vulnerabilities"; `docs/upgrading-to-1.0.2.md`) |
+| 1.0.0 | no: upgrade to 1.0.3, a drop-in replacement with the same interfaces (`docs/upgrading-to-1.0.1.md`, then `docs/upgrading-to-1.0.2.md`) |
+| earlier development snapshots (phases 1 to 5A) | no: upgrade to 1.0.3 |
 
-Fixes are released as 1.0.x updates that keep the frozen 1.x interfaces (report schema 1.0, rule identifiers, exit and error codes, configuration format 1; see "Compatibility" in `README.md`). Only the latest 1.0.x release receives fixes. 1.0.1 changed detection and scoring without changing an interface; 1.0.2 changed the APT hook's link name and added its order check; `CHANGELOG.md` lists what changed.
+Fixes are released as 1.0.x updates that keep the frozen 1.x interfaces (report schema 1.0, rule identifiers, exit and error codes, configuration format 1; see "Compatibility" in `README.md`). Only the latest 1.0.x release receives fixes. 1.0.1 changed detection and scoring without changing an interface; 1.0.2 changed the APT hook's link name and added its order check; 1.0.3 changed the shell analyzer (globs in tests, `eval` in loops over literal words) without changing an interface; `CHANGELOG.md` lists what changed.
 
 ## Fixed vulnerabilities
 

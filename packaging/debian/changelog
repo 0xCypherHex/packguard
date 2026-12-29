@@ -1,3 +1,31 @@
+packguard (1.0.3-1) unstable; urgency=medium
+
+  * Shell analyzer fixes for real Debian 13 security updates (QA week 4);
+    both made legitimate packages fail closed or block unattended:
+    - P1: a glob inside a plain word of a [ ... ] test, such as
+      [ -f /etc/rc0.d/K[0-9][0-9]unattended-upgrades ], is one word for bash,
+      but the grammar ended the test at its ']' and the script could not be
+      analysed (internal_analyzer_unavailable, exit 2): unattended-upgrades
+      could not be installed through the APT hook. The parse is repaired in
+      the private parse buffer; words with quotes, expansions or escapes
+      still fail closed.
+    - L1: an eval inside a for loop over literal words (the purge step of
+      the kernel image's postrm: eval rm -f /lib/modules/$version/$f) runs
+      one of a few static texts; each is analysed as nested code with every
+      rule instead of the eval being reported as computed text
+      (AST-OBF-002 HIGH). Every kernel security update is a new package,
+      always scanned in full, so this blocked them all in unattended mode.
+      Any doubt about the binding (trap, nameref or attribute, IFS, a
+      function call, read/printf -v/source/eval, an arithmetic command or an
+      assigning expansion before the eval) keeps the old report.
+  * debian/packguard.lintian-overrides: spelling-error-in-binary false
+    positives of GCC 14 (string fragments of 16-byte inline stores).
+  * Exit codes, error codes, rule identifiers, report schema 1.0,
+    configuration formats, policy keys, the APT hook and
+    /etc/packguard/policy.toml are unchanged; no new dependencies.
+
+ -- PackGuard Contributors <packguard@example.org>  Sun, 27 Dec 2026 18:00:00 +0000
+
 packguard (1.0.2-1) unstable; urgency=high
 
   * Security: the APT hook ran after the other DPkg::Pre-Install-Pkgs

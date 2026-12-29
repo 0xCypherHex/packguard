@@ -7,7 +7,7 @@ PackGuard (`packguard`) audits packages for security problems **before they are 
 
 It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. When it is unsure, it fails closed: if an artifact could not be fully analysed, PackGuard never reports it as clean.
 
-## Status: v1.0.2
+## Status: v1.0.3
 
 | Component | State |
 |---|---|
@@ -33,6 +33,7 @@ It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. 
 | v1.0.0 freeze: report schema 1.0, 74 rule identifiers, error and exit codes, policy/allowlist/rule-pack format version 1 | ✅ Phase 5B |
 | v1.0.1 calibration against a 239-package field sweep: analyzer fixes C1–C6, default-pack matchers R1–R3, per-rule score decay S1, 41-test calibration suite, site examples (see [`CHANGELOG.md`](CHANGELOG.md)) | ✅ 1.0.1 |
 | v1.0.2 security fix: the APT hook runs before every other `DPkg::Pre-Install-Pkgs` command (`00packguard`; `dpkg-preconfigure` used to execute debconf `config` scripts before the audit), migration in the maintainer scripts, and a fail-closed order check in `scan-hook --apt` | ✅ 1.0.2 |
+| v1.0.3 shell analyzer fixes from real Debian 13 security updates: a glob in a `[ ... ]` test word no longer fails closed (unattended-upgrades), an `eval` in a loop over literal words is analysed per value (kernel image `postrm`), calibration suite of 46 tests | ✅ 1.0.3 |
 
 Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, every ELF binary, file modes, owners and capabilities, and package metadata, and the result is a full verdict (exit 0/10/20/30). `packguard diff` runs that complete analysis for both package versions and judges what the new version introduces (see "Package diff" below).
 
@@ -46,9 +47,9 @@ The packaging lives in `packaging/`; each package is built from this source tree
 
 | Distribution | Build | Install |
 |---|---|---|
-| Debian 12/13 (and Ubuntu) | `cp -r packaging/debian debian && dpkg-buildpackage -b --no-sign` | `sudo apt install ../packguard_1.0.2-1_amd64.deb` |
-| Arch Linux | `cd packaging/arch && makepkg -s` | `sudo pacman -U packguard-1.0.2-1-x86_64.pkg.tar.zst` |
-| Fedora, openSUSE Tumbleweed | `cp packguard-v1.0.2.tar.gz ~/rpmbuild/SOURCES/ && rpmbuild -ba packaging/rpm/packguard.spec` | `sudo dnf install packguard-1.0.2-1.*.rpm` (or `zypper install`) |
+| Debian 12/13 (and Ubuntu) | `cp -r packaging/debian debian && dpkg-buildpackage -b --no-sign` | `sudo apt install ../packguard_1.0.3-1_amd64.deb` |
+| Arch Linux | `cd packaging/arch && makepkg -s` | `sudo pacman -U packguard-1.0.3-1-x86_64.pkg.tar.zst` |
+| Fedora, openSUSE Tumbleweed | `cp packguard-v1.0.3.tar.gz ~/rpmbuild/SOURCES/ && rpmbuild -ba packaging/rpm/packguard.spec` | `sudo dnf install packguard-1.0.3-1.*.rpm` (or `zypper install`) |
 
 Every package:
 
@@ -153,7 +154,7 @@ All container findings are bound to the SHA-256 of the scanned artifact, so `[[a
 Worker B analyses every entry of `manifest.script_entries`: Debian `preinst`, `postinst`, `prerm`, `postrm` and `config`; Arch `.INSTALL`; the `PKGBUILD` and top-level `*.install` files of a build directory. Scripts are parsed with [tree-sitter-bash](https://github.com/tree-sitter/tree-sitter-bash) under hard limits (4 MiB, 2 000 000 nodes, depth 256, 10 s, NUL bytes rejected). Every traversal is iterative, so adversarial nesting cannot overflow the stack. Detection runs on a normalised script model, not on text:
 
 * **Static deobfuscation.** Quote splitting (`b""a""s""h`, `'c''u''r''l'`), ANSI-C strings (`$'\x63\x75\x72\x6c'`), backslash-escaped names (`\c\u\r\l`), variables and concatenation (`a=cu; b=rl; $a$b`, `+=`, `local`, subshell scoping), `${x:offset:length}`, `${x/a/b}`, `${x#…}`, `${x,,}`, defaults for names the script never assigns (`${Z:-curl}`), brace expansion, and static evaluation of `echo`, `printf`, `base64`/`base32`/`openssl base64` decoding, `xxd -r -p`, `rev` and `tr` inside `$(…)`.
-* **Wrappers and nested code.** `sudo`, `env -S`, `nohup`, `timeout`, `nice`, `busybox`, `xargs`, `exec`, `command`, `setsid`, `chroot` and similar wrappers are unwrapped. Static code given to `eval`, `sh -c`, `su -c`, a here-document or a static or decoded pipeline into a shell is parsed and analysed as nested code (depth 3, 64 scripts, 1 MiB). Nested code that cannot be analysed is itself reported.
+* **Wrappers and nested code.** `sudo`, `env -S`, `nohup`, `timeout`, `nice`, `busybox`, `xargs`, `exec`, `command`, `setsid`, `chroot` and similar wrappers are unwrapped. Static code given to `eval`, `sh -c`, `su -c`, a here-document or a static or decoded pipeline into a shell is parsed and analysed as nested code (depth 3, 64 scripts, 1 MiB). An `eval` inside a `for` loop over literal words is analysed once per value (at most 64 combinations) when nothing in the script can change the loop variable first: no assignment, `read`, `printf -v`, function call, `trap`, nameref or `IFS` change (1.0.3). Nested code that cannot be analysed is itself reported.
 * **Contexts.** PKGBUILD commands are attributed to top level, `prepare()`, `build()`, `check()`, `package()`, `pkgver()` or other functions; `.install` commands to the `pre_/post_install/upgrade/remove` hooks. Writes under `$pkgdir`/`$srcdir` are staging, not host changes; `$DPKG_ROOT` is the host root.
 
 ### Built-in detectors
@@ -223,7 +224,7 @@ Each script (shell or Perl) yields at most 64 findings per rule (a final note co
 
 ### Parser differentials
 
-tree-sitter-bash does not parse every construct the way bash does. PackGuard verifies each tree before trusting it: missing or error nodes, line continuations, here-document delimiters and bodies, brace groups, variable names and command boundaries are checked against the source. A small set of repairs that bash treats identically (a space or `;` inserted where bash ends a command, `""` for a line continuation inside a word) is applied to a private copy and mapped back, so reported locations always refer to the original bytes. Anything the verifier cannot reconcile makes the script unanalysable, which trips the coverage gate (exit 2).
+tree-sitter-bash does not parse every construct the way bash does. PackGuard verifies each tree before trusting it: missing or error nodes, line continuations, here-document delimiters and bodies, brace groups, variable names and command boundaries are checked against the source. A small set of repairs that bash treats identically (a space or `;` inserted where bash ends a command, `""` for a line continuation inside a word, `_` for the `[` and `]` of a glob in a plain word of a `[ ... ]` test since 1.0.3) is applied to a private copy and mapped back, so reported locations always refer to the original bytes. Anything the verifier cannot reconcile makes the script unanalysable, which trips the coverage gate (exit 2).
 
 ## ELF analysis
 
@@ -484,7 +485,7 @@ PackGuard 1.0.0 freezes the interfaces that allowlists, dashboards, scripts and 
 * **Exit codes** (`0`, `1`, `2`, `10`, `20`, `30`, and the `scan-hook` decision codes) and the **error codes** of JSON error reports keep their meaning.
 * **Configuration formats**: policy, allowlist and rule-pack `schema_version = 1` files valid for 1.0.0 stay valid with the same meaning.
 
-1.0.1 and 1.0.2 keep all of these. 1.0.1 changed what some rules report and how repeated findings of one rule are scored; 1.0.2 changed the name and the order check of the APT hook (see [`CHANGELOG.md`](CHANGELOG.md)). Supported versions: 1.0.2 receives security fixes; 1.0.0 and 1.0.1 users should upgrade (see `SECURITY.md`).
+1.0.1, 1.0.2 and 1.0.3 keep all of these. 1.0.1 changed what some rules report and how repeated findings of one rule are scored; 1.0.2 changed the name and the order check of the APT hook; 1.0.3 changed how the shell analyzer parses globs in tests and models `eval` in loops over literal words (see [`CHANGELOG.md`](CHANGELOG.md)). Supported versions: 1.0.3 receives security fixes; 1.0.0 to 1.0.2 users should upgrade (see `SECURITY.md`).
 
 `tests/data/frozen/` holds the registries (schema digest, identifiers, error codes) that the unit tests compare with the build, so a change can only happen as a deliberate, reviewed edit.
 
@@ -535,8 +536,9 @@ tests/install                    Release checks: DESTDIR layout, manual pages, d
 tests/data/frozen                v1.0 registries: schema digest, rule identifiers, error codes
 tests/integration                Real sandboxed workers, backend over the corpus, pipeline
 tests/corpus                     Reproducible synthetic adversarial corpus (libarchive writer)
-tests/data/calibration           1.0.1 calibration suite: fixtures.toml (34 fixtures) and the
-                                 expected.tsv oracle (41 CTests calibration.<fixture>.<config>)
+tests/data/calibration           Calibration suite (1.0.1, extended in 1.0.3): fixtures.toml (39
+                                 fixtures) and the expected.tsv oracle (46 CTests
+                                 calibration.<fixture>.<config>)
 tests/calibration, tests/tools   Calibration payload ELF, fixture generator and row checker
 tests/tools/script_probe.cpp     Unsandboxed developer tools for false-positive sweeps (not installed)
 tests/tools/elf_probe.cpp

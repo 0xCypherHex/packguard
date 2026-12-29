@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 PackGuard Contributors
+#
+# 1.0.3: false positives of spelling-error-in-binary with GCC 14 (Debian 13).
+# GCC 14 stores some string constants as inline 16-byte immediates, so
+# strings(1) sees fragments such as "invalid user nam" (exactly 16 bytes)
+# followed by "e..." in another instruction. None of these words is in the
+# source; the full messages are spelled correctly (QA week 3, lintian 2.122).
+packguard: spelling-error-in-binary compleeted * [usr/bin/packguard]
+packguard: spelling-error-in-binary ment * [usr/bin/packguard]
+packguard: spelling-error-in-binary mor * [usr/bin/packguard]
+packguard: spelling-error-in-binary nam * [usr/bin/packguard]

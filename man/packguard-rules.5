@@ -3,7 +3,7 @@
 .\"
 .\" packguard-rules(5). Paths are written for the distribution layout
 .\" (prefix /usr); the build rewrites them for other install prefixes.
-.TH PACKGUARD-RULES 5 2026-12-15 "PackGuard 1.0.2" "File Formats"
+.TH PACKGUARD-RULES 5 2026-12-27 "PackGuard 1.0.3" "File Formats"
 .SH NAME
 packguard\-rules \- PackGuard rule packs, rule identifiers and report formats
 .SH SYNOPSIS
@@ -320,6 +320,9 @@ Decode\-to\-exec: decoded data executed by a shell or eval.
 .TP
 .B AST\-OBF\-002
 Dynamic evaluation of computed code.
+An eval inside a for loop over literal words is analysed once per value
+instead, as nested code, when nothing in the script can change the loop
+variable before the eval (1.0.3).
 .TP
 .B AST\-OBF\-003
 Inline interpreter code (python \-c, perl \-e, awk with system(), ...).

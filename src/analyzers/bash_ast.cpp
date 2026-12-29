@@ -134,6 +134,13 @@ bool is_operator_char(char c) noexcept {
   return std::string_view("|&;<>()").find(c) != std::string_view::npos;
 }
 
+// Characters of an unquoted word that need no further interpretation by bash
+// besides pathname expansion: no quotes, '$', '`', '\\' or brace expansion.
+bool is_plain_word_char(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+         std::string_view("._/+-,:=@%~^!*?#[]").find(c) != std::string_view::npos;
+}
+
 // How bash treats two tokens that the grammar split at a backslash-newline.
 enum class Join : std::uint8_t { Separate, Concatenate, Ambiguous };
 
@@ -201,6 +208,7 @@ enum class RepairKind : std::uint8_t {
   InsertSemicolon,   // ';' where a newline ends a simple command for bash
   JoinContinuation,  // backslash-newline -> ""
   NeutralizeBrace,   // '{' that is word material for bash -> '_'
+  NeutralizeBracket,  // '[' or ']' inside a word of a `[ ... ]` test -> '_' (1.0.3)
 };
 
 struct Insertion {
@@ -511,6 +519,9 @@ class Verifier {
       case NodeKind::CompoundStatement:
         check_brace_group(node);
         break;
+      case NodeKind::TestCommand:
+        check_test_brackets(node);
+        break;
       default:
         break;
     }
@@ -676,6 +687,67 @@ class Verifier {
     const std::string_view src = s_.source();
     if (open + 1 < src.size() && !is_space(src[open + 1])) {
       add_repair(RepairKind::NeutralizeBrace, open);
+    }
+  }
+
+  // `[` is an ordinary command for bash: its words end only at blanks and
+  // operators, and its last word must be exactly "]". A bracket expression
+  // inside an unquoted word ("/etc/rc0.d/K[0-9][0-9]name", "/dev/sd[a-z]") is
+  // word material (a glob), but the grammar closes the test at the first ']'
+  // it meets, so the rest of the word, and the real ']', become a separate
+  // command or an ERROR (unattended-upgrades' postinst; 1.0.3). When the
+  // closing ']' of a `[ ... ]` test is glued to other word characters, every
+  // '[' and ']' of that word is replaced with '_' in the parse buffer: same
+  // length, still one word, the same boundaries for bash. Only plain words
+  // qualify (no quotes, expansions, escapes or braces) and the word must hold
+  // a bracket expression ('[' before ']'); anything else is left to the other
+  // checks, which fail closed.
+  void check_test_brackets(TSNode node) {
+    const auto kids = children(node);
+    if (kids.size() < 2) {
+      return;
+    }
+    const TSNode open = kids.front().node;
+    const TSNode close = kids.back().node;
+    if (ts_node_is_named(open) || ts_node_is_named(close) || ParsedScript::token(open) != "[" ||
+        ParsedScript::token(close) != "]" || ts_node_is_missing(close)) {
+      return;
+    }
+    const std::string_view src = s_.source();
+    const std::uint32_t at = s_.start(close);
+    if (at >= src.size() || src[at] != ']') {
+      return;
+    }
+    const auto ends_word = [](char c) { return is_space(c) || is_operator_char(c); };
+    const bool glued_left = at > 0 && !ends_word(src[at - 1]);
+    const bool glued_right = at + 1 < src.size() && !ends_word(src[at + 1]);
+    if (!glued_left && !glued_right) {
+      return;
+    }
+    std::size_t begin = at;
+    while (begin > 0 && is_plain_word_char(src[begin - 1])) {
+      --begin;
+    }
+    std::size_t stop = at + 1;
+    while (stop < src.size() && is_plain_word_char(src[stop])) {
+      ++stop;
+    }
+    // The word must end at a blank or an operator on both sides (a quote,
+    // '$', '`' or '\\' next to it means it is not a plain word), and it must
+    // not be the test's own opening '['.
+    if ((begin > 0 && !ends_word(src[begin - 1])) || (stop < src.size() && !ends_word(src[stop])) ||
+        begin <= s_.start(open)) {
+      return;
+    }
+    const std::string_view word = src.substr(begin, stop - begin);
+    const std::size_t lb = word.find('[');
+    if (lb == std::string_view::npos || word.find(']', lb + 1) == std::string_view::npos) {
+      return;
+    }
+    for (std::size_t i = begin; i < stop; ++i) {
+      if (src[i] == '[' || src[i] == ']') {
+        add_repair(RepairKind::NeutralizeBracket, static_cast<std::uint32_t>(i));
+      }
     }
   }
 
@@ -990,7 +1062,8 @@ Result<ParsedScript, ParseProblem> BashParser::parse(std::string_view source,
           progressed = true;
           ++repairs;
         }
-      } else if (r.kind == RepairKind::NeutralizeBrace) {
+      } else if (r.kind == RepairKind::NeutralizeBrace ||
+                 r.kind == RepairKind::NeutralizeBracket) {
         if (replacements.emplace(r.offset, '_').second) {
           progressed = true;
           ++repairs;

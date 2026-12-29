@@ -20,6 +20,9 @@
 #             verdict:interactive=V (the verdict without the prompt -> block
 #             escalation), error=CODE (error.code of a failed run)
 #   origin    the official package or threat the fixture models
+# Rows added in 1.0.3 (fp-loop-eval-kernel, fp-glob-test, tp-loop-eval-*,
+# gate-glob-test-quoted): v100 is what 1.0.0 to 1.0.2 return (measured with
+# 1.0.2), v101 what 1.0.3 requires; checks101 holds from 1.0.3 on.
 fixture	config	v100	v101	checks100	checks101	origin
 fp-blob-heredoc	default	10	10	-	AST-OBF-004=1;verdict:interactive=warn	apache2 preinst (fixup_conffiles base64)
 fp-own-initd-rename	default	20	0	-	AST-PERSIST-012=0	procps postrm restoreoldconffile
@@ -62,3 +65,8 @@ tp-statoverride-suid	default	0	20	-	AST-SEC-013=1	setuid root granted by dpkg-st
 tp-statoverride-suid	site	0	20	SITE-SUID-001=0;SITE-SUID-002=0	AST-SEC-013=1	same, with the site rule packs (SITE-SUID-001 removed in 1.0.1: R1 covers it)
 tp-statoverride-suid-varlib	default	0	20	-	AST-SEC-013=1	hidden setuid helper under /var/lib via dpkg-statoverride (1.0.0 gap; R1)
 tp-statoverride-suid-varlib	site	30	30	SITE-SUID-002=1;SITE-SUID-001=0	AST-SEC-013=1	same, with the site rule packs (SITE-SUID-002: CRITICAL outside the standard directories)
+fp-loop-eval-kernel	default	20	0	-	AST-OBF-002=0	Debian kernel image postrm: eval rm per literal loop value (1.0.3)
+fp-glob-test	default	2	0	-	-	unattended-upgrades postinst: glob in a [ ... ] word (1.0.3; was not analysable)
+tp-loop-eval-download	default	20	30	-	AST-NET-001=1;AST-OBF-002=0	download piped to sh as a loop value run by eval (1.0.3: analysed, not just computed text)
+tp-loop-eval-trap	default	20	20	AST-OBF-002=1	-	DEBUG trap rewrites the loop variable: stays computed text
+gate-glob-test-quoted	default	2	2	error=internal_analyzer_unavailable	-	glob in a test word with a quote: still fails closed

@@ -1135,9 +1135,13 @@ class Checker {
 
   // The model parsed this eval's text as a code template (PKGBUILD
   // split-package functions); its body was analysed as nested code.
+  // The eval's text was analysed as nested code although its arguments are
+  // not static: a PKGBUILD split-package template, or (1.0.3) an eval inside
+  // a loop over literal words whose every value was parsed (kLoopEval). A
+  // value that could not be parsed is reported as opaque code.
   bool analysed_as_template(std::uint32_t command) const {
     return std::any_of(m_.origins.begin(), m_.origins.end(), [&](const shell::Origin& o) {
-      return o.command == command && o.how == shell::kTemplateEval;
+      return o.command == command && (o.how == shell::kTemplateEval || o.how == shell::kLoopEval);
     });
   }
 

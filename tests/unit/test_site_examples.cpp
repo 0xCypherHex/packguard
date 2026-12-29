@@ -141,6 +141,15 @@ TEST_CASE("The release notes describe this version", "[release][docs]") {
     CHECK(at != std::string::npos);
     CHECK(at < v101);
   }
+  // 1.0.3: the shell analyzer fixes from QA week 4 and the lintian overrides.
+  const std::size_t v102 = changelog.find("\n## 1.0.2 ");
+  REQUIRE(v102 != std::string::npos);
+  for (const char* item : {"P1", "L1", "D1"}) {
+    INFO(item);
+    const std::size_t at = changelog.find(std::string("**") + item + "**");
+    CHECK(at != std::string::npos);
+    CHECK(at < v102);
+  }
   for (const char* guide :
        {"allowlist.md", "site-rule-packs.md", "upgrading-to-1.0.1.md", "upgrading-to-1.0.2.md"}) {
     INFO(guide);
