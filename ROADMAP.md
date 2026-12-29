@@ -26,6 +26,7 @@ Every 1.0.x user should run 1.0.3.
 | 1. Real security updates go through `unattended-upgrades` with no block and no exit 2 | **Met** on Debian 13.8: 32 packages, a new kernel included. passwd and uidmap were not part of that run |
 | 2. A replay of past Debian security updates, each compared with its previous version, blocks no official package without a documented reason | Pending |
 | 3. No hostile control loses detection; calibration and the compiler matrix pass | Met for 1.0.3; repeated for every release |
+| 4. A package whose only hostile content is in a file that the system runs after the installation is not allowed (see "Known gap") | Pending: 1.0.4 |
 
 ## Tested so far on Debian 13.8
 
@@ -37,13 +38,15 @@ Every 1.0.x user should run 1.0.3.
 
 ## Before the 1.0.x launch
 
-1. Performance: time and memory per package, and the time the hook adds to a transaction.
-2. False positives on 1 000 to 2 000 packages, and the security-update replay (criterion 2).
-3. Guide for servers with unattended upgrades (settings below).
-4. Debian 12: build, tests and a sample of packages.
-5. Arch Linux: native build, real pacman transactions and false positives. So far the Arch
+1. **1.0.4: read the files that the system runs after the installation** (criterion 4). It comes
+   first because it changes what PackGuard reads, and so the results of the next two points.
+2. Performance: time and memory per package, and the time the hook adds to a transaction.
+3. False positives on 1 000 to 2 000 packages, and the security-update replay (criterion 2).
+4. Guide for servers with unattended upgrades (settings below).
+5. Debian 12: build, tests and a sample of packages.
+6. Arch Linux: native build, real pacman transactions and false positives. So far the Arch
    package has only been built and exercised on Ubuntu.
-6. Distributor identity: replace the placeholder maintainer address.
+7. Distributor identity: replace the placeholder maintainer address.
 
 ### Settings for unattended servers
 
@@ -109,7 +112,7 @@ dpkg-deb -c package.deb | grep -E 'systemd|init\.d|udev|dbus-1|/etc/'
 dpkg-deb --fsys-tarfile package.deb | tar -xO ./usr/lib/systemd/system/NAME.service
 ```
 
-**The fix,** planned for 1.1:
+**The fix** is planned for 1.0.4, before the 1.0.x launch:
 
 1. Read the commands in these files (`Exec*=`, `RUN+=`, `Exec=` and whole scripts) and judge them
    with the rules that install scripts already get.
