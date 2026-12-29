@@ -1,4 +1,6 @@
-/build/
+/build*/
+/debian/
+/obj-*/
 /cmake-build-*/
 *.o
 *.a
