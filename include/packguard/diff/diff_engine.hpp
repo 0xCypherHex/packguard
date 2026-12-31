@@ -17,8 +17,9 @@
 // package file itself use "<package>", because the file name carries the
 // version) and the evidence is normalised by removing what changes between
 // builds without changing the finding: source lines and columns (script
-// findings), "N more occurrences omitted" notes, the package file name and
-// byte counts of uninspected files (filesystem findings). ELF findings are
+// and filesystem findings), "N more occurrences omitted" notes, the package
+// file name, byte counts of uninspected files and the "[run by ...]" origin
+// of a script the system runs (filesystem findings). ELF findings are
 // keyed by (rule_id, member path) alone: the ELF analyzer reports at most
 // one finding per rule and object, and its evidence (offsets, sizes, the
 // member's privilege) changes with every build or with the privilege that
@@ -50,11 +51,15 @@
 //   DIFF-PERSIST-001  medium          a new linker, sudo, PAM configuration,
 //                                     SSH, polkit, package-manager hook,
 //                                     repository, shell-startup, login, udev,
-//                                     kernel-module, sysctl, binfmt or
-//                                     systemd-generator location;
+//                                     kernel-module, sysctl, binfmt, systemd-
+//                                     generator, boot-loader, kernel,
+//                                     initramfs, sleep or shutdown location;
 //                     low             a new service, timer, cron, init,
 //                                     tmpfiles, logrotate, D-Bus, autostart,
-//                                     network-hook location or PAM module
+//                                     power- or network-hook location or PAM
+//                                     module; or (1.0.4) another content or
+//                                     link target of an existing file that the
+//                                     system runs (autorun::classify)
 //   DIFF-SCRIPT-001   low             an install-time script appeared, or its
 //                                     interpreter changed (shell <-> perl)
 //   DIFF-META-001     medium          package name or architecture changed

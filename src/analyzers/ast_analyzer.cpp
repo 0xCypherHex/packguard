@@ -1841,11 +1841,17 @@ class Checker {
     return !l.variable.empty() && !failure_.has_value() && matches(l.variable + "=" + l.text);
   }
 
+  bool selected(std::string_view rule) const {
+    return !options_.only_rules.has_value() ||
+           std::find(options_.only_rules->begin(), options_.only_rules->end(), rule) !=
+               options_.only_rules->end();
+  }
+
   void check_declarative() {
     const auto scope = static_cast<std::uint8_t>(shell::scope_of(in_.kind));
     for (const CompiledRulePack::Rule& r : rules_.rules()) {
       const rules::ScriptRule& rule = r.rule;
-      if ((rule.scopes & scope) == 0) {
+      if ((rule.scopes & scope) == 0 || !selected(rule.id)) {
         continue;
       }
       const auto context_ok = [&](rules::ScriptContext ctx) {
@@ -1962,6 +1968,16 @@ Result<CompiledRulePack> CompiledRulePack::compile(const rules::RulePack& pack) 
 
 // --- Entry points ------------------------------------------------------------------------
 
+std::optional<std::string> inline_interpreter_code(const Command& command) {
+  if (const Word* w = interpreter_code(command); w != nullptr) {
+    return w->text;
+  }
+  if (interpreter_reads_stdin(command)) {
+    return command.stdin_text;
+  }
+  return std::nullopt;
+}
+
 std::optional<shell::ScriptKind> script_kind_of(const ingestion::ManifestEntry& e) {
   if (e.type != ingestion::EntryType::Regular || !e.has_blob || !e.sha256.has_value()) {
     return std::nullopt;
@@ -2009,12 +2025,15 @@ ScriptResult analyze_script_text(const ScriptInput& input, const CompiledRulePac
   auto parsed = parser->parse(input.source, options.parse_limits);
   if (!parsed) {
     result.detail = clip_detail(describe_problem(parsed.error(), index));
+    result.limit_exceeded = parsed.error().kind != bash::ParseFailure::SyntaxError &&
+                            parsed.error().kind != bash::ParseFailure::Inconsistent;
     result.findings = out.take();
     return result;
   }
   auto model = shell::build_model(*parsed, input.kind, *parser, options.model_limits);
   if (!model) {
     result.detail = clip_detail(model.error().message);
+    result.limit_exceeded = true;
     result.findings = out.take();
     return result;
   }
@@ -2023,9 +2042,13 @@ ScriptResult analyze_script_text(const ScriptInput& input, const CompiledRulePac
   result.findings = out.take();
   if (checker.failure().has_value()) {
     result.detail = clip_detail(*checker.failure());
+    result.limit_exceeded = true;
     return result;
   }
   result.status = CoverageStatus::Analyzed;
+  if (options.keep_model) {
+    result.model = std::move(*model);
+  }
   return result;
 }
 

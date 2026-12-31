@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include <packguard/analyzers/autorun.hpp>
 #include <packguard/analyzers/elf_analyzer.hpp>
 #include <packguard/analyzers/finding_budget.hpp>
 #include <packguard/diff/diff_engine.hpp>
@@ -60,6 +61,16 @@ constexpr std::string_view kPersistRationale =
 constexpr std::string_view kPersistRemediation =
     "Inspect the new file and confirm with the release notes that the package is meant to "
     "start shipping it. Pin the finding to the new member's digest once reviewed.";
+
+constexpr std::string_view kChangedRationale =
+    "The new version changes a file that the system runs by itself: a service, a timer, a udev "
+    "or cron job, a boot, kernel, network or login hook. The file and the scripts it calls were "
+    "read, and anything dangerous in them is reported on its own; this notice only says that "
+    "what runs unattended after the upgrade is not what ran before it. About one update in "
+    "sixteen contains such a change.";
+constexpr std::string_view kChangedRemediation =
+    "Nothing to do for an update from your distribution. For any other source, compare the file "
+    "in both packages (dpkg-deb --extract or bsdtar -x into two directories, then diff).";
 
 constexpr std::string_view kScriptRationale =
     "The new version adds an install-time script, or runs an existing one with a different "
@@ -235,7 +246,8 @@ struct PersistenceRule {
 constexpr Severity kMed = Severity::Medium;
 constexpr Severity kLow = Severity::Low;
 
-// Ordered: the first matching rule wins (more specific paths first).
+// Ordered: the first matching rule wins (more specific paths first). Every
+// other file the system runs by itself is found by autorun::classify().
 constexpr std::array<PersistenceRule, 75> kPersistenceRules{{
     // Code injected into every dynamically linked program.
     {Match::Exact, "etc/ld.so.preload", "dynamic linker preload", kMed},
@@ -322,6 +334,12 @@ constexpr std::array<PersistenceRule, 75> kPersistenceRules{{
     {Match::Under, "etc/xdg/autostart", "desktop autostart", kLow},
     {Match::Under, "etc/NetworkManager/dispatcher.d", "network event hook", kLow},
 }};
+
+// Mechanisms every daemon and desktop program uses; the others change how the
+// system boots, installs software, handles devices or starts a session.
+constexpr std::array<std::string_view, 8> kOrdinaryMechanisms = {
+    "systemd unit", "D-Bus service", "desktop autostart",  "cron job",
+    "init script",  "logrotate script", "power event hook", "network event hook"};
 
 bool matches_rule(std::string_view path, const PersistenceRule& r) {
   if (r.match == Match::Exact) {
@@ -674,8 +692,42 @@ class Comparer {
           c.type == EntryType::Regular && c.sha256.has_value() ? *c.sha256
                                                                : c_.manifest.artifact_sha256,
           kPersistRationale, kPersistRemediation));
+    } else if (runs_something_else(path, *b, c)) {
+      std::string evidence = p.mechanism + ": " + p.path + " changed";
+      if (b->type != c.type) {
+        evidence += " from " + std::string(ingestion::to_string(b->type)) + " to " +
+                    std::string(ingestion::to_string(c.type));
+      } else if (c.type == EntryType::Regular) {
+        evidence += " its content";
+      }
+      if (!c.link_target.empty()) {
+        evidence += ", -> " + c.link_target.substr(0, 512);
+      }
+      if (!b->link_target.empty()) {
+        evidence += ", was -> " + b->link_target.substr(0, 512);
+      } else if (b->sha256.has_value()) {
+        evidence += "; baseline sha256 " + b->sha256->to_hex();
+      }
+      budget_.add(diff_finding(kRuleDiffPersistence, Severity::Low, Confidence::High, p.path,
+                               std::move(evidence),
+                               c.type == EntryType::Regular && c.sha256.has_value()
+                                   ? *c.sha256
+                                   : c_.manifest.artifact_sha256,
+                               kChangedRationale, kChangedRemediation));
     }
     out_.surface.persistence.add(std::move(p));
+  }
+
+  // True when a file the system runs by itself has other content or leads
+  // elsewhere. Programs change with every rebuild and are compared as ELF
+  // objects; a script that became a program is a change like any other.
+  static bool runs_something_else(std::string_view path, const ManifestEntry& b,
+                                  const ManifestEntry& c) {
+    if (!analyzers::autorun::classify(path).has_value() ||
+        (b.content == ingestion::ContentKind::Elf && c.content == ingestion::ContentKind::Elf)) {
+      return false;
+    }
+    return b.type != c.type || b.sha256 != c.sha256 || b.link_target != c.link_target;
   }
 
   // --- install-time scripts ---
@@ -941,7 +993,13 @@ FindingKey finding_key(const Finding& finding, std::string_view artifact_name) {
       evidence.clear();
       break;
     case Category::Filesystem:
-      evidence = mask_byte_counts(evidence);
+      // Which file leads to a script says nothing about what the script does.
+      if (const std::size_t at = evidence.rfind(analyzers::autorun::kOriginMark);
+          at != std::string::npos && evidence.ends_with(']')) {
+        evidence.resize(at);
+      }
+      evidence = mask_byte_counts(
+          mask_number_after(mask_number_after(evidence, "line"), "column"));
       break;
     case Category::Container:
     case Category::SupplyChain:
@@ -988,6 +1046,11 @@ std::optional<PersistenceMechanism> persistence_mechanism(std::string_view path)
     if (slash != std::string_view::npos && slash + 1 < path.size()) {
       return PersistenceMechanism{"cron job", Severity::Low};
     }
+  }
+  if (const auto found = analyzers::autorun::classify(path); found.has_value()) {
+    const bool ordinary = std::find(kOrdinaryMechanisms.begin(), kOrdinaryMechanisms.end(),
+                                    found->label) != kOrdinaryMechanisms.end();
+    return PersistenceMechanism{found->label, ordinary ? Severity::Low : Severity::Medium};
   }
   return std::nullopt;
 }

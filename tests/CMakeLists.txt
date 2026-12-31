@@ -62,6 +62,7 @@ add_executable(
   # Phase 4A: ELF, filesystem, capability and supply-chain analyzers
   unit/test_elf_analyzer.cpp
   unit/test_fs_analyzer.cpp
+  unit/test_autorun.cpp
   unit/test_phase4_plumbing.cpp
   # Phase 4B: Perl maintainer script analyzer
   unit/test_perl_analyzer.cpp
@@ -453,7 +454,7 @@ packguard_corpus_test(fs_world_writable 20 world-writable.deb STDOUT_REGEX "FS-P
 packguard_corpus_test(fs_owner 20 owner.deb STDOUT_REGEX "FS-PERM-003")
 packguard_corpus_test(fs_preload 30 preload.deb STDOUT_REGEX "FS-PATH-001")
 packguard_corpus_test(fs_sudoers 30 sudoers.deb STDOUT_REGEX "sudo rules")
-packguard_corpus_test(fs_cron_backdoor 30 cron-backdoor.deb STDOUT_REGEX "downloads or pipes code")
+packguard_corpus_test(fs_cron_backdoor 30 cron-backdoor.deb STDOUT_REGEX "executes what it downloads")
 packguard_corpus_test(fs_cron_own 0 cron-own.deb STDOUT_REGEX "VERDICT: ALLOW")
 packguard_corpus_test(fs_ssh_key 30 ssh-key.deb STDOUT_REGEX "root's SSH")
 packguard_corpus_test(fs_capability 30 capability.pkg.tar.zst
@@ -930,11 +931,12 @@ packguard_cli_test(help_data_dir 0 STDOUT_REGEX "data +${PACKGUARD_INSTALL_FULL_
 
 
 # --- 1.0.1: calibration regression suite -------------------------------------------------
-# tests/data/calibration/fixtures.toml declares 44 minimal .deb packages: the
-# false positives of the QA week-2 sweep and, from 1.0.3, of real Debian 13
-# security updates (fp-*), the hostile controls that every calibration must
-# keep detecting (tp-*) and four fail-closed controls (gate-*).
-# expected.tsv holds the required outcome of each of its 51 rows;
+# tests/data/calibration/fixtures.toml declares 73 minimal .deb packages: the
+# false positives of the QA week-2 sweep, of real Debian 13 security updates
+# (from 1.0.3) and of the files the system runs after the installation (from
+# 1.0.4) (fp-*), the hostile controls that every calibration must keep
+# detecting (tp-*) and four fail-closed controls (gate-*).
+# expected.tsv holds the required outcome of each of its 81 rows;
 # CTest runs one test per row, calibration.<fixture>.<config>. The fixtures
 # are built at test time with libarchive, without dpkg-deb, openssl or Python
 # (none is available in Arch checkdepends or RPM %check), and the setuid

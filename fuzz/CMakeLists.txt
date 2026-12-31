@@ -60,6 +60,15 @@ target_compile_definitions(fuzz_diff_engine PRIVATE PACKGUARD_SOURCE_DIR="${PROJ
 target_link_libraries(fuzz_diff_engine PRIVATE packguard_lib packguard_build_options)
 target_link_options(fuzz_diff_engine PRIVATE -fsanitize=fuzzer)
 
+# 1.0.4: the files the system runs after the installation (readers of every
+# configuration format, the shell text they yield, the scan of a small
+# package). The first byte selects the location, the second one flags; the
+# files of the package follow, separated by 0x1e. Seed it with units, udev
+# rules, cron and logrotate jobs, each prefixed by those two bytes.
+add_executable(fuzz_autorun fuzz_autorun.cpp)
+target_link_libraries(fuzz_autorun PRIVATE packguard_lib packguard_build_options)
+target_link_options(fuzz_autorun PRIVATE -fsanitize=fuzzer)
+
 # 1.0.4: compares the script model with the commands of generated Bash
 # scripts. The input is the sequence of choices of the generator, so no seeds
 # are needed (-max_len=400 is a good start).

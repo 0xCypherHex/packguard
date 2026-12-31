@@ -24,7 +24,12 @@
 //                                 /etc/sudoers*, /etc/apt/apt.conf.d/
 //                                 (command hooks), /etc/pacman.d/hooks/,
 //                                 /etc/cron*, /var/spool/cron, /etc/pam.d/,
-//                                 /root/.ssh/, /home/
+//                                 /root/.ssh/, /home/; since 1.0.4 also what
+//                                 the files the system runs by itself do
+//                                 (units, udev and modprobe rules, cron and
+//                                 logrotate jobs, boot, kernel, network and
+//                                 login hooks, and the package's scripts they
+//                                 call): see autorun.hpp
 //   FS-CAP-001   high / critical  security.capability xattrs (decoded by
 //                                 Worker A); critical for root-equivalent
 //                                 capabilities (CAP_SYS_ADMIN, CAP_SETUID,
@@ -71,9 +76,11 @@
 #include <string_view>
 #include <vector>
 
+#include <packguard/analyzers/ast_analyzer.hpp>
 #include <packguard/analyzers/bash_ast.hpp>
 #include <packguard/analyzers/container_analyzer.hpp>
 #include <packguard/analyzers/elf_analyzer.hpp>
+#include <packguard/analyzers/perl_lexer.hpp>
 #include <packguard/analyzers/shell_model.hpp>
 #include <packguard/core/finding.hpp>
 #include <packguard/core/result.hpp>
@@ -119,8 +126,12 @@ struct FsAnalysisOptions {
   // Per-entry ELF facts from analyze_elfs(); weakly hardened setuid/setgid
   // ELF files raise FS-PERM-001 to critical. May be null.
   const std::map<std::uint32_t, ElfSummary>* elf_summaries{nullptr};
+  // 1.0.4: the compiled rule pack, for the declarative rules that also apply
+  // to files the system runs after the installation. Null: built-ins only.
+  const CompiledRulePack* rules{nullptr};
   bash::ParseLimits parse_limits;
   shell::ModelLimits model_limits;
+  perl::Limits perl_limits;
 };
 
 struct FsAnalysis {

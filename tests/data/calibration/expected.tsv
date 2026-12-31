@@ -22,9 +22,9 @@
 #   origin    the official package or threat the fixture models
 # Rows added in 1.0.3 (fp-loop-eval-kernel, fp-glob-test, tp-loop-eval-*):
 # v100 is what 1.0.0 to 1.0.2 return (measured with 1.0.2), v101 what 1.0.3
-# requires; checks101 holds from 1.0.3 on. Rows added in 1.0.4 (*-syntax-*,
-# fp-glob-test-quoted): v100 is what 1.0.3 returns (measured), v101 what 1.0.4
-# requires.
+# requires; checks101 holds from 1.0.3 on. Rows added in 1.0.4 (*-autorun-*,
+# *-syntax-*, fp-glob-test-quoted): v100 is what 1.0.3 returns (measured),
+# v101 what 1.0.4 requires.
 fixture	config	v100	v101	checks100	checks101	origin
 fp-blob-heredoc	default	10	10	-	AST-OBF-004=1;verdict:interactive=warn	apache2 preinst (fixup_conffiles base64)
 fp-own-initd-rename	default	20	0	-	AST-PERSIST-012=0	procps postrm restoreoldconffile
@@ -72,6 +72,35 @@ fp-glob-test	default	2	0	-	-	unattended-upgrades postinst: glob in a [ ... ] wor
 tp-loop-eval-download	default	20	30	-	AST-NET-001=1;AST-OBF-002=0	download piped to sh as a loop value run by eval (1.0.3: analysed, not just computed text)
 tp-loop-eval-trap	default	20	20	AST-OBF-002=1	-	DEBUG trap rewrites the loop variable: stays computed text
 fp-glob-test-quoted	default	2	0	-	-	glob in a test word with a quote (1.0.4; was not analysable)
+tp-autorun-service	default	0	30	-	FS-PATH-001=1	systemd service whose ExecStart= hands a download to a shell
+tp-autorun-service-script	default	0	30	-	FS-PATH-001=1	the service runs a script of the package, and the script downloads
+tp-autorun-two-levels	default	0	30	-	FS-PATH-001=1	service -> script -> sourced file: calls are followed at any depth
+tp-autorun-dropin	default	0	30	-	FS-PATH-001=1	drop-in for the service of another package
+tp-autorun-split-steps	default	0	30	-	FS-PATH-001=1	ExecStartPre= stores the download, ExecStart= runs it
+tp-autorun-user-unit	default	0	30	-	FS-PATH-001=1	systemd user service
+tp-autorun-generator	default	0	30	-	FS-PATH-001=1	systemd generator, runs as root at every boot
+tp-autorun-sleep	default	0	30	-	FS-PATH-001=1	system-sleep hook
+tp-autorun-dbus	default	0	30	-	FS-PATH-001=1	D-Bus activated service
+tp-autorun-autostart	default	0	30	-	FS-PATH-001=1	desktop autostart entry
+tp-autorun-initd	default	0	30	-	FS-PATH-001=1	init.d script
+tp-autorun-udev	default	0	30	-	FS-PATH-001=1	udev rule with RUN+=
+tp-autorun-modprobe	default	0	30	-	FS-PATH-001=1	modprobe.d install command
+tp-autorun-logrotate	default	0	30	-	FS-PATH-001=1	logrotate postrotate block
+tp-autorun-cron-script	default	0	30	-	FS-PATH-001=1	cron job that runs a script of the package
+tp-autorun-profile	default	0	30	-	FS-PATH-001=1	profile.d script, runs in every login shell
+tp-autorun-motd	default	0	30	-	FS-PATH-001=1	update-motd.d script, runs as root at every login
+tp-autorun-networkmanager	default	0	30	-	FS-PATH-001=1	NetworkManager dispatcher script
+tp-autorun-kernel-hook	default	0	30	-	FS-PATH-001=1	kernel postinst.d hook, runs as root with every new kernel
+tp-autorun-initramfs-hook	default	0	30	-	FS-PATH-001=1	initramfs-tools hook, runs as root in every update-initramfs
+tp-autorun-perl	default	0	30	-	FS-PATH-001=1	service script in Perl that runs a download
+tp-autorun-sudoers	default	0	20	-	FS-PATH-001=1	service script that adds a sudo rule: grave in an install script, HIGH here
+tp-autorun-user-startup	default	0	10	-	FS-PATH-001=1	profile.d script that edits the user's own startup file
+tp-autorun-unreadable-download	default	0	10	-	FS-PATH-001=1	shell script the analyzer cannot read, with signs of a download
+fp-autorun-python	default	0	0	-	FS-PATH-001=1;verdict:interactive=allow	service in Python: one INFO note, still clean
+fp-autorun-daemon	default	0	0	FS-PATH-001=0	-	ordinary daemon: nothing to report
+fp-autorun-own-script	default	0	0	FS-PATH-001=0	-	service with clean scripts of its own
+fp-autorun-download-only	default	0	0	FS-PATH-001=0	-	download, verify, store: nothing runs what was downloaded
+fp-autorun-text-only	default	0	0	FS-PATH-001=0	-	a command that is only text
 fp-syntax-postinst	default	2	0	-	AST-OBF-002=0	valid sh that 1.0.3 could not read
 tp-syntax-negated-group	default	0	30	-	AST-NET-001=1	download in a group after '!'
 tp-syntax-heredoc-indent	default	0	30	-	AST-NET-001=1	download in an indented here-document line

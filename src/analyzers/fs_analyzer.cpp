@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include <packguard/analyzers/autorun.hpp>
 #include <packguard/analyzers/finding_budget.hpp>
 #include <packguard/analyzers/fs_analyzer.hpp>
 #include <packguard/analyzers/text_scan.hpp>
@@ -140,6 +141,21 @@ constexpr RuleText kSensitivePathText{
     "Review the file before installing. Unless it belongs to the package's own service and "
     "does what its documentation says, treat the package as a backdoor; legitimate packages "
     "never write to /etc/ld.so.preload, /root/.ssh or /home."};
+constexpr RuleText kAutorunText{
+    "The system runs this file, or a script it calls, by itself: a service or timer, a D-Bus or "
+    "desktop activation, a udev or modprobe rule, a cron or logrotate job, a boot, kernel, "
+    "network or login hook. What it does is as dangerous as in an install script, but happens "
+    "after the installation, usually as root and with nobody watching. Code that is downloaded "
+    "or decoded when it runs was never part of the reviewed package.",
+    "Do not install the package unless its documentation explains the command and you trust its "
+    "source. Read the named file. Once reviewed, allow-list the finding by the file's SHA-256: "
+    "the entry stops applying when that file changes."};
+constexpr RuleText kUnreadText{
+    "The system runs these files by itself, and they are written in a language or with syntax "
+    "that PackGuard does not analyse. That is common (many services are Python programs) and "
+    "says nothing against the package; it only means that their content was not judged.",
+    "If the package does not come from a trusted source, read the listed files before installing "
+    "it."};
 constexpr RuleText kCapabilityText{
     "The member carries a security.capability extended attribute: extractors that restore "
     "xattrs (pacman, bsdtar -p, GNU tar --xattrs) turn it into a file capability that grants "
@@ -426,6 +442,9 @@ class FsAnalyzer {
   Result<FsAnalysis> run() {
     package_ = m_.metadata.name.value_or(std::string{});
     collect_payload();
+    if (auto r = scan_autorun(); !r) {
+      return fail(std::move(r).error());
+    }
     for (std::size_t i = 0; i < m_.entries.size(); ++i) {
       const ManifestEntry& e = m_.entries[i];
       if (!is_installed_payload(e)) {
@@ -475,7 +494,17 @@ class FsAnalyzer {
 
   void add(std::string_view rule, Category category, Severity severity, Confidence confidence,
            const std::string& path, const Sha256Digest& digest, std::string evidence,
-           const RuleText& text, std::optional<SourceLocation> location = std::nullopt) {
+           const RuleText& text, std::optional<SourceLocation> location = std::nullopt,
+           const std::string& origin = {}) {
+    // Findings are compared without their origin (diff::finding_key): nothing
+    // the package wrote may pass for one.
+    for (std::size_t at = evidence.find(autorun::kOriginMark); at != std::string::npos;
+         at = evidence.find(autorun::kOriginMark, at)) {
+      evidence.replace(at, autorun::kOriginMark.size(), " (run by ");
+    }
+    if (!origin.empty()) {
+      evidence += std::string(autorun::kOriginMark) + origin + "]";
+    }
     Finding f;
     f.rule_id = std::string(rule);
     f.category = category;
@@ -495,6 +524,52 @@ class FsAnalyzer {
               const ManifestEntry& e, std::string evidence, const RuleText& text) {
     add(rule, Category::Filesystem, severity, confidence, ingestion::display_path(e), bind(e),
         std::move(evidence), text);
+  }
+
+  // --- FS-PATH-001: files the system runs by itself (1.0.4) -----------------------------
+  Result<void> scan_autorun() {
+    autorun::ScanOptions options;
+    options.rules = options_.rules;
+    options.package_name = m_.metadata.name;
+    options.parse_limits = options_.parse_limits;
+    options.model_limits = options_.model_limits;
+    options.perl_limits = options_.perl_limits;
+    auto result = autorun::scan(
+        m_,
+        [this](std::uint32_t index) {
+          return content_of(m_.entries[index], index, autorun::kMaxAutorunFileBytes);
+        },
+        options);
+    if (!result) {
+      return fail(std::move(result).error());
+    }
+    for (autorun::Issue& issue : result->issues) {
+      const ManifestEntry& e = m_.entries[issue.entry];
+      if (issue.severity == Severity::Critical) {
+        autorun_critical_.insert(issue.entry);
+      }
+      add(kRuleFsSensitivePath, Category::Filesystem, issue.severity, issue.confidence,
+          ingestion::display_path(e), bind(e), std::move(issue.evidence), kAutorunText,
+          issue.location, issue.origin);
+    }
+    if (!result->unread.empty()) {
+      static constexpr std::size_t kListed = 5;
+      const std::vector<autorun::UnreadFile>& unread = result->unread;
+      std::string evidence = std::to_string(unread.size()) +
+                             (unread.size() == 1 ? " file that the system runs was not analysed: "
+                                                 : " files that the system runs were not analysed: ");
+      for (std::size_t i = 0; i < std::min(unread.size(), kListed); ++i) {
+        evidence += (i == 0 ? "" : "; ") + ingestion::display_path(m_.entries[unread[i].entry]) +
+                    " (" + unread[i].reason + ", " + unread[i].origin + ")";
+      }
+      if (unread.size() > kListed) {
+        evidence += "; and " + std::to_string(unread.size() - kListed) + " more";
+      }
+      const ManifestEntry& first = m_.entries[unread.front().entry];
+      add(kRuleFsSensitivePath, Category::Filesystem, Severity::Info, Confidence::High,
+          ingestion::display_path(first), bind(first), std::move(evidence), kUnreadText);
+    }
+    return ok();
   }
 
   // --- FS-PERM-001 -------------------------------------------------------------------
@@ -647,9 +722,11 @@ class FsAnalyzer {
   // --- FS-PATH-001 -------------------------------------------------------------------
 
   // Verified content of a regular file, nullopt when not inspectable.
-  Result<std::optional<std::string>> content_of(const ManifestEntry& e, std::uint32_t index) {
+  Result<std::optional<std::string>> content_of(
+      const ManifestEntry& e, std::uint32_t index,
+      std::uint64_t max_bytes = kMaxInspectedConfigBytes) {
     if (e.type != EntryType::Regular || !e.has_blob || !e.sha256.has_value() ||
-        e.size > kMaxInspectedConfigBytes) {
+        e.size > max_bytes) {
       return std::optional<std::string>{};
     }
     auto size = blobs_.size(index);
@@ -758,6 +835,9 @@ class FsAnalyzer {
     }
     if (name.starts_with(".")) {
       return ok();  // placeholders such as /etc/cron.d/.placeholder are never run
+    }
+    if (!pam && autorun_critical_.count(index) != 0) {
+      return ok();  // scan_autorun() reported exactly what the job or hook runs
     }
     auto content = content_of(e, index);
     if (!content) {
@@ -1118,6 +1198,7 @@ class FsAnalyzer {
   std::string package_;
   std::set<std::string> shipped_;
   std::set<std::string> shipped_programs_;
+  std::set<std::uint32_t> autorun_critical_;  // entries with a critical auto-run finding
 };
 
 }  // namespace

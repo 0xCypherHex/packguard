@@ -193,6 +193,8 @@ add_library(
   src/analyzers/finding_budget.cpp
   src/analyzers/elf_analyzer.cpp
   src/analyzers/fs_analyzer.cpp
+  src/analyzers/autorun_formats.cpp
+  src/analyzers/autorun_scan.cpp
   src/analyzers/perl_lexer.cpp
   src/analyzers/perl_analyzer.cpp
   src/sandbox/cancellation.cpp

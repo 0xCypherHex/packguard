@@ -195,8 +195,10 @@ int static_analysis_worker_main(WorkerContext& ctx) {
   }
   analyzers::FsAnalysisOptions fs_options;
   fs_options.elf_summaries = &elfs->summaries;
+  fs_options.rules = &*rules;
   fs_options.parse_limits = script_options.parse_limits;
   fs_options.model_limits = script_options.model_limits;
+  fs_options.perl_limits = script_options.perl_limits;
   auto filesystem = analyzers::analyze_filesystem(*manifest, blobs, fs_options);
   if (!filesystem) {
     send_error(ctx.ipc_fd, std::move(filesystem).error());

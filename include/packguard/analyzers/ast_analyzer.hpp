@@ -46,6 +46,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -106,6 +107,10 @@ struct ScriptAnalysisOptions {
   shell::ModelLimits model_limits;
   // Phase 4B: Perl maintainer scripts (perl_analyzer.hpp).
   perl::Limits perl_limits;
+  // 1.0.4 (autorun.hpp): evaluate only these declarative rules (unset: all of
+  // them) and return the shell model of an analysed script.
+  std::optional<std::span<const std::string_view>> only_rules;
+  bool keep_model{false};
 };
 
 struct ScriptAnalysis {
@@ -143,7 +148,16 @@ struct ScriptResult {
   std::vector<Finding> findings;  // uncapped across scripts; capped per rule
   CoverageStatus status{CoverageStatus::Unanalyzable};
   std::string detail;
+  // 1.0.4: Unanalyzable because of a bound (size, nesting, nodes, time, model
+  // or pattern-matching limits) or a NUL byte, not because of the syntax.
+  bool limit_exceeded{false};
+  std::optional<shell::ScriptModel> model;  // with ScriptAnalysisOptions::keep_model
 };
+
+// 1.0.4: the program a command hands to an interpreter inline (python -c,
+// perl -e, ..., or a here-document on its standard input); nullopt when it
+// runs a file or nothing is known about its input.
+[[nodiscard]] std::optional<std::string> inline_interpreter_code(const shell::Command& command);
 
 [[nodiscard]] ScriptResult analyze_script_text(const ScriptInput& input,
                                                const CompiledRulePack& rules,
