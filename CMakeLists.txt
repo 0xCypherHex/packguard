@@ -186,6 +186,7 @@ add_library(
   src/ingestion/file_capability.cpp
   src/analyzers/container_analyzer.cpp
   src/analyzers/bash_ast.cpp
+  src/analyzers/bash_rewrite.cpp
   src/analyzers/text_scan.cpp
   src/analyzers/shell_model.cpp
   src/analyzers/ast_analyzer.cpp

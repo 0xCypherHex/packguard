@@ -237,6 +237,42 @@ TEST_CASE("eval in a for loop over literal words is modelled per value (1.0.3)",
   CHECK(loop_origins(pkgbuild, kLoopEval) == 0);
 }
 
+TEST_CASE("Code passed on by other commands is modelled (1.0.4)", "[model][nested]") {
+  const auto runs = [](const ScriptModel& m) { return find(m, "evil") != nullptr; };
+  for (const char* src : {
+           "trap 'evil x' EXIT\n",
+           "trap -- 'true; evil' 0 1 2\n",
+           "setpriv --reuid 0 sh -c 'evil'\n",
+           "find /etc -exec sh -c 'evil \"$1\"' _ {} \\;\n",
+           "start-stop-daemon --start -c root --exec /bin/sh -- -ec 'evil'\n",
+           "systemd-run --pipe bash --norc -c evil\n",
+           "flock /run/x -c 'evil y'\n",
+           "script -qc evil /dev/null\n",
+           "sg adm -c evil\n",
+           "capsh -- -c evil\n",
+           "env -S sh -c evil\n",
+           "env -S '-i A=b sh -e' -c evil\n",
+           "env --split-string='sh -c' evil\n",
+       }) {
+    INFO(src);
+    CHECK(runs(model_of(src)));
+  }
+  // Words that are not code.
+  for (const char* src : {"trap - EXIT\n", "trap -p\n", "echo sh -c evil\n", "trap \"$x\" EXIT\n",
+                          "setpriv sh -c \"$x\"\n", "grep -c evil sh\n", "tool -c evil\n"}) {
+    INFO(src);
+    const ScriptModel m = model_of(src);
+    CHECK_FALSE(runs(m));
+    CHECK(m.origins.empty());
+    CHECK(m.opaque.empty());
+  }
+  // Bounded like any nested code.
+  const ScriptModel deep = model_of("trap 'trap \"trap \\\"trap evil 0\\\" 0\" 0' 0\n");
+  CHECK_FALSE(runs(deep));
+  REQUIRE(deep.opaque.size() == 1);
+  CHECK(deep.opaque[0].reason.find("nesting limit") != std::string::npos);
+}
+
 TEST_CASE("Nesting is bounded", "[model][nested][limits]") {
   // eval inside eval inside eval ... beyond max_nesting becomes opaque.
   std::string code = "curl http://x";

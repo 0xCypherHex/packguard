@@ -14,6 +14,7 @@
 #include <string>
 #include <utility>
 
+#include <packguard/analyzers/bash_rewrite.hpp>
 #include <packguard/analyzers/shell_model.hpp>
 
 namespace packguard::analyzers::shell {
@@ -1075,7 +1076,41 @@ struct NestedRequest {
   std::string function;
   Env env;
   std::uint32_t command{kNone};
+  // The text of `...`: the code belongs to this substitution (1.0.4).
+  std::uint32_t substitution{kNone};
 };
+
+// The text between backquotes once more: the shell removes the backslash of
+// \`, \\ and \$, and of \" inside double quotes, before it reads the command.
+bool has_old_style_escape(std::string_view s, bool in_double_quotes) noexcept {
+  for (std::size_t i = 0; i + 1 < s.size(); ++i) {
+    if (s[i] == '\\') {
+      const char n = s[i + 1];
+      if (n == '`' || n == '\\' || n == '$' || (n == '"' && in_double_quotes)) {
+        return true;
+      }
+      ++i;
+    }
+  }
+  return false;
+}
+
+std::string old_style_unescape(std::string_view s, bool in_double_quotes) {
+  std::string out;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\\' && i + 1 < s.size()) {
+      const char n = s[i + 1];
+      if (n != '`' && n != '\\' && n != '$' && !(n == '"' && in_double_quotes)) {
+        out.push_back('\\');
+      }
+      out.push_back(n);
+      ++i;
+      continue;
+    }
+    out.push_back(s[i]);
+  }
+  return out;
+}
 
 // 1.0.3: what the model needs to know, over the whole script including its
 // nested code, before it may treat the variable of a `for` over a literal
@@ -1115,6 +1150,13 @@ struct Pending {
   std::vector<Redirect> redirects;
   std::optional<std::string> stdin_text;
   bool stdin_dynamic{false};
+};
+
+// The words of a command that the grammar attached to the redirection in front
+// of them: "sh 2>/dev/null -c 'code'" (1.0.4).
+struct Trailing {
+  std::vector<Word> words;
+  std::vector<TSNode> nodes;
 };
 
 bool is_word_kind(NodeKind k) noexcept {
@@ -1182,6 +1224,27 @@ std::string dq_unescape(std::string_view s) {
         ++i;
         continue;
       }
+    }
+    out.push_back(s[i]);
+  }
+  return out;
+}
+
+// Text outside quotes. `obfuscated` is set when a backslash quotes a character
+// that needs none ("cu\rl").
+std::string word_unescape(std::string_view s, bool& obfuscated) {
+  std::string out;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\\' && i + 1 < s.size()) {
+      const char n = s[++i];
+      if (n == '\n') {
+        continue;
+      }
+      if (std::isalnum(static_cast<unsigned char>(n)) != 0) {
+        obfuscated = true;
+      }
+      out.push_back(n);
+      continue;
     }
     out.push_back(s[i]);
   }
@@ -1363,6 +1426,26 @@ class Builder {
         function_(std::move(function)) {}
 
   void run() { visit_body(s_.root()); }
+
+  // The code of substitution `index`, read from its unescaped text.
+  void run_substitution(std::uint32_t index, std::uint32_t owner) {
+    open_substitutions_.push_back(index);
+    subst_depth_ = 1;
+    subst_owner_ = owner;
+    std::size_t statements = 0;
+    Outline shape;
+    for (const Child& c : children(s_.root())) {
+      if (ts_node_is_named(c.node) && kind(c.node) != NodeKind::Comment) {
+        ++statements;
+        shape = visit_statement(c.node);
+      }
+    }
+    if (statements == 1 && !shape.empty() &&
+        std::all_of(shape.begin(), shape.end(), [](const auto& s) { return s.size() == 1; })) {
+      m_.substitutions[index].stages = shape;
+    }
+  }
+
   [[nodiscard]] const std::optional<std::string>& failure() const noexcept { return failure_; }
 
  private:
@@ -1474,7 +1557,10 @@ class Builder {
     const std::size_t before = m_.commands.size();
     switch (kind(node)) {
       case NodeKind::Command: {
-        const std::uint32_t idx = visit_command(node, nullptr);
+        const auto attached = take_attachment(node);
+        const std::uint32_t idx =
+            visit_command(node, attached.has_value() ? attached->pending : nullptr,
+                          attached.has_value() ? attached->trailing : nullptr);
         return idx == kNone ? Outline{} : Outline{{idx}};
       }
       case NodeKind::Pipeline:
@@ -1482,15 +1568,26 @@ class Builder {
       case NodeKind::RedirectedStatement:
         return visit_redirected(node);
       case NodeKind::VariableAssignment:
-        visit_assignment(node, false);
-        return {};
-      case NodeKind::VariableAssignments:
-        for (const Child& c : children(node)) {
-          if (kind(c.node) == NodeKind::VariableAssignment) {
-            visit_assignment(c.node, false);
+      case NodeKind::VariableAssignments: {
+        // Followed by a redirection and a command, they are its environment.
+        const auto attached = take_attachment(node);
+        Env saved = env_;
+        if (kind(node) == NodeKind::VariableAssignment) {
+          visit_assignment(node, false);
+        } else {
+          for (const Child& c : children(node)) {
+            if (kind(c.node) == NodeKind::VariableAssignment) {
+              visit_assignment(c.node, false);
+            }
           }
         }
-        return {};
+        if (!attached.has_value()) {
+          return {};
+        }
+        env_ = std::move(saved);
+        const std::uint32_t idx = visit_trailing(*attached->pending, *attached->trailing);
+        return idx == kNone ? Outline{} : Outline{{idx}};
+      }
       case NodeKind::DeclarationCommand:
         visit_declaration(node);
         return {};
@@ -1552,7 +1649,8 @@ class Builder {
         Pending ignored;
         std::optional<TSNode> pipeline;
         std::vector<TSNode> tail;
-        eval_heredoc(c.node, ignored, pipeline, tail);
+        Trailing words;
+        eval_heredoc(c.node, ignored, pipeline, tail, words);
         if (pipeline.has_value()) {
           visit_generic(*pipeline);
         }
@@ -1868,38 +1966,34 @@ class Builder {
     Pending pending;
     std::optional<TSNode> heredoc_pipeline;
     std::vector<TSNode> tail;
+    Trailing trailing;
     for (const TSNode r : redirects) {
-      switch (kind(r)) {
-        case NodeKind::FileRedirect:
-          pending.redirects.push_back(eval_file_redirect(r));
-          break;
-        case NodeKind::HerestringRedirect:
-          eval_herestring(r, pending);
-          break;
-        default:
-          eval_heredoc(r, pending, heredoc_pipeline, tail);
-          break;
+      if (kind(r) == NodeKind::HeredocRedirect) {
+        eval_heredoc(r, pending, heredoc_pipeline, tail, trailing);
+      } else {
+        eval_redirect(r, pending, trailing);
       }
     }
     Outline out;
+    std::uint32_t idx = kNone;
     if (body.has_value() && kind(*body) == NodeKind::Command) {
-      const std::uint32_t idx = visit_command(*body, &pending);
-      if (idx != kNone) {
-        out = {{idx}};
-        if (heredoc_pipeline.has_value()) {
-          const auto p = static_cast<std::uint32_t>(m_.pipelines.size());
-          m_.pipelines.push_back(Pipeline{{}, start(node)});
-          Outline stages{{idx}};
-          collect_stages(*heredoc_pipeline, stages);
-          finish_pipeline(p, stages);
-          out = stages;
-        }
-      }
-    } else if (body.has_value()) {
+      idx = visit_command(*body, &pending, &trailing);
+    } else if (!body.has_value() && !trailing.words.empty()) {
+      idx = visit_trailing(pending, trailing);  // ">file cmd args"
+    } else if (const auto target = trailing.words.empty() ? std::nullopt
+                                                          : attachment(*body, pending, trailing);
+               target.has_value()) {
+      const auto outer = std::exchange(attached_, target);
+      out = visit_statement(*body);  // "! x=1 2>/dev/null cmd args"
+      attached_ = outer;
+    } else {
       const std::size_t before = m_.commands.size();
-      out = visit_statement(*body);
+      if (body.has_value()) {
+        out = visit_statement(*body);
+      }
       const auto direct = direct_since(before);
-      // Redirections of a compound command apply to all of it.
+      // Redirections of a compound command apply to all of it; ">file" alone
+      // creates or empties the file (1.0.4).
       for (const Redirect& r : pending.redirects) {
         add_redirect_op(r, direct.empty() ? kNone : direct.back(), std::nullopt);
       }
@@ -1908,40 +2002,128 @@ class Builder {
         collect_stages(*heredoc_pipeline, stages);
       }
     }
+    if (idx != kNone) {
+      out = {{idx}};
+      if (heredoc_pipeline.has_value()) {
+        const auto p = static_cast<std::uint32_t>(m_.pipelines.size());
+        m_.pipelines.push_back(Pipeline{{}, start(node)});
+        Outline stages{{idx}};
+        collect_stages(*heredoc_pipeline, stages);
+        finish_pipeline(p, stages);
+        out = stages;
+      }
+    }
     for (const TSNode t : tail) {
       static_cast<void>(visit_statement(t));
     }
     return out;
   }
 
+  // Redirections, and the words after them, that belong to a command inside
+  // the statement being visited.
+  struct Attachment {
+    TSNode leaf;
+    Pending* pending;
+    Trailing* trailing;
+  };
+
+  // The last simple command of `body`, which is where Bash sees them.
+  std::optional<Attachment> attachment(TSNode body, Pending& pending, Trailing& trailing) const {
+    TSNode node = body;
+    for (;;) {
+      const NodeKind k = kind(node);
+      if (k == NodeKind::Command || k == NodeKind::VariableAssignment ||
+          k == NodeKind::VariableAssignments) {
+        return Attachment{node, &pending, &trailing};
+      }
+      const std::uint32_t count = ts_node_named_child_count(node);
+      if ((k != NodeKind::NegatedCommand && k != NodeKind::Pipeline && k != NodeKind::List) ||
+          count == 0) {
+        return std::nullopt;
+      }
+      node = ts_node_named_child(node, count - 1);
+    }
+  }
+
+  // The attachment of `node`, taken so that nested statements do not see it.
+  std::optional<Attachment> take_attachment(TSNode node) {
+    if (attached_.has_value() && ts_node_eq(attached_->leaf, node)) {
+      return std::exchange(attached_, std::nullopt);
+    }
+    return std::nullopt;
+  }
+
   // --- commands ------------------------------------------------------------------------
 
-  std::uint32_t visit_command(TSNode node, Pending* pending) {
+  using Pieces = std::vector<TSNode>;  // the nodes that make up one word
+
+  // The words of a command while it is put together.
+  struct Draft {
+    Command cmd;
+    std::vector<bool> expandable;  // per argument: may hold a brace expansion
+    std::vector<Pieces> nodes;     // per argument, before brace expansion
+    bool expandable_name{false};
+  };
+
+  Draft begin_command(std::uint32_t offset, std::uint32_t stop) const {
+    Draft d;
+    d.cmd.offset = offset;
+    d.cmd.end = stop;
+    d.cmd.context = ctx_;
+    d.cmd.function = function_;
+    d.cmd.in_substitution = subst_depth_ > 0;
+    d.cmd.substitution_owner = subst_owner_;
+    d.cmd.origin = origin_;
+    return d;
+  }
+
+  void add_argument(Draft& d, Word word, TSNode node) {
+    // "/proc/`cat pid`/x": the grammar may cut a word in pieces; without a
+    // blank in between they are one word for Bash (1.0.4).
+    Word* previous = d.cmd.args.empty() ? &d.cmd.name : &d.cmd.args.back();
+    if (word.end > word.offset && previous->end > previous->offset && previous->end == word.offset) {
+      const std::uint32_t stop = word.end;
+      merge(*previous, word);
+      previous->end = stop;
+      if (!d.nodes.empty()) {
+        d.nodes.back().push_back(node);
+      }
+      return;
+    }
+    d.cmd.args.push_back(std::move(word));
+    d.expandable.push_back(brace_candidate(node));
+    d.nodes.push_back(Pieces{node});
+  }
+
+  // "2>/dev/null cmd args": the grammar found no command, only a redirection
+  // with several words.
+  std::uint32_t visit_trailing(Pending& pending, Trailing& trailing) {
     const std::uint32_t idx = reserve_command();
     if (idx == kNone) {
       return kNone;
     }
-    Command cmd;
-    cmd.offset = start(node);
-    cmd.end = end(node);
-    cmd.context = ctx_;
-    cmd.function = function_;
-    cmd.in_substitution = subst_depth_ > 0;
-    cmd.substitution_owner = subst_owner_;
-    cmd.origin = origin_;
+    Draft d = begin_command(start(trailing.nodes.front()), end(trailing.nodes.back()));
+    d.cmd.name = std::move(trailing.words.front());
+    d.expandable_name = brace_candidate(trailing.nodes.front());
+    for (std::size_t i = 1; i < trailing.words.size(); ++i) {
+      add_argument(d, std::move(trailing.words[i]), trailing.nodes[i]);
+    }
+    finish_command(idx, std::move(d), &pending);
+    return idx;
+  }
 
+  std::uint32_t visit_command(TSNode node, Pending* pending, Trailing* trailing = nullptr) {
+    const std::uint32_t idx = reserve_command();
+    if (idx == kNone) {
+      return kNone;
+    }
+    Draft d = begin_command(start(node), end(node));
     const std::uint32_t saved_owner = subst_owner_;
     subst_owner_ = idx;
-    struct Raw {
-      bool expandable;
-    };
-    std::vector<Raw> raw_args;
-    std::vector<TSNode> arg_nodes;  // the argument words, before brace expansion
-    bool expandable_name = false;
     bool seen_name = false;
-    const auto kids = children(node);
-    for (std::size_t i = 0; i < kids.size(); ++i) {
-      const TSNode c = kids[i].node;
+    Trailing words;  // after a redirection inside the command
+    for (const Child& child : children(node)) {
+      const TSNode c = child.node;
       const NodeKind k = kind(c);
       if (!ts_node_is_named(c)) {
         continue;  // operators, and the '$' of $"..." (handled with the string)
@@ -1956,30 +2138,45 @@ class Builder {
       if (k == NodeKind::CommandName) {
         for (const Child& n : children(c)) {
           if (ts_node_is_named(n.node)) {
-            cmd.name = eval_word(n.node);
-            expandable_name = brace_candidate(n.node);
+            Word name = eval_word(n.node);
+            if (words.words.empty()) {
+              d.cmd.name = std::move(name);
+              d.expandable_name = brace_candidate(n.node);
+            } else {
+              // ">file cmd arg": the redirection took the name with it.
+              d.cmd.name = std::move(words.words.front());
+              d.expandable_name = brace_candidate(words.nodes.front());
+              for (std::size_t i = 1; i < words.words.size(); ++i) {
+                add_argument(d, std::move(words.words[i]), words.nodes[i]);
+              }
+              words = Trailing{};
+              add_argument(d, std::move(name), n.node);
+            }
             break;
           }
         }
         seen_name = true;
         continue;
       }
-      if (k == NodeKind::FileRedirect) {
-        cmd.redirects.push_back(eval_file_redirect(c));
-        continue;
-      }
-      if (k == NodeKind::HerestringRedirect) {
+      if (k == NodeKind::FileRedirect || k == NodeKind::HerestringRedirect) {
         Pending local;
-        eval_herestring(c, local);
-        cmd.redirects.insert(cmd.redirects.end(), local.redirects.begin(), local.redirects.end());
-        cmd.stdin_text = local.stdin_text;
-        cmd.stdin_dynamic = local.stdin_dynamic;
+        eval_redirect(c, local, words);
+        d.cmd.redirects.insert(d.cmd.redirects.end(), local.redirects.begin(),
+                               local.redirects.end());
+        if (local.stdin_text.has_value() || local.stdin_dynamic) {
+          d.cmd.stdin_text = local.stdin_text;
+          d.cmd.stdin_dynamic = local.stdin_dynamic;
+        }
+        if (seen_name) {
+          for (std::size_t i = 0; i < words.words.size(); ++i) {
+            add_argument(d, std::move(words.words[i]), words.nodes[i]);
+          }
+          words = Trailing{};
+        }
         continue;
       }
       if (is_word_kind(k)) {
-        cmd.args.push_back(eval_word(c));
-        raw_args.push_back(Raw{brace_candidate(c)});
-        arg_nodes.push_back(c);
+        add_argument(d, eval_word(c), c);
         continue;
       }
       if (k != NodeKind::Comment) {
@@ -1987,9 +2184,19 @@ class Builder {
       }
     }
     subst_owner_ = saved_owner;
+    if (trailing != nullptr) {
+      for (std::size_t i = 0; i < trailing->words.size(); ++i) {
+        add_argument(d, std::move(trailing->words[i]), trailing->nodes[i]);
+      }
+    }
+    finish_command(idx, std::move(d), pending);
+    return idx;
+  }
 
+  void finish_command(std::uint32_t idx, Draft d, Pending* pending) {
+    Command& cmd = d.cmd;
     // Brace expansion of unquoted words: {curl,-s,URL} is three words.
-    if (expandable_name) {
+    if (d.expandable_name) {
       if (auto words = brace_expand(cmd.name.text, kMaxBraceWords); words && !words->empty()) {
         std::vector<Word> expanded;
         for (std::string& w : *words) {
@@ -2000,12 +2207,12 @@ class Builder {
         }
         cmd.name = expanded.front();
         cmd.args.insert(cmd.args.begin(), expanded.begin() + 1, expanded.end());
-        raw_args.insert(raw_args.begin(), expanded.size() - 1, Raw{false});
+        d.expandable.insert(d.expandable.begin(), expanded.size() - 1, false);
       }
     }
     std::vector<Word> args;
     for (std::size_t i = 0; i < cmd.args.size(); ++i) {
-      if (i < raw_args.size() && raw_args[i].expandable) {
+      if (i < d.expandable.size() && d.expandable[i]) {
         if (auto words = brace_expand(cmd.args[i].text, kMaxBraceWords); words && !words->empty()) {
           for (std::string& w : *words) {
             Word x = cmd.args[i];
@@ -2027,8 +2234,9 @@ class Builder {
         cmd.stdin_dynamic = pending->stdin_dynamic;
       }
     }
-    const bool braces = expandable_name || std::any_of(raw_args.begin(), raw_args.end(),
-                                                       [](const Raw& r) { return r.expandable; });
+    const bool braces = d.expandable_name ||
+                        std::find(d.expandable.begin(), d.expandable.end(), true) !=
+                            d.expandable.end();
     unwrap(cmd);
     cmd.base = std::string(basename_of(cmd.name.text));
     if (cmd.base == "trap") {
@@ -2036,10 +2244,9 @@ class Builder {
     }
     m_.commands[idx] = std::move(cmd);
     derive_file_ops(idx);
-    if (!resolve_loop_eval(idx, arg_nodes, braces)) {
+    if (!resolve_loop_eval(idx, d.nodes, braces)) {
       extract_nested(idx);
     }
-    return idx;
   }
 
   // --- static loop values (1.0.3) -----------------------------------------------------------
@@ -2262,7 +2469,7 @@ class Builder {
   // binding_holds(), and the texts fit kMaxLoopCombinations and the nested
   // budget. build_model() revokes the result when the complete model shows a
   // reason against it (see LoopFacts).
-  bool resolve_loop_eval(std::uint32_t idx, const std::vector<TSNode>& nodes, bool braces) {
+  bool resolve_loop_eval(std::uint32_t idx, const std::vector<Pieces>& nodes, bool braces) {
     if (loops_.empty() || braces || !loop_binding_allowed()) {
       return false;
     }
@@ -2272,9 +2479,11 @@ class Builder {
       return false;
     }
     std::set<std::string> refs;
-    for (const TSNode n : nodes) {
-      if (!is_replayable_word(n, refs)) {
-        return false;
+    for (const Pieces& word : nodes) {
+      for (const TSNode n : word) {
+        if (!is_replayable_word(n, refs)) {
+          return false;
+        }
       }
     }
     std::vector<const LoopBinding*> bound;
@@ -2323,7 +2532,10 @@ class Builder {
       std::string code;
       bool decoded = false;
       for (std::size_t a = 0; a < nodes.size(); ++a) {
-        const Word w = eval_word(nodes[a]);
+        Word w;
+        for (const TSNode piece : nodes[a]) {
+          merge(w, eval_word(piece));
+        }
         if (!w.is_static) {
           ok = false;
           break;
@@ -2401,6 +2613,45 @@ class Builder {
            t.find_first_of("'\"\\$`") == std::string_view::npos;
   }
 
+  // NAME=value, NAME+=value, NAME[...]=value
+  static bool is_assignment(std::string_view word) noexcept {
+    std::size_t i = 0;
+    while (i < word.size() &&
+           (std::isalnum(static_cast<unsigned char>(word[i])) != 0 || word[i] == '_')) {
+      ++i;
+    }
+    if (i == 0 || std::isdigit(static_cast<unsigned char>(word[0])) != 0) {
+      return false;
+    }
+    if (i < word.size() && word[i] == '[') {
+      const std::size_t close = word.find(']', i);
+      i = close == std::string_view::npos ? i : close + 1;
+    }
+    if (i < word.size() && word[i] == '+') {
+      ++i;
+    }
+    return i < word.size() && word[i] == '=';
+  }
+
+  // Removes env's own options and assignments from the words of "env -S";
+  // true when a command follows them.
+  static bool drop_env_operands(std::vector<Word>& words) {
+    std::size_t i = 0;
+    while (i < words.size()) {
+      const std::string& w = words[i].text;
+      if (w == "-u" || w == "--unset" || w == "-C" || w == "--chdir") {
+        i += 2;
+      } else if ((w.size() > 1 && w[0] == '-') || w.find('=') != std::string::npos) {
+        ++i;
+      } else {
+        break;
+      }
+    }
+    words.erase(words.begin(),
+                words.begin() + static_cast<std::ptrdiff_t>(std::min(i, words.size())));
+    return !words.empty();
+  }
+
   void unwrap(Command& c) {
     for (int round = 0; round < 8; ++round) {
       const std::string b(basename_of(c.name.text));
@@ -2458,7 +2709,7 @@ class Builder {
         at = first_operand("uC", {}, 0);
       } else if (b == "nohup" || b == "builtin" || b == "unbuffer" || b == "catchsegv" ||
                  b == "time" || b == "setsid" || b == "fakeroot" || b == "nocache" ||
-                 b == "eatmydata") {
+                 b == "eatmydata" || b == "coproc") {
         at = first_operand("", {}, 0);
       } else if (b == "command") {
         if (has_opt(c.args, {"-v", "-V"})) {
@@ -2518,6 +2769,9 @@ class Builder {
               }
             }
             i += 2;
+            if (drop_env_operands(split)) {
+              break;  // the string names the command: the rest are its arguments
+            }
             continue;
           }
           if (a.starts_with("--split-string=") || (a.starts_with("-S") && a.size() > 2)) {
@@ -2528,6 +2782,9 @@ class Builder {
               split.push_back(std::move(w));
             }
             ++i;
+            if (drop_env_operands(split)) {
+              break;
+            }
             continue;
           }
           if (a == "-u" || a == "--unset" || a == "-C" || a == "--chdir") {
@@ -2553,6 +2810,12 @@ class Builder {
       } else {
         break;
       }
+      if (b == "time" || b == "sudo") {
+        // "time LC_ALL=C cmd", "sudo A=1 cmd": assignments, not the command.
+        while (at.has_value() && *at < c.args.size() && is_assignment(c.args[*at].text)) {
+          ++*at;
+        }
+      }
       if (!at.has_value() || *at >= c.args.size()) {
         break;
       }
@@ -2571,7 +2834,9 @@ class Builder {
     NestedRequest r;
     r.code = code;
     r.how = std::move(how);
-    r.outer_offset = origin_ == kNone ? m_.commands[command].offset : m_.origins[origin_].offset;
+    r.outer_offset = origin_ != kNone    ? m_.origins[origin_].offset
+                     : command == kNone ? 0
+                                        : m_.commands[command].offset;
     r.depth = depth_ + 1;
     r.decoded = decoded || (origin_ != kNone && m_.origins[origin_].decoded);
     r.context = ctx_;
@@ -2657,6 +2922,47 @@ class Builder {
           enqueue(a.substr(10), c.base + " -c", idx, c.args[i].decoded);
           return;
         }
+      }
+      return;
+    }
+    extract_wrapped(idx);
+  }
+
+  // Code in the arguments of a command that runs it, or has a shell run it:
+  // trap, setpriv ... sh -c, find -exec sh -c, start-stop-daemon --exec /bin/sh
+  // -- -c, flock FILE -c (1.0.4).
+  void extract_wrapped(std::uint32_t idx) {
+    const Command& c = m_.commands[idx];
+    if (c.base == "trap") {
+      const std::size_t first = !c.args.empty() && c.args[0].text == "--" ? 1 : 0;
+      if (first < c.args.size() && c.args[first].is_static &&
+          !c.args[first].text.starts_with('-')) {
+        enqueue(c.args[first].text, "trap", idx, c.args[first].decoded);
+      }
+      return;
+    }
+    if (is_shell(c.base) || c.base == "echo" || c.base == "printf") {
+      return;
+    }
+    std::string how = c.base;
+    auto flag = c.args.begin();
+    if (c.base != "flock" && c.base != "script" && c.base != "sg" && c.base != "capsh") {
+      flag = std::find_if(c.args.begin(), c.args.end(),
+                          [](const Word& w) { return is_shell(basename_of(w.text)); });
+      if (flag == c.args.end()) {
+        return;
+      }
+      how += " " + std::string(basename_of(flag->text));
+      ++flag;
+    }
+    // Every -c counts: the wrapper may have an option of that name too.
+    for (; flag != c.args.end() && flag + 1 != c.args.end(); ++flag) {
+      const std::string& f = flag->text;
+      const Word& code = *(flag + 1);
+      const bool takes_code = f == "--command" || (f.size() >= 2 && f.size() <= 8 && f[0] == '-' &&
+                                                   f[1] != '-' && f.back() == 'c');
+      if (takes_code && code.is_static) {
+        enqueue(code.text, how + " -c", idx, code.decoded);
       }
     }
   }
@@ -2951,24 +3257,8 @@ class Builder {
     switch (kind(node)) {
       case NodeKind::Word:
       case NodeKind::BraceExpression: {
-        const std::string_view raw = text(node);
-        std::string out;
-        for (std::size_t i = 0; i < raw.size(); ++i) {
-          if (raw[i] == '\\' && i + 1 < raw.size()) {
-            const char n = raw[++i];
-            if (n == '\n') {
-              continue;
-            }
-            if (std::isalnum(static_cast<unsigned char>(n)) != 0) {
-              w.obfuscated = true;
-            }
-            out.push_back(n);
-            continue;
-          }
-          out.push_back(raw[i]);
-        }
-        record_literal(out, start(node));
-        w.text = std::move(out);
+        w.text = word_unescape(text(node), w.obfuscated);
+        record_literal(w.text, start(node));
         return w;
       }
       case NodeKind::Number:
@@ -2986,16 +3276,8 @@ class Builder {
         w.text = std::string(raw);
         return w;
       }
-      case NodeKind::AnsiCString: {
-        std::string_view raw = text(node);
-        if (raw.size() >= 3 && raw.starts_with("$'") && raw.back() == '\'') {
-          raw = raw.substr(2, raw.size() - 3);
-        }
-        w.text = decode_ansi_c(raw);
-        w.obfuscated = raw.find('\\') != std::string_view::npos;
-        record_literal(w.text, start(node));
-        return w;
-      }
+      case NodeKind::AnsiCString:
+        return eval_ansi_string(node);
       case NodeKind::TranslatedString:
         for (const Child& c : children(node)) {
           if (kind(c.node) == NodeKind::String) {
@@ -3012,6 +3294,13 @@ class Builder {
       case NodeKind::Expansion:
         return eval_expansion(node);
       case NodeKind::CommandSubstitution:
+        // In a here-document the grammar takes $((...)) for a subshell.
+        if (bash::arithmetic_expansion_end(text(node), 0) == text(node).size()) {
+          w.text = "$((...))";
+          w.is_static = false;
+          return w;
+        }
+        return eval_substitution(node);
       case NodeKind::ProcessSubstitution:
         return eval_substitution(node);
       case NodeKind::ArithmeticExpansion:
@@ -3037,21 +3326,46 @@ class Builder {
                               part.substitutions.end());
   }
 
+  Word eval_ansi_string(TSNode node) {
+    Word w;
+    std::string_view raw = text(node);
+    if (raw.size() >= 3 && raw.starts_with("$'") && raw.back() == '\'') {
+      raw = raw.substr(2, raw.size() - 3);
+    }
+    w.text = decode_ansi_c(raw);
+    w.obfuscated = raw.find('\\') != std::string_view::npos;
+    record_literal(w.text, start(node));
+    return w;
+  }
+
   Word eval_string(TSNode node) {
     Word w;
     std::uint32_t pos = start(node);
     const std::uint32_t stop = end(node);
     const std::string_view src = s_.source();
-    // Skip the opening quote (and the '$' of $"...").
-    while (pos < stop && (src[pos] == '$' || src[pos] == '"')) {
-      ++pos;
-      if (src[pos - 1] == '"') {
-        break;
+    // A pattern that the parser shows as a string to the grammar has its own
+    // quotes, or none (see bash_rewrite.hpp).
+    const bool pattern = s_.shown_as_string(node);
+    const auto literal = [&](std::string_view s) {
+      if (!pattern) {
+        return dq_unescape(s);
       }
-    }
+      std::string t = word_unescape(s, w.obfuscated);
+      std::erase_if(t, [](char c) { return c == '"' || c == '\''; });
+      return t;
+    };
     std::uint32_t inner_end = stop;
-    if (inner_end > pos && src[inner_end - 1] == '"') {
-      --inner_end;
+    if (!pattern) {
+      // Skip the opening quote (and the '$' of $"...").
+      while (pos < stop && (src[pos] == '$' || src[pos] == '"')) {
+        ++pos;
+        if (src[pos - 1] == '"') {
+          break;
+        }
+      }
+      if (inner_end > pos && src[inner_end - 1] == '"') {
+        --inner_end;
+      }
     }
     for (const Child& c : children(node)) {
       const std::uint32_t cs = start(c.node);
@@ -3060,22 +3374,22 @@ class Builder {
         continue;
       }
       if (cs > pos) {
-        w.text += dq_unescape(src.substr(pos, cs - pos));
+        w.text += literal(src.substr(pos, cs - pos));
       }
       const NodeKind k = kind(c.node);
       if (k == NodeKind::String) {
         merge(w, eval_string(c.node));
       } else if (k == NodeKind::StringContent) {
-        w.text += dq_unescape(text(c.node));
+        w.text += literal(text(c.node));
       } else if (is_word_kind(k)) {
         merge(w, eval_word(c.node));
       } else {
-        w.text += dq_unescape(text(c.node));
+        w.text += literal(text(c.node));
       }
       pos = ce;
     }
     if (inner_end > pos) {
-      w.text += dq_unescape(src.substr(pos, inner_end - pos));
+      w.text += literal(src.substr(pos, inner_end - pos));
     }
     record_literal(w.text, start(node));
     return w;
@@ -3157,6 +3471,9 @@ class Builder {
   Word eval_expansion(TSNode node) {
     visit_generic(node);  // command substitutions inside ${x:-$(cmd)} still run
     std::string_view raw = text(node);
+    if (raw.starts_with("$") && !raw.starts_with("${")) {
+      return eval_simple_expansion(node);  // "$1_x", read as "${1}_x"
+    }
     if (!raw.starts_with("${") || !raw.ends_with("}")) {
       Word w;
       w.text = std::string(raw.substr(0, 256));
@@ -3411,6 +3728,42 @@ class Builder {
     return placeholder(name);
   }
 
+  enum class Quoting : std::uint8_t { None, Double, Unclear };
+
+  // Is `node` directly inside "..."? Inside "${x:-...}" shells disagree, and in
+  // a pattern shown as a string it depends on its own quotes.
+  [[nodiscard]] Quoting quoting_of(TSNode node) const {
+    bool expansion = false;
+    for (TSNode p = ts_node_parent(node); !ts_node_is_null(p); p = ts_node_parent(p)) {
+      switch (kind(p)) {
+        case NodeKind::String:
+          return expansion || s_.shown_as_string(p) ? Quoting::Unclear : Quoting::Double;
+        case NodeKind::Expansion:
+          expansion = true;
+          break;
+        case NodeKind::Concatenation:
+          break;
+        default:
+          return Quoting::None;
+      }
+    }
+    return Quoting::None;
+  }
+
+  void enqueue_substitution(const std::string& code, std::uint32_t substitution) {
+    if (code.find_first_not_of(" \t\n") == std::string::npos) {
+      return;
+    }
+    const std::size_t before = queue_.size();
+    enqueue(code, "`...`", subst_owner_, false);
+    if (queue_.size() > before) {
+      queue_.back().substitution = substitution;
+      if (origin_ == kNone) {
+        queue_.back().outer_offset = m_.substitutions[substitution].offset;
+      }
+    }
+  }
+
   Word eval_substitution(TSNode node) {
     const bool process = kind(node) == NodeKind::ProcessSubstitution;
     const auto sidx = static_cast<std::uint32_t>(m_.substitutions.size());
@@ -3420,7 +3773,7 @@ class Builder {
     ++subst_depth_;
     std::vector<TSNode> statements;
     for (const Child& c : children(node)) {
-      if (ts_node_is_named(c.node) && kind(c.node) != NodeKind::Comment) {
+      if (ts_node_is_named(c.node) && kind(c.node) != NodeKind::Comment && !s_.hidden(node)) {
         statements.push_back(c.node);
       }
     }
@@ -3435,6 +3788,23 @@ class Builder {
     Word w;
     w.has_substitution = true;
     w.substitutions.push_back(sidx);
+    const std::string_view raw = text(node);
+    if (!process && raw.size() > 2 && raw.starts_with('`') && raw.ends_with('`')) {
+      const std::string_view inner = raw.substr(1, raw.size() - 2);
+      const Quoting quoting = quoting_of(node);
+      if (s_.hidden(node) || has_old_style_escape(inner, quoting != Quoting::None)) {
+        // The tree shows the text before the shell removes the backslashes, or
+        // no text at all when the grammar cannot read it. What it lists stays
+        // in the model; what the shell runs is added.
+        enqueue_substitution(old_style_unescape(inner, quoting != Quoting::None), sidx);
+        if (quoting == Quoting::Unclear) {
+          enqueue_substitution(old_style_unescape(inner, false), sidx);
+        }
+        w.text = "$(...)";
+        w.is_static = false;
+        return w;
+      }
+    }
     if (statements.size() == 1 &&
         std::all_of(shape.begin(), shape.end(), [](const auto& s) { return s.size() == 1; }) &&
         !shape.empty()) {
@@ -3457,10 +3827,42 @@ class Builder {
     return w;
   }
 
-  Redirect eval_file_redirect(TSNode node) {
+  // "<<< word" after another redirection: the grammar does not know it and
+  // reads "<" (bash_rewrite.hpp).
+  [[nodiscard]] bool is_herestring(TSNode node) const {
+    std::uint32_t at = start(node);
+    const std::string_view src = s_.source();
+    while (at < src.size() && std::isdigit(static_cast<unsigned char>(src[at])) != 0) {
+      ++at;
+    }
+    return kind(node) == NodeKind::HerestringRedirect || src.substr(at, 3) == "<<<";
+  }
+
+  // Digits directly in front of '<' or '>'.
+  [[nodiscard]] bool is_descriptor(TSNode node) const {
+    const std::string_view t = text(node);
+    const std::string_view src = s_.source();
+    const std::uint32_t after = end(node);
+    return !t.empty() && after < src.size() && (src[after] == '<' || src[after] == '>') &&
+           std::all_of(t.begin(), t.end(),
+                       [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; });
+  }
+
+  // Any redirection except a here-document.
+  void eval_redirect(TSNode node, Pending& pending, Trailing& trailing) {
+    if (is_herestring(node)) {
+      eval_herestring(node, pending, trailing);
+    } else {
+      pending.redirects.push_back(eval_file_redirect(node, trailing));
+    }
+  }
+
+  Redirect eval_file_redirect(TSNode node, Trailing& trailing) {
     Redirect r;
     r.offset = start(node);
     std::string op;
+    bool have_target = false;
+    const std::size_t known = trailing.words.size();
     for (const Child& c : children(node)) {
       const NodeKind k = kind(c.node);
       if (!ts_node_is_named(c.node)) {
@@ -3476,9 +3878,20 @@ class Builder {
         continue;
       }
       if (is_word_kind(k)) {
+        if (have_target && is_descriptor(c.node)) {
+          continue;  // ">a 2>b": the "2" belongs to the next redirection
+        }
         Word w = eval_word(c.node);
-        if (r.target.text.empty()) {
+        if (!have_target) {
           r.target = std::move(w);
+          have_target = true;
+        } else if (trailing.words.size() == known && w.offset == r.target.end) {
+          const std::uint32_t stop = w.end;
+          merge(r.target, w);  // one word that the grammar cut in two
+          r.target.end = stop;
+        } else {
+          trailing.words.push_back(std::move(w));
+          trailing.nodes.push_back(c.node);
         }
       }
     }
@@ -3500,14 +3913,21 @@ class Builder {
     return r;
   }
 
-  void eval_herestring(TSNode node, Pending& pending) {
+  void eval_herestring(TSNode node, Pending& pending, Trailing& trailing) {
     Redirect r;
     r.kind = RedirectKind::Herestring;
     r.offset = start(node);
+    bool have_target = false;
     for (const Child& c : children(node)) {
       if (ts_node_is_named(c.node) && is_word_kind(kind(c.node))) {
-        r.target = eval_word(c.node);
-        break;
+        Word w = eval_word(c.node);
+        if (have_target) {
+          trailing.words.push_back(std::move(w));
+          trailing.nodes.push_back(c.node);
+        } else {
+          r.target = std::move(w);
+          have_target = true;
+        }
       }
     }
     if (r.target.is_static) {
@@ -3520,7 +3940,7 @@ class Builder {
   }
 
   void eval_heredoc(TSNode node, Pending& pending, std::optional<TSNode>& pipeline,
-                    std::vector<TSNode>& tail) {
+                    std::vector<TSNode>& tail, Trailing& trailing) {
     bool strip = false;
     std::optional<TSNode> start_node;
     std::optional<TSNode> body;
@@ -3541,7 +3961,7 @@ class Builder {
         case NodeKind::Comment:
           break;
         case NodeKind::FileRedirect:
-          pending.redirects.push_back(eval_file_redirect(c.node));
+          eval_redirect(c.node, pending, trailing);
           break;
         case NodeKind::Pipeline:
           pipeline = c.node;
@@ -3549,6 +3969,9 @@ class Builder {
         default:
           if (is_statement_kind(k)) {
             tail.push_back(c.node);
+          } else if (is_word_kind(k)) {
+            trailing.words.push_back(eval_word(c.node));  // cat <<EOF file
+            trailing.nodes.push_back(c.node);
           }
           break;
       }
@@ -3582,8 +4005,49 @@ class Builder {
     pending.redirects.push_back(std::move(r));
   }
 
+  // `...` in a here-document: the grammar leaves it in the text (1.0.4).
+  void read_backquotes(TSNode body, Word& w) {
+    const std::string_view src = s_.source();
+    const std::uint32_t stop = end(body);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> inner;  // read by the grammar
+    for (const Child& c : children(body)) {
+      if (kind(c.node) == NodeKind::CommandSubstitution) {
+        inner.emplace_back(start(c.node), end(c.node));
+      }
+    }
+    std::optional<std::uint32_t> open;
+    auto next = inner.begin();
+    for (std::uint32_t i = start(body); i < stop; ++i) {
+      if (!open.has_value()) {
+        while (next != inner.end() && next->second <= i) {
+          ++next;
+        }
+        if (next != inner.end() && i >= next->first) {
+          i = next->second - 1;
+          continue;
+        }
+      }
+      if (src[i] == '\\') {
+        ++i;
+      } else if (src[i] == '`') {
+        if (!open.has_value()) {
+          open = i;
+          continue;
+        }
+        const auto sidx = static_cast<std::uint32_t>(m_.substitutions.size());
+        m_.substitutions.push_back(Substitution{false, {}, {}, std::nullopt, *open});
+        w.has_substitution = true;
+        w.is_static = false;
+        w.substitutions.push_back(sidx);
+        enqueue_substitution(old_style_unescape(src.substr(*open + 1, i - *open - 1), false), sidx);
+        open.reset();
+      }
+    }
+  }
+
   Word eval_heredoc_body(TSNode node) {
     Word w;
+    read_backquotes(node, w);
     std::uint32_t pos = start(node);
     const std::uint32_t stop = end(node);
     const std::string_view src = s_.source();
@@ -3631,6 +4095,7 @@ class Builder {
   std::string assign_target_;
   std::optional<std::string> failure_;
   std::vector<LoopBinding> loops_;  // enclosing loops over literal words (1.0.3)
+  std::optional<Attachment> attached_;
   bool replaying_{false};  // re-evaluating eval arguments: record nothing
 };
 
@@ -3748,7 +4213,11 @@ Result<ScriptModel> build_model(const ParsedScript& script, ScriptKind kind,
     Builder nested(*parsed, kind, limits, model, subst_depth_of, queue, assigned, facts, origin,
                    req.depth,
                    std::move(req.env), req.context, std::move(req.function));
-    nested.run();
+    if (req.substitution != kNone) {
+      nested.run_substitution(req.substitution, req.command);
+    } else {
+      nested.run();
+    }
     if (nested.failure().has_value()) {
       return fail(ErrorCode::InternalAnalyzerUnavailable,
                   "script model limit: " + *nested.failure());

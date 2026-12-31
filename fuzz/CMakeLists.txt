@@ -59,3 +59,11 @@ target_include_directories(fuzz_diff_engine PRIVATE "${PROJECT_SOURCE_DIR}/tests
 target_compile_definitions(fuzz_diff_engine PRIVATE PACKGUARD_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(fuzz_diff_engine PRIVATE packguard_lib packguard_build_options)
 target_link_options(fuzz_diff_engine PRIVATE -fsanitize=fuzzer)
+
+# 1.0.4: compares the script model with the commands of generated Bash
+# scripts. The input is the sequence of choices of the generator, so no seeds
+# are needed (-max_len=400 is a good start).
+add_executable(fuzz_shell_reading fuzz_shell_reading.cpp)
+target_include_directories(fuzz_shell_reading PRIVATE "${PROJECT_SOURCE_DIR}/tests/unit")
+target_link_libraries(fuzz_shell_reading PRIVATE packguard_lib packguard_build_options)
+target_link_options(fuzz_shell_reading PRIVATE -fsanitize=fuzzer)

