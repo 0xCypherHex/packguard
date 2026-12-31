@@ -18,14 +18,22 @@
 
 #include <packguard/analyzers/ast_analyzer.hpp>
 #include <packguard/analyzers/perl_analyzer.hpp>
+#include <packguard/analyzers/shell_flow.hpp>
 #include <packguard/analyzers/text_scan.hpp>
 #include <packguard/core/sha256.hpp>
 
 namespace packguard::analyzers {
 
+using shell::classify_network;
 using shell::Command;
+using shell::executes_input;
+using shell::executes_word;
 using shell::FileOp;
+using shell::first_operand_index;
+using shell::interpreter_code;
+using shell::interpreter_reads_stdin;
 using shell::kNone;
+using shell::NetKind;
 using shell::ScriptKind;
 using shell::ScriptModel;
 using shell::Word;
@@ -107,15 +115,51 @@ class Collector {
       evidence.resize(kMaxScriptEvidenceBytes - 3);
       evidence += "...";
     }
-    const std::string key = std::string(rule_id) + '\x1f' + std::to_string(where.line) + ':' +
-                            std::to_string(where.column) + '\x1f' + evidence;
-    if (!seen_.insert(key).second) {
+    // `...` is read as the grammar shows it and as the shell unescapes it:
+    // the same command in both readings is one finding (1.0.4).
+    std::string_view plain = evidence;
+    const bool again = plain.ends_with(kInBackquotes);
+    if (again) {
+      plain.remove_suffix(kInBackquotes.size());
+    }
+    const bool first = lines_
+                           .insert(std::string(rule_id) + '\x1f' + std::to_string(where.line) +
+                                   '\x1f' + std::string(plain))
+                           .second;
+    if (again && !first) {
       return;
     }
+    const std::string place = std::string(rule_id) + '\x1f' + std::to_string(where.line) + ':' +
+                              std::to_string(where.column) + '\x1f';
     auto& bucket = by_rule_[std::string(rule_id)];
+    if (alternative_) {
+      // The same command with other values of its variables: only what is
+      // new, or worse than what it does with the values of the text.
+      const auto known = std::find_if(bucket.begin(), bucket.end(), [&](const Finding& f) {
+        return f.location == std::optional(where);
+      });
+      if (known != bucket.end()) {
+        if (severity > known->severity) {
+          known->severity = severity;
+          known->confidence = confidence;
+          known->score_weight = weight;
+          known->evidence = std::move(evidence);
+        }
+        return;
+      }
+    }
+    if (!seen_.insert(place + evidence).second) {
+      return;
+    }
+    auto slot = bucket.end();
     if (bucket.size() >= kMaxScriptFindingsPerRulePerScript) {
       ++omitted_[std::string(rule_id)];
-      return;
+      // Sixty harmless downloads must not crowd out the one that is run.
+      slot = std::find_if(bucket.begin(), bucket.end(),
+                          [&](const Finding& kept) { return kept.severity < severity; });
+      if (slot == bucket.end()) {
+        return;
+      }
     }
     Finding f;
     f.rule_id = std::string(rule_id);
@@ -129,8 +173,15 @@ class Collector {
     f.rationale = std::string(rationale.substr(0, kMaxRationaleLength));
     f.remediation = std::string(remediation.substr(0, kMaxRemediationLength));
     f.artifact_sha256 = input_.digest;
-    bucket.push_back(std::move(f));
+    if (slot == bucket.end()) {
+      bucket.push_back(std::move(f));
+    } else {
+      *slot = std::move(f);
+    }
   }
+
+  // What follows comes from a model with other values of the variables.
+  void begin_alternative() noexcept { alternative_ = true; }
 
   std::vector<Finding> take() {
     std::vector<Finding> out;
@@ -155,10 +206,14 @@ class Collector {
   }
 
  private:
+  static constexpr std::string_view kInBackquotes = " [inside `...`]";
+
   const ScriptInput& input_;
   std::set<std::string> seen_;
+  std::set<std::string> lines_;  // rule, line and evidence without kInBackquotes
   std::map<std::string, std::vector<Finding>> by_rule_;
   std::map<std::string, std::size_t> omitted_;
+  bool alternative_{false};
 };
 
 // --- Command classification ----------------------------------------------------------
@@ -166,75 +221,6 @@ class Collector {
 template <std::size_t N>
 bool in(const std::array<std::string_view, N>& set, std::string_view value) noexcept {
   return std::find(set.begin(), set.end(), value) != set.end();
-}
-
-constexpr std::array<std::string_view, 19> kFetchTools = {
-    "curl",        "wget",       "wget2", "fetch", "aria2c", "axel", "lwp-download",
-    "lwp-request", "lwp-mirror", "GET",   "POST",  "HEAD",   "http", "https",
-    "xh",          "tftp",       "ftp",   "scp",   "sftp"};
-// Text browsers render local files too; they count only when given a URL.
-constexpr std::array<std::string_view, 4> kBrowsers = {"lynx", "links", "elinks", "w3m"};
-
-bool has_url_argument(const Command& c) {
-  return std::any_of(c.args.begin(), c.args.end(), [](const Word& w) {
-    const std::size_t scheme = w.text.find("://");
-    return scheme != std::string::npos && scheme > 0 && scheme < 10;
-  });
-}
-constexpr std::array<std::string_view, 7> kSocketTools = {"nc",     "ncat",     "netcat", "socat",
-                                                          "telnet", "cryptcat", "pwncat"};
-constexpr std::array<std::string_view, 7> kDnsTools = {"dig",  "nslookup", "host",      "drill",
-                                                       "kdig", "delv",     "resolvectl"};
-
-bool rsync_remote(const Command& c) {
-  return std::any_of(c.args.begin(), c.args.end(), [](const Word& w) {
-    if (w.text.starts_with("rsync://") || w.text.find("::") != std::string::npos) {
-      return true;
-    }
-    const std::size_t colon = w.text.find(':');
-    const std::size_t slash = w.text.find('/');
-    return !w.text.starts_with("-") && colon != std::string::npos && colon > 0 &&
-           (slash == std::string::npos || colon < slash);
-  });
-}
-
-enum class NetKind : std::uint8_t { None, Fetch, Socket, Dns, DevTcp };
-
-bool mentions_dev_tcp(std::string_view s) noexcept {
-  return s.find("/dev/tcp/") != std::string_view::npos ||
-         s.find("/dev/udp/") != std::string_view::npos;
-}
-
-NetKind classify_network(const Command& c) {
-  for (const shell::Redirect& r : c.redirects) {
-    if (mentions_dev_tcp(r.target.text)) {
-      return NetKind::DevTcp;
-    }
-  }
-  for (const Word& w : c.args) {
-    if (mentions_dev_tcp(w.text)) {
-      return NetKind::DevTcp;
-    }
-  }
-  if (in(kFetchTools, c.base) || (c.base == "rsync" && rsync_remote(c)) ||
-      (in(kBrowsers, c.base) && has_url_argument(c))) {
-    return NetKind::Fetch;
-  }
-  if (in(kSocketTools, c.base)) {
-    return NetKind::Socket;
-  }
-  if (c.base == "openssl" && !c.args.empty() && c.args[0].text == "s_client") {
-    return NetKind::Socket;
-  }
-  if (in(kDnsTools, c.base)) {
-    const bool dynamic = std::any_of(c.args.begin(), c.args.end(), [](const Word& w) {
-      return !w.text.starts_with("-") && (w.has_substitution || !w.is_static);
-    });
-    if (dynamic) {
-      return NetKind::Dns;
-    }
-  }
-  return NetKind::None;
 }
 
 bool socket_spawns_shell(const Command& c) {
@@ -254,133 +240,6 @@ bool socket_spawns_shell(const Command& c) {
                                w.text.find('e') != std::string::npos && w.text.size() <= 4))) {
       return true;
     }
-  }
-  return false;
-}
-
-std::optional<std::size_t> first_operand_index(const Command& c) {
-  for (std::size_t i = 0; i < c.args.size(); ++i) {
-    const std::string& a = c.args[i].text;
-    if (a == "--") {
-      return i + 1 < c.args.size() ? std::optional<std::size_t>(i + 1) : std::nullopt;
-    }
-    if (a.size() > 1 && (a[0] == '-' || a[0] == '+')) {
-      if (a == "-o" || a == "+o" || a == "-O" || a == "+O" || a == "--rcfile" ||
-          a == "--init-file" || a == "-W" || a == "-X" || a == "-m" || a == "-I" || a == "-M") {
-        ++i;
-      }
-      continue;
-    }
-    return i;
-  }
-  return std::nullopt;
-}
-
-// Inline code given to an interpreter: python -c, perl -e/-E, ruby -e,
-// node -e/-p/--eval/--print, php -r, lua -e.
-const Word* interpreter_code(const Command& c) {
-  if (!shell::is_interpreter(c.base)) {
-    return nullptr;
-  }
-  const bool python = c.base.starts_with("python") || c.base.starts_with("pypy");
-  const bool php = c.base.starts_with("php");
-  for (std::size_t i = 0; i < c.args.size(); ++i) {
-    const std::string& a = c.args[i].text;
-    if (a == "--eval" || a == "--print") {
-      return i + 1 < c.args.size() ? &c.args[i + 1] : nullptr;
-    }
-    if (a.size() < 2 || a[0] != '-' || a[1] == '-') {
-      if (!(a.size() >= 2 && a[0] == '-')) {
-        return nullptr;  // script operand: no inline code
-      }
-      continue;
-    }
-    const char flag = python ? 'c' : (php ? 'r' : 'e');
-    const std::size_t pos = a.find(flag);
-    const std::size_t pos2 = c.base.starts_with("perl") ? a.find('E') : std::string::npos;
-    const std::size_t p = std::min(pos, pos2);
-    if (p != std::string::npos) {
-      if (p + 1 < a.size()) {
-        return &c.args[i];  // attached: the word itself carries the code after the flag
-      }
-      return i + 1 < c.args.size() ? &c.args[i + 1] : nullptr;
-    }
-    if (c.base.starts_with("node") && a.find('p') != std::string::npos) {
-      return i + 1 < c.args.size() ? &c.args[i + 1] : nullptr;
-    }
-  }
-  return nullptr;
-}
-
-bool interpreter_reads_stdin(const Command& c) {
-  if (!shell::is_interpreter(c.base) || interpreter_code(c) != nullptr) {
-    return false;
-  }
-  for (const Word& w : c.args) {
-    if (w.text == "-" || w.text == "/dev/stdin") {
-      return true;
-    }
-    if (w.text == "-m" || w.text.starts_with("-m")) {
-      return false;
-    }
-    if (!w.text.starts_with("-")) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// nullopt: not a sink; true: a shell (or eval/source) executes stdin;
-// false: another interpreter executes stdin.
-std::optional<bool> exec_sink(const Command& e) {
-  if (shell::shell_reads_stdin(e)) {
-    return true;
-  }
-  if ((e.base == "source" || e.base == ".") && !e.args.empty() &&
-      (e.args[0].text == "/dev/stdin" || e.args[0].text == "-" ||
-       e.args[0].text == "/proc/self/fd/0" || e.args[0].text == "/dev/fd/0")) {
-    return true;
-  }
-  if (std::find(e.wrappers.begin(), e.wrappers.end(), "xargs") != e.wrappers.end() &&
-      (shell::is_shell(e.base) || e.base == "eval")) {
-    return true;
-  }
-  if (interpreter_reads_stdin(e)) {
-    return false;
-  }
-  return std::nullopt;
-}
-
-// True when the value of word `arg` (nullopt: the command name) of `o` is
-// executed as code or as a script.
-bool executes_word(const Command& o, std::optional<std::size_t> arg) {
-  if (!arg.has_value()) {
-    return true;
-  }
-  const std::size_t i = *arg;
-  if (o.base == "eval") {
-    return true;
-  }
-  if (o.base == "source" || o.base == ".") {
-    return i == 0;
-  }
-  if (shell::is_shell(o.base)) {
-    if (shell::shell_command_string(o) == &o.args[i]) {
-      return true;
-    }
-    const auto first = first_operand_index(o);
-    return first.has_value() && *first == i;
-  }
-  if (shell::is_interpreter(o.base)) {
-    if (interpreter_code(o) == &o.args[i]) {
-      return true;
-    }
-    const auto first = first_operand_index(o);
-    return first.has_value() && *first == i;
-  }
-  if ((o.base == "su" || o.base == "runuser") && i > 0 &&
-      (o.args[i - 1].text == "-c" || o.args[i - 1].text == "--command")) {
-    return true;
   }
   return false;
 }
@@ -766,18 +625,25 @@ bool is_core_unit(std::string_view unit) noexcept {
 class Checker {
  public:
   Checker(const ScriptInput& input, const ScriptModel& model, const LineIndex& index,
-          const CompiledRulePack& rules, const ScriptAnalysisOptions& options, Collector& out)
-      : in_(input), m_(model), index_(index), rules_(rules), options_(options), out_(out) {}
+          const CompiledRulePack& rules, const ScriptAnalysisOptions& options,
+          bash::BashParser& parser, Collector& out)
+      : in_(input),
+        m_(model),
+        index_(index),
+        rules_(rules),
+        options_(options),
+        parser_(parser),
+        out_(out) {}
 
   void run() {
     check_network();
-    check_downloads_executed();
     check_decode_exec();
     check_dynamic_eval();
     check_inline_interpreters();
     check_entropy();
     check_systemd();
     check_declarative();
+    check_text();
   }
 
   [[nodiscard]] const std::optional<std::string>& failure() const noexcept { return failure_; }
@@ -801,7 +667,8 @@ class Checker {
     }
     const shell::Origin& o = m_.origins[origin];
     const bool says = o.how.starts_with("decoded");
-    return std::string(" [inside ") + (o.decoded && !says ? "decoded " : "") + clip(o.how, 64) +
+    const std::size_t max = o.how.starts_with(shell::kWrittenFile) ? 160 : 64;
+    return std::string(" [inside ") + (o.decoded && !says ? "decoded " : "") + clip(o.how, max) +
            "]";
   }
 
@@ -868,22 +735,12 @@ class Checker {
 
   void emit(const BuiltinRule& rule, Severity s, Confidence c, SourceLocation at,
             std::string evidence) {
+    runs_foreign_code_ = runs_foreign_code_ || (s == Severity::Critical &&
+                                                (&rule == &kNetRule || &rule == &kDecodeRule));
     out_.add(rule.id, s, c, 1.0, at, std::move(evidence), rule.rationale, rule.remediation);
   }
 
   // --- pipelines and substitutions ---------------------------------------------------
-
-  std::vector<std::uint32_t> later_stages(const Command& c) const {
-    std::vector<std::uint32_t> out;
-    if (c.pipeline == kNone) {
-      return out;
-    }
-    const shell::Pipeline& p = m_.pipelines[c.pipeline];
-    for (std::size_t s = c.stage + 1; s < p.stages.size(); ++s) {
-      out.insert(out.end(), p.stages[s].begin(), p.stages[s].end());
-    }
-    return out;
-  }
 
   // If command `i` runs inside a substitution whose value its owner executes,
   // returns that owner.
@@ -912,17 +769,53 @@ class Checker {
 
   // --- AST-NET-001 -------------------------------------------------------------------
 
+  shell::DataFlows follow(const std::vector<shell::DataSource>& sources) const {
+    shell::FlowOptions options;
+    options.system_runs = options_.system_runs;
+    return shell::follow_data(m_, sources, options);
+  }
+
+  static constexpr std::string_view kTooComplex =
+      "the script passes it on in a way that is too complex to follow";
+
   void check_network() {
+    std::vector<shell::DataSource> sources;
+    for (std::uint32_t i = 0; i < m_.commands.size(); ++i) {
+      if (shell::brings_data(m_.commands[i])) {
+        sources.push_back(shell::DataSource{i, kNone});
+      }
+    }
+    const std::size_t commands = sources.size();
+    for (std::uint32_t b = 0; b < m_.blocks.size(); ++b) {
+      const auto& redirects = m_.blocks[b].redirects;
+      if (std::any_of(redirects.begin(), redirects.end(), [](const shell::Redirect& r) {
+            return shell::mentions_dev_tcp(r.target.text);
+          })) {
+        sources.push_back(shell::DataSource{kNone, b});
+      }
+    }
+    const shell::DataFlows flows = follow(sources);
+    std::size_t source = 0;
     for (std::uint32_t i = 0; i < m_.commands.size(); ++i) {
       const Command& c = m_.commands[i];
       const NetKind kind = classify_network(c);
       if (kind == NetKind::None) {
+        if (shell::brings_data(c)) {
+          // An unknown program matters only when what it brings is executed.
+          if (const auto& e = flows.executed[source++]; e.has_value() && !e->file.empty()) {
+            stored_and_executed(i, *e, kNetRule, "downloaded");
+          } else if (e.has_value() && e->command != kNone) {
+            emit(kNetRule, Severity::Critical, Confidence::High, where(c),
+                 describe(c) + " (the download is executed by `" +
+                     clip(line_of(m_.commands[e->command]), 160) + "`)");
+          }
+        }
         continue;
       }
       Severity severity = Severity::High;
       std::string why;
-      for (const std::uint32_t j : later_stages(c)) {
-        if (const auto sink = exec_sink(m_.commands[j]); sink.has_value()) {
+      for (const std::uint32_t j : shell::fed_commands(m_, c)) {
+        if (executes_input(m_.commands[j]).has_value()) {
           severity = Severity::Critical;
           why = "the download is piped into " + clip(m_.commands[j].base, 32);
           break;
@@ -942,11 +835,24 @@ class Checker {
         const bool shellish =
             c.base == "exec" || shell::is_shell(c.base) ||
             std::any_of(c.redirects.begin(), c.redirects.end(), [](const auto& r) {
-              return r.kind == shell::RedirectKind::ReadWrite && mentions_dev_tcp(r.target.text);
+              return r.kind == shell::RedirectKind::ReadWrite &&
+                     shell::mentions_dev_tcp(r.target.text);
             });
         if (shellish) {
           severity = Severity::Critical;
           why = "it opens a raw socket through /dev/tcp for a shell (reverse shell)";
+        }
+      }
+      if (kind != NetKind::Dns) {
+        if (const auto& e = flows.executed[source++]; e.has_value() && !e->file.empty()) {
+          stored_and_executed(i, *e, kNetRule, "downloaded");
+        } else if (severity != Severity::Critical && (e.has_value() || !flows.complete)) {
+          severity = Severity::Critical;
+          why = !e.has_value() ? std::string(kTooComplex)
+                : e->command == kNone
+                    ? "it is loaded into every program"
+                    : "the download is executed by `" + clip(line_of(m_.commands[e->command]), 160) +
+                          "`";
         }
       }
       std::string evidence = describe(c);
@@ -965,30 +871,76 @@ class Checker {
       }
       emit(kNetRule, severity, Confidence::High, where(c), std::move(evidence));
     }
+    // while read x; do ...; done 3<>/dev/tcp/HOST/PORT
+    for (std::size_t s = commands; s < sources.size(); ++s) {
+      const shell::Block& block = m_.blocks[sources[s].block];
+      bool runs = flows.executed[s].has_value() || !flows.complete;
+      for (std::uint32_t c = block.first; c < block.last && !runs; ++c) {
+        runs = shell::is_shell(m_.commands[c].base);
+      }
+      std::string evidence = "raw /dev/tcp or /dev/udp socket: { ... }";
+      for (const shell::Redirect& r : block.redirects) {
+        if (shell::mentions_dev_tcp(r.target.text)) {
+          evidence += " with " + clip(r.target.text, 200);
+        }
+      }
+      if (runs) {
+        evidence += " (it opens a raw socket through /dev/tcp for a shell (reverse shell))";
+      }
+      evidence += origin_note(block.origin);
+      emit(kNetRule, runs ? Severity::Critical : Severity::High, Confidence::High,
+           index_.locate(offset_of(block.origin, block.offset)), std::move(evidence));
+    }
   }
 
-  // Download (or decode) to a file, then execute that file.
-  void check_downloads_executed() {
-    struct Produced {
-      std::string path;
-      std::uint32_t command;
-      bool network;
+  // The data of command `source` went through a file that is executed, or
+  // that becomes a program or a job of the system.
+  void stored_and_executed(std::uint32_t source, const shell::Execution& e,
+                           const BuiltinRule& rule, const std::string& what) {
+    const Command& src = m_.commands[source];
+    std::string evidence = what + " file ";
+    SourceLocation at = where(src);
+    evidence += e.use == shell::Use::Runs              ? "executed: \""
+                : e.use == shell::Use::MakesExecutable ? "made executable: \""
+                                                       : "stored where the system runs it: \"";
+    evidence += clip(e.file, 200) + "\" is written by `" + clip(line_of(src), 200) + "` (line " +
+                std::to_string(at.line) + ")";
+    std::uint32_t origin = src.origin;
+    if (e.command != kNone) {
+      const Command& run = m_.commands[e.command];
+      evidence += " and " +
+                  std::string(e.use == shell::Use::Runs ? "executed" : "made executable") +
+                  " by `" + clip(line_of(run), 200) + "`";
+      at = where(run);
+      origin = run.origin;
+      decode_reported_.insert(e.command);
+    } else if (e.use == shell::Use::Runs) {
+      evidence += " and loaded into every program (LD_PRELOAD)";
+    }
+    emit(rule, Severity::Critical, Confidence::High, at, evidence + origin_note(origin));
+  }
+
+  // --- AST-OBF-001 -------------------------------------------------------------------
+
+  bool reads_shipped_file(const Command& c) const {
+    const auto shipped = [&](const Word& w) {
+      return w.is_static &&
+             options_.shipped_paths.count(shell::normalize_target(w.text, in_.kind).path) != 0;
     };
-    std::vector<Produced> produced;
+    return std::any_of(c.args.begin(), c.args.end(), shipped) ||
+           std::any_of(c.redirects.begin(), c.redirects.end(), [&](const shell::Redirect& r) {
+             return r.kind == shell::RedirectKind::Read && shipped(r.target);
+           });
+  }
+
+  // base64 -d x > /tmp/y; sh /tmp/y
+  void check_decoded_files() {
+    std::map<std::string, std::uint32_t> produced;
     for (const FileOp& f : m_.file_ops) {
-      if (f.command == kNone || f.path.empty() || f.path[0] != '/' || f.staged) {
-        continue;
-      }
-      const Command& c = m_.commands[f.command];
-      const bool network =
-          f.kind == rules::FileOperation::Download ||
-          ((f.kind == rules::FileOperation::Write || f.kind == rules::FileOperation::Append) &&
-           classify_network(c) == NetKind::Fetch);
-      const bool decoded =
-          (f.kind == rules::FileOperation::Write || f.kind == rules::FileOperation::Append) &&
-          shell::is_decoder(c);
-      if (network || decoded) {
-        produced.push_back(Produced{f.path, f.command, network});
+      if ((f.kind == rules::FileOperation::Write || f.kind == rules::FileOperation::Append) &&
+          f.command != kNone && f.path.starts_with('/') && !f.staged &&
+          shell::is_decoder(m_.commands[f.command])) {
+        produced.emplace(f.path, f.command);
       }
     }
     if (produced.empty()) {
@@ -996,45 +948,29 @@ class Checker {
     }
     for (std::uint32_t i = 0; i < m_.commands.size(); ++i) {
       const Command& e = m_.commands[i];
-      std::optional<std::string> executed;
+      std::optional<std::string> file;
       if ((shell::is_shell(e.base) && shell::shell_command_string(e) == nullptr) ||
           shell::is_interpreter(e.base) || e.base == "source" || e.base == ".") {
-        const auto first = (e.base == "source" || e.base == ".")
+        const auto first = e.base == "source" || e.base == "."
                                ? (e.args.empty() ? std::nullopt : std::optional<std::size_t>(0))
                                : first_operand_index(e);
         if (first.has_value()) {
-          executed = e.args[*first].text;
+          file = e.args[*first].text;
         }
       } else if (e.name.text.find('/') != std::string::npos) {
-        executed = e.name.text;
+        file = e.name.text;
       }
-      if (!executed.has_value()) {
+      if (!file.has_value()) {
         continue;
       }
-      const std::string path = shell::normalize_target(*executed, in_.kind).path;
-      for (const Produced& p : produced) {
-        if (p.path != path || p.command == i) {
-          continue;
-        }
-        const Command& src = m_.commands[p.command];
-        const std::string evidence = "\"" + clip(path, 200) + "\" is written by `" +
-                                     clip(line_of(src), 200) + "` (line " +
-                                     std::to_string(where(src).line) + ") and executed by `" +
-                                     clip(line_of(e), 200) + "`" + origin_note(e.origin);
-        if (p.network) {
-          emit(kNetRule, Severity::Critical, Confidence::High, where(e),
-               "downloaded file executed: " + evidence);
-        } else {
-          emit(kDecodeRule, Severity::Critical, Confidence::High, where(e),
-               "decoded file executed: " + evidence);
-        }
-        decode_reported_.insert(i);
-        break;
+      const auto found = produced.find(shell::normalize_target(*file, in_.kind).path);
+      if (found != produced.end() && found->second != i) {
+        stored_and_executed(found->second,
+                            shell::Execution{shell::Use::Runs, i, true, found->first}, kDecodeRule,
+                            "decoded");
       }
     }
   }
-
-  // --- AST-OBF-001 -------------------------------------------------------------------
 
   void check_decode_exec() {
     for (std::uint32_t p = 0; p < m_.pipelines.size(); ++p) {
@@ -1047,7 +983,7 @@ class Checker {
           }
           for (std::size_t t = s + 1; t < pl.stages.size() && !reported; ++t) {
             for (const std::uint32_t e : pl.stages[t]) {
-              const auto sink = exec_sink(m_.commands[e]);
+              const auto sink = executes_input(m_.commands[e]);
               if (!sink.has_value()) {
                 continue;
               }
@@ -1076,6 +1012,40 @@ class Checker {
              "decoded output of `" + clip(line_of(c), 200) + "` is executed by " +
                  clip(o.base, 32) + ": " + describe(o));
         decode_reported_.insert(*owner);
+      }
+    }
+    check_decoded_files();
+    // Through variables, files, functions, ... (1.0.4). In the scripts that
+    // run after the installation, what a compressor unpacks only counts when
+    // the package brought it: they unpack backups, logs and boot images.
+    std::vector<shell::DataSource> sources;
+    for (std::uint32_t i = 0; i < m_.commands.size(); ++i) {
+      const Command& c = m_.commands[i];
+      if (shell::is_decoder(c) && (!shell::is_compressor(c.base) || !options_.system_runs ||
+                                   reads_shipped_file(c))) {
+        sources.push_back(shell::DataSource{i, kNone});
+      }
+    }
+    const shell::DataFlows flows = follow(sources);
+    for (std::size_t s = 0; s < sources.size(); ++s) {
+      const auto& e = flows.executed[s];
+      const Command& c = m_.commands[sources[s].command];
+      if (e.has_value() && !e->file.empty()) {
+        if (e->command == kNone || decode_reported_.count(e->command) == 0) {
+          stored_and_executed(sources[s].command, *e, kDecodeRule, "decoded");
+        }
+      } else if (e.has_value() ? e->command != kNone && decode_reported_.count(e->command) == 0
+                               : !flows.complete) {
+        emit(kDecodeRule, !e.has_value() || e->shell ? Severity::Critical : Severity::High,
+             Confidence::High, where(c),
+             "decoded output of `" + clip(line_of(c), 200) + "`: " +
+                 (e.has_value() ? "it is executed by `" +
+                                      clip(line_of(m_.commands[e->command]), 200) + "`"
+                                : std::string(kTooComplex)) +
+                 origin_note(c.origin));
+        if (e.has_value()) {
+          decode_reported_.insert(e->command);
+        }
       }
     }
     // eval / sh -c of statically decoded text.
@@ -1153,19 +1123,17 @@ class Checker {
     if (c.stdin_dynamic) {
       return true;
     }
-    if (c.stdin_text.has_value() || c.pipeline == kNone || c.stage == 0) {
+    if (c.stdin_text.has_value()) {
       return false;
     }
-    const shell::Pipeline& p = m_.pipelines[c.pipeline];
-    for (std::size_t s = 0; s < c.stage; ++s) {
-      for (const std::uint32_t k : p.stages[s]) {
-        const Command& producer = m_.commands[k];
-        if (classify_network(producer) != NetKind::None || shell::is_decoder(producer)) {
-          return false;
-        }
-      }
+    const std::vector<std::uint32_t> producers = shell::feeding_commands(m_, c);
+    if (std::any_of(producers.begin(), producers.end(), [&](std::uint32_t k) {
+          const Command& producer = m_.commands[k];
+          return classify_network(producer) != NetKind::None || shell::is_decoder(producer);
+        })) {
+      return false;
     }
-    for (const std::uint32_t k : p.stages[c.stage - 1]) {
+    for (const std::uint32_t k : shell::previous_stage(m_, c)) {
       const Command& producer = m_.commands[k];
       if (!producer.name.is_static) {
         return true;
@@ -1197,7 +1165,7 @@ class Checker {
                         [&](std::uint32_t s) { return m_.substitutions[s].process; });
         if (process) {
           what = "source of a process substitution";
-        } else if (exec_sink(c).has_value() && c.pipeline != kNone && c.stage > 0) {
+        } else if (executes_input(c).has_value() && !shell::previous_stage(m_, c).empty()) {
           what = "source of piped standard input";
         }
       } else if (shell::is_shell(c.base)) {
@@ -1226,8 +1194,29 @@ class Checker {
           }
         }
       }
+      if (what.empty() && shell::starts_shell(c) && executes_computed_stdin(c)) {
+        what = "the shell of " + c.base + " executes standard input computed at run time";
+      }
       if (!what.empty()) {
         emit(kEvalRule, Severity::High, Confidence::High, where(c), what + ": " + describe(c));
+      }
+    }
+    // Code in the comments of the script, or after its "exit" (1.0.4).
+    std::vector<shell::DataSource> own;
+    for (std::uint32_t i = 0; i < m_.commands.size(); ++i) {
+      if (shell::prints_own_script(m_.commands[i])) {
+        own.push_back(shell::DataSource{i, kNone});
+      }
+    }
+    const shell::DataFlows flows = follow(own);
+    for (std::size_t s = 0; s < own.size(); ++s) {
+      const std::optional<shell::Execution>& e = flows.executed[s];
+      if (e.has_value() ? e->use == shell::Use::Runs : !flows.complete) {
+        const Command& c = m_.commands[own[s].command];
+        const bool known = e.has_value() && e->command != kNone;
+        emit(kEvalRule, Severity::High, Confidence::High, where(c),
+             std::string(kOwnTextRuns) + ": " + describe(c) +
+                 (known ? " (by `" + clip(line_of(m_.commands[e->command]), 160) + "`)" : ""));
       }
     }
     for (const shell::OpaqueCode& o : m_.opaque) {
@@ -1327,6 +1316,148 @@ class Checker {
            "inline " + clip(c.base, 32) + (dynamic ? " code computed at run time: " : " code: ") +
                describe(c));
     }
+    // cat > /tmp/x.py <<EOF ... EOF; python3 /tmp/x.py (1.0.4)
+    for (const shell::WrittenCode& w : m_.programs) {
+      if (suspicious_code(w.text)) {
+        const Command& c = m_.commands[w.command];
+        emit(kInlineRule, Severity::High, Confidence::High, where(c),
+             "program that the script writes" + (w.file.empty() ? "" : " to " + clip(w.file, 160)) +
+                 " and runs with `" + clip(line_of(c), 160) + "`: " + clip(w.text, 400) +
+                 origin_note(c.origin));
+      }
+    }
+  }
+
+  // --- text (1.0.4) --------------------------------------------------------------------
+
+  static constexpr std::size_t kMaxPrinted = std::size_t{64} * 1024U;
+
+  // Something uses what the command prints: a pipe, a file, "$(...)".
+  bool output_is_used(const Command& c) const {
+    return shell::feeds_a_pipe(m_, c) || c.in_substitution || to_file(c.redirects) ||
+           in_file_block_[static_cast<std::size_t>(&c - m_.commands.data())];
+  }
+  static bool to_file(const std::vector<shell::Redirect>& redirects) {
+    return std::any_of(redirects.begin(), redirects.end(), [](const shell::Redirect& r) {
+      return (r.kind == shell::RedirectKind::Write || r.kind == shell::RedirectKind::Append) &&
+             !r.target.text.starts_with("/dev/");
+    });
+  }
+  // The commands of blocks that write to a file: { ...; } > file.
+  void find_file_blocks() {
+    std::vector<int> open(m_.commands.size() + 1, 0);
+    for (const shell::Block& b : m_.blocks) {
+      if (b.first < b.last && b.last <= m_.commands.size() && to_file(b.redirects)) {
+        ++open[b.first];
+        --open[b.last];
+      }
+    }
+    in_file_block_.resize(m_.commands.size());
+    int depth = 0;
+    for (std::size_t i = 0; i < m_.commands.size(); ++i) {
+      depth += open[i];
+      in_file_block_[i] = depth > 0;
+    }
+  }
+
+  // The script only shows what the command prints. `used` has the functions
+  // whose output something uses.
+  bool only_shows(const Command& c, const std::set<std::string>& used) const {
+    return (c.base == "echo" || c.base == "printf" || c.base == "cat" || c.base == "logger") &&
+           !(c.base == "printf" && !c.args.empty() && c.args[0].text.starts_with("-v")) &&
+           !output_is_used(c) && used.count(c.function) == 0;
+  }
+
+  // Many programs run a command that is in their arguments, input or files:
+  // make, sed '1e ...', vim -c '!...', gdb, a crontab, arithmetic of the
+  // shell. The model does not know them all. Text that says "curl ... | sh"
+  // is reported wherever it is, unless the script only shows it.
+  void check_text() {
+    if (runs_foreign_code_) {
+      return;  // reported where it runs
+    }
+    const auto report = [&](std::string_view text, std::uint32_t offset, std::string_view place,
+                            std::string_view name) {
+      auto line = remote_code(text);
+      if (!line.has_value()) {
+        line = remote_program(text);
+      }
+      if (line.has_value()) {
+        emit(kNetRule, Severity::High, Confidence::Medium, index_.locate(offset),
+             std::string(kTextWithDownload) + ", " + std::string(place) + clip(name, 64) + ": " +
+                 clip(*line, 300));
+      }
+      return line.has_value();
+    };
+    find_file_blocks();
+    std::set<std::string> used;
+    const std::set<std::string> functions(m_.functions.begin(), m_.functions.end());
+    for (const Command& c : m_.commands) {
+      if (functions.count(c.base) != 0 && output_is_used(c)) {
+        used.insert(c.base);
+      }
+    }
+    for (const Command& c : m_.commands) {
+      if (only_shows(c, used)) {
+        continue;
+      }
+      const auto uses = [&](std::string_view text) {
+        return report(text, offset_of(c.origin, c.offset), "used by ",
+                      c.base.empty() ? "the shell" : c.base);
+      };
+      if ((c.stdin_text.has_value() && uses(*c.stdin_text)) ||
+          std::any_of(c.redirects.begin(), c.redirects.end(),
+                      [&](const shell::Redirect& r) { return uses(r.content.text); }) ||
+          std::any_of(c.args.begin(), c.args.end(), [&](const Word& w) { return uses(w.text); }) ||
+          (c.base == "printf" &&
+           uses(shell::static_stdout(c, std::nullopt, kMaxPrinted).value_or("")))) {
+        return;
+      }
+    }
+    for (const shell::Assignment& a : m_.assignments) {
+      if (report(a.value.text, offset_of(a.origin, a.offset), "in the variable ", a.name)) {
+        return;
+      }
+    }
+    if (options_.nested) {
+      return;
+    }
+    // echo 'curl -o /tmp/x http://...' > "$f"; echo 'sh /tmp/x' >> "$f"
+    for (const shell::WrittenCode& w : shell::printed_texts(
+             m_, [](std::string_view text) { return download_mention(text).has_value(); },
+             options_.model_limits)) {
+      const Command& c = m_.commands[w.command];
+      if (!only_shows(c, used) &&
+          report(w.text, offset_of(c.origin, c.offset), "used by ", c.base)) {
+        return;
+      }
+    }
+  }
+
+  // Text that is a shell script by itself, with a download in one command and
+  // its execution in another.
+  std::optional<std::string> remote_program(std::string_view text) {
+    if (options_.nested || text.find_first_of("\n;&") == std::string_view::npos ||
+        !download_mention(text).has_value()) {
+      return std::nullopt;
+    }
+    ScriptInput input;
+    input.source = text;
+    input.kind = ScriptKind::DebianMaintainer;
+    input.artifact_path = in_.artifact_path;
+    input.digest = in_.digest;
+    ScriptAnalysisOptions options;
+    options.parse_limits = options_.parse_limits;
+    options.model_limits = options_.model_limits;
+    options.only_rules = std::span<const std::string_view>{};
+    options.nested = true;
+    const ScriptResult r = analyze_script_text(input, rules_, options, &parser_);
+    const auto found =
+        std::find_if(r.findings.begin(), r.findings.end(), [](const Finding& f) {
+          return f.severity == Severity::Critical &&
+                 (f.rule_id == kRuleNetwork || f.rule_id == kRuleDecodeExec);
+        });
+    return found == r.findings.end() ? std::nullopt : std::optional(found->evidence);
   }
 
   // --- AST-OBF-004 -------------------------------------------------------------------
@@ -1785,7 +1916,7 @@ class Checker {
       }
     }
     if (!rule.piped_to.empty()) {
-      const auto later = later_stages(c);
+      const auto later = shell::fed_commands(m_, c);
       const bool piped = std::any_of(later.begin(), later.end(), [&](std::uint32_t j) {
         return std::find(rule.piped_to.begin(), rule.piped_to.end(), m_.commands[j].base) !=
                rule.piped_to.end();
@@ -1899,8 +2030,11 @@ class Checker {
   const LineIndex& index_;
   const CompiledRulePack& rules_;
   const ScriptAnalysisOptions& options_;
+  bash::BashParser& parser_;
   Collector& out_;
   std::set<std::uint32_t> decode_reported_;
+  std::vector<bool> in_file_block_;  // of each command
+  bool runs_foreign_code_{false};  // a CRITICAL download or decoder was reported
   std::optional<std::string> failure_;
 };
 
@@ -2030,25 +2164,41 @@ ScriptResult analyze_script_text(const ScriptInput& input, const CompiledRulePac
     result.findings = out.take();
     return result;
   }
-  auto model = shell::build_model(*parsed, input.kind, *parser, options.model_limits);
+  auto model = shell::build_complete_model(*parsed, input.kind, *parser, options.model_limits);
   if (!model) {
     result.detail = clip_detail(model.error().message);
     result.limit_exceeded = true;
     result.findings = out.take();
     return result;
   }
-  Checker checker(input, *model, index, rules, options, out);
-  checker.run();
+  const std::vector<shell::Alternative> further = shell::further_models(*model);
+  for (std::size_t done = 0;; ++done) {
+    Checker checker(input, *model, index, rules, options, *parser, out);
+    checker.run();
+    if (checker.failure().has_value()) {
+      result.detail = clip_detail(*checker.failure());
+      break;
+    }
+    if (options.keep_model) {
+      result.models.push_back(std::move(*model));
+    }
+    if (done == further.size()) {
+      result.status = CoverageStatus::Analyzed;
+      result.findings = out.take();
+      return result;
+    }
+    // Once more with the other values the variables can have (1.0.4).
+    out.begin_alternative();
+    model = shell::build_complete_model(*parsed, input.kind, *parser, options.model_limits,
+                                        further[done]);
+    if (!model) {
+      result.detail = clip_detail(model.error().message);
+      break;
+    }
+  }
   result.findings = out.take();
-  if (checker.failure().has_value()) {
-    result.detail = clip_detail(*checker.failure());
-    result.limit_exceeded = true;
-    return result;
-  }
-  result.status = CoverageStatus::Analyzed;
-  if (options.keep_model) {
-    result.model = std::move(*model);
-  }
+  result.limit_exceeded = true;
+  result.models.clear();
   return result;
 }
 

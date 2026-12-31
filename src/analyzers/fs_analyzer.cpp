@@ -142,17 +142,18 @@ constexpr RuleText kSensitivePathText{
     "does what its documentation says, treat the package as a backdoor; legitimate packages "
     "never write to /etc/ld.so.preload, /root/.ssh or /home."};
 constexpr RuleText kAutorunText{
-    "The system runs this file, or a script it calls, by itself: a service or timer, a D-Bus or "
-    "desktop activation, a udev or modprobe rule, a cron or logrotate job, a boot, kernel, "
-    "network or login hook. What it does is as dangerous as in an install script, but happens "
-    "after the installation, usually as root and with nobody watching. Code that is downloaded "
-    "or decoded when it runs was never part of the reviewed package.",
+    "The system runs this file by itself, or a file that leads to it does: a service or timer, a "
+    "D-Bus or desktop activation, a udev or modprobe rule, a cron or logrotate job, a boot, "
+    "kernel, network or login hook, or an install script of the package, which may also put it "
+    "there. What it does is as dangerous as in an install script, and mostly happens after the "
+    "installation, as root and with nobody watching. Code that is downloaded or decoded when it "
+    "runs was never part of the reviewed package.",
     "Do not install the package unless its documentation explains the command and you trust its "
     "source. Read the named file. Once reviewed, allow-list the finding by the file's SHA-256: "
     "the entry stops applying when that file changes."};
 constexpr RuleText kUnreadText{
-    "The system runs these files by itself, and they are written in a language or with syntax "
-    "that PackGuard does not analyse. That is common (many services are Python programs) and "
+    "The system or an install script runs these files, and they are written in a language or with "
+    "syntax that PackGuard does not analyse. That is common (many services are Python programs) and "
     "says nothing against the package; it only means that their content was not judged.",
     "If the package does not come from a trusted source, read the listed files before installing "
     "it."};

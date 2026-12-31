@@ -107,6 +107,7 @@ constexpr std::array kPathRules = std::to_array<PathRule>({
     {Direct, "etc/dpkg/dpkg.cfg.d", "", F::DpkgConfig, "package-manager hook"},
     {Direct, "usr/share/libalpm/hooks", ".hook", F::AlpmHook, "package-manager hook"},
     {Direct, "etc/pacman.d/hooks", ".hook", F::AlpmHook, "package-manager hook"},
+    {Direct, "etc/ca-certificates/update.d", "", F::Executable, "package-manager hook"},
     {Direct, "etc/needrestart/hook.d", "", F::Executable, "package-manager hook"},
     {Direct, "etc/needrestart/notify.d", "", F::Executable, "package-manager hook"},
     {Direct, "etc/needrestart/restart.d", "", F::Executable, "package-manager hook"},
@@ -145,6 +146,11 @@ constexpr std::array kPathRules = std::to_array<PathRule>({
     {Direct, "usr/lib/initcpio/install", "", F::Sourced, "initramfs hook"},
     {Direct, "usr/lib/initcpio/post", "", F::Executable, "initramfs hook"},
     // Power management.
+    {File, "etc/sysctl.conf", "", F::SysctlConfig, "kernel parameters"},
+    {Direct, "etc/sysctl.d", ".conf", F::SysctlConfig, "kernel parameters"},
+    {Direct, "run/sysctl.d", ".conf", F::SysctlConfig, "kernel parameters"},
+    {Direct, "usr/lib/sysctl.d", ".conf", F::SysctlConfig, "kernel parameters"},
+    {Direct, "usr/local/lib/sysctl.d", ".conf", F::SysctlConfig, "kernel parameters"},
     {Direct, "etc/acpi/events", "", F::AcpiEvent, "power event hook"},
     {Tree, "etc/acpi", ".sh", F::Executable, "power event hook"},
     {Direct, "etc/pm/config.d", "", F::Sourced, "sleep hook"},
@@ -155,6 +161,8 @@ constexpr std::array kPathRules = std::to_array<PathRule>({
     // Network events.
     {Tree, "etc/NetworkManager/dispatcher.d", "", F::Executable, "network event hook"},
     {Tree, "usr/lib/NetworkManager/dispatcher.d", "", F::Executable, "network event hook"},
+    {Tree, "etc/networkd-dispatcher", "", F::Executable, "network event hook"},
+    {Tree, "usr/lib/networkd-dispatcher", "", F::Executable, "network event hook"},
     {File, "etc/network/interfaces", "", F::NetworkInterfaces, "network event hook"},
     {Direct, "etc/network/interfaces.d", "", F::NetworkInterfaces, "network event hook"},
     {Direct, "etc/network/if-up.d", "", F::Executable, "network event hook"},
@@ -183,7 +191,9 @@ constexpr std::array kPathRules = std::to_array<PathRule>({
     {Direct, "etc/update-motd.d", "", F::Executable, "login script"},
     {File, "etc/profile", "", F::Sourced, "shell startup"},
     {Direct, "etc/profile.d", ".sh", F::Sourced, "shell startup"},
-    {Direct, "etc/profile.d", ".csh", F::CShell, "shell startup"},
+    {Direct, "etc/profile.d", ".csh", F::OtherShell, "shell startup"},
+    {Direct, "etc/fish/conf.d", ".fish", F::OtherShell, "shell startup"},
+    {Direct, "usr/share/fish/vendor_conf.d", ".fish", F::OtherShell, "shell startup"},
     {File, "etc/bash.bashrc", "", F::Sourced, "shell startup"},
     {File, "etc/bash.bash_logout", "", F::Sourced, "shell startup"},
     {Direct, "etc/bash_completion.d", "", F::Sourced, "shell startup"},
@@ -1204,6 +1214,42 @@ void extract_interfaces(std::string_view content, Collector& out) {
   }
 }
 
+// Kernel parameters that name a program the kernel starts as root. It splits
+// them at blanks, without quoting: kernel.core_pattern = |/usr/lib/x/dump %p
+void extract_sysctl(std::string_view content, Collector& out) {
+  for (const Line& l : physical_lines(content)) {
+    std::string_view text = trim(l.text);
+    if (text.starts_with('-')) {
+      text = trim(text.substr(1));  // "-key = value": errors do not matter
+    }
+    const std::size_t eq = text.find('=');
+    if (text.starts_with('#') || text.starts_with(';') || eq == std::string_view::npos) {
+      continue;
+    }
+    std::string key(trim(text.substr(0, eq)));
+    std::replace(key.begin(), key.end(), '/', '.');
+    std::string_view value = trim(text.substr(eq + 1));
+    const bool pattern = key == "kernel.core_pattern";
+    if ((!pattern && key != "kernel.modprobe" && key != "kernel.hotplug" &&
+         key != "kernel.poweroff_cmd") ||
+        (pattern && !value.starts_with('|'))) {
+      continue;
+    }
+    if (pattern) {
+      value.remove_prefix(1);
+    }
+    std::vector<std::string> argv;
+    while (!(value = trim(value)).empty()) {
+      const std::size_t end = std::min(value.find_first_of(" \t"), value.size());
+      argv.emplace_back(value.substr(0, end));
+      value.remove_prefix(end);
+    }
+    if (!argv.empty()) {
+      out.add_argv(argv, l.number);
+    }
+  }
+}
+
 void extract_acpi(std::string_view content, Collector& out) {
   for (const Line& l : physical_lines(content)) {
     const std::string_view text = trim(l.text);
@@ -1524,7 +1570,7 @@ bool is_command_list(Format format) noexcept {
     case Format::Executable:
     case Format::Sourced:
     case Format::Mixed:
-    case Format::CShell:
+    case Format::OtherShell:
       return false;
     default:
       return true;
@@ -1574,10 +1620,13 @@ Extraction extract_commands(Format format, std::string_view content,
     case Format::AcpiEvent:
       extract_acpi(content, out);
       break;
+    case Format::SysctlConfig:
+      extract_sysctl(content, out);
+      break;
     case Format::Executable:
     case Format::Sourced:
     case Format::Mixed:
-    case Format::CShell:
+    case Format::OtherShell:
       break;
   }
   return out.take();

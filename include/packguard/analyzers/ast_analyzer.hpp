@@ -43,6 +43,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -75,6 +76,12 @@ inline constexpr std::string_view kRuleSystemd = "AST-PERSIST-007";
 inline constexpr std::size_t kMaxScriptFindingsPerRulePerScript = 64;
 inline constexpr std::size_t kMaxScriptFindings = 4096;
 inline constexpr std::size_t kMaxScriptEvidenceBytes = 1024;
+
+// How the evidence begins of AST-NET-001 for text that is not known to be code,
+// and of AST-OBF-002 for code in the comments of the script (1.0.4).
+inline constexpr std::string_view kTextWithDownload =
+    "text with a command that downloads or decodes code and runs it";
+inline constexpr std::string_view kOwnTextRuns = "text of the script itself is executed";
 inline constexpr double kEntropyThreshold = 4.8;
 inline constexpr std::size_t kEntropyMinLength = 48;
 
@@ -111,6 +118,11 @@ struct ScriptAnalysisOptions {
   // them) and return the shell model of an analysed script.
   std::optional<std::span<const std::string_view>> only_rules;
   bool keep_model{false};
+  // Text of another script: files that it writes are not searched for code.
+  bool nested{false};
+  // Set: a download that is made executable, or stored in a path for which
+  // this is true, counts as executed (shell::FlowOptions).
+  std::function<bool(std::string_view path)> system_runs;
 };
 
 struct ScriptAnalysis {
@@ -151,7 +163,9 @@ struct ScriptResult {
   // 1.0.4: Unanalyzable because of a bound (size, nesting, nodes, time, model
   // or pattern-matching limits) or a NUL byte, not because of the syntax.
   bool limit_exceeded{false};
-  std::optional<shell::ScriptModel> model;  // with ScriptAnalysisOptions::keep_model
+  // With ScriptAnalysisOptions::keep_model: the model of the script, and
+  // those with other values of its variables (ScriptModel::alternatives).
+  std::vector<shell::ScriptModel> models;
 };
 
 // 1.0.4: the program a command hands to an interpreter inline (python -c,

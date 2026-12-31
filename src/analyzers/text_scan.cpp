@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <utility>
 
 #include <packguard/analyzers/text_scan.hpp>
 
@@ -304,6 +306,227 @@ Interpreter detect_interpreter(std::string_view source) {
     out.kind = InterpreterKind::Shell;
   }
   return out;
+}
+
+// --- shell commands in text -------------------------------------------------------------------
+
+namespace {
+
+constexpr std::size_t kMaxLineExcerpt = 300;
+
+bool is_blank(char c) noexcept {
+  return c == ' ' || c == '\t';
+}
+
+bool is_name_char(char c) noexcept {
+  return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-';
+}
+
+bool contains(std::string_view text, std::string_view needle) noexcept {
+  return text.find(needle) != std::string_view::npos;
+}
+
+template <std::size_t N>
+bool contains_any(std::string_view text, const std::array<std::string_view, N>& needles) {
+  return std::any_of(needles.begin(), needles.end(),
+                     [&](std::string_view n) { return contains(text, n); });
+}
+
+std::string line_excerpt(std::string_view line) {
+  while (!line.empty() && is_blank(line.front())) {
+    line.remove_prefix(1);
+  }
+  return printable_excerpt(line, kMaxLineExcerpt);
+}
+
+constexpr std::array<std::string_view, 4> kDecoderCalls = {"base64 -d", "base64 --decode",
+                                                           "openssl enc -d", "xxd -r"};
+
+// The code lines of a script in any language with '#' or '//' comments,
+// continued lines joined, lower case, without quotes and backslashes:
+// c""ur\l and "curl" both read curl.
+std::vector<std::string> plain_code_lines(std::string_view text) {
+  std::vector<std::string> out;
+  std::string line;
+  bool continued = false;
+  bool comment = false;
+  std::size_t start = 0;
+  while (start <= text.size()) {
+    const std::size_t nl = std::min(text.find('\n', start), text.size());
+    std::string_view raw = text.substr(start, nl - start);
+    start = nl + 1;
+    if (!continued) {
+      line.clear();
+      std::string_view t = raw;
+      while (!t.empty() && is_blank(t.front())) {
+        t.remove_prefix(1);
+      }
+      comment = t.starts_with("#") || t.starts_with("//");
+    }
+    continued = !comment && raw.ends_with('\\');  // a comment ends with its line
+    if (!comment) {
+      for (const char c : raw) {
+        if (c != '\'' && c != '"' && c != '\\') {
+          line.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+      }
+    }
+    if (continued && start <= text.size()) {
+      line.push_back(' ');
+      continue;
+    }
+    if (!comment && !line.empty()) {
+      out.push_back(std::move(line));
+      line.clear();
+    }
+    continued = false;
+  }
+  return out;
+}
+
+// Position of `name` used as a command word: no name character before it
+// ("/usr/bin/curl" counts), a blank after it.
+std::size_t find_command_word(std::string_view line, std::string_view name, std::size_t from = 0) {
+  for (std::size_t i = line.find(name, from); i != std::string_view::npos;
+       i = line.find(name, i + 1)) {
+    const bool left = i == 0 || (!is_name_char(line[i - 1]) && line[i - 1] != '.');
+    const std::size_t end = i + name.size();
+    if (left && end < line.size() && is_blank(line[end])) {
+      return i;
+    }
+  }
+  return std::string_view::npos;
+}
+
+// "nc -l -e /bin/sh 4444"
+std::optional<std::string> netcat_with_program(std::string_view line) {
+  for (const std::string_view tool : {"nc", "ncat", "netcat"}) {
+    const std::size_t at = find_command_word(line, tool);
+    if (at != std::string_view::npos && contains(line.substr(at), " -e ")) {
+      return std::string(tool) + " -e";
+    }
+  }
+  return std::nullopt;
+}
+
+constexpr std::array<std::string_view, 6> kFetchers = {"curl",   "wget", "wget2",
+                                                       "aria2c", "axel", "lwp-request"};
+
+std::size_t find_fetcher(std::string_view line, std::size_t from = 0) {
+  std::size_t best = std::string_view::npos;
+  for (const std::string_view f : kFetchers) {
+    best = std::min(best, find_command_word(line, f, from));
+  }
+  return best;
+}
+
+// Offset of a pipe into a shell: "| sh", "|bash -s", "| sudo /bin/dash".
+std::size_t find_pipe_to_shell(std::string_view line, std::size_t from = 0) {
+  for (std::size_t i = line.find('|', from); i != std::string_view::npos;
+       i = line.find('|', i + 1)) {
+    if (i + 1 < line.size() && line[i + 1] == '|') {
+      ++i;  // "||"
+      continue;
+    }
+    std::size_t j = i + 1;
+    for (;;) {
+      while (j < line.size() && (is_blank(line[j]) || line[j] == '&')) {
+        ++j;
+      }
+      std::size_t end = j;
+      while (end < line.size() && !is_blank(line[end]) &&
+             std::string_view(";|&()<>`,]}").find(line[end]) == std::string_view::npos) {
+        ++end;
+      }
+      const std::string_view word = basename_of(line.substr(j, end - j));
+      if (is_shell_name(word) || word == "zsh") {
+        return i;
+      }
+      if ((word == "sudo" || word == "env" || word == "exec" || word == "nohup") && end > j) {
+        j = end;
+        continue;
+      }
+      break;
+    }
+  }
+  return std::string_view::npos;
+}
+
+}  // namespace
+
+std::optional<std::string> download_to_shell(std::string_view text) {
+  static constexpr std::array<std::string_view, 12> kRunners = {
+      "sh -c",  "bash -c", "dash -c", "zsh -c", "ksh -c", "eval ",
+      "bash <", "sh <",    "source ", "zsh <",  ". <",    "su -c"};
+  for (const std::string& line : plain_code_lines(text)) {
+    for (std::size_t at = find_fetcher(line); at != std::string::npos;
+         at = find_fetcher(line, at + 1)) {
+      if (find_pipe_to_shell(line, at) != std::string_view::npos) {
+        return line_excerpt(line);
+      }
+      // bash -c "$(curl ...)", eval `wget ...`, bash <(curl ...)
+      std::size_t word = at;
+      while (word > 0 && (is_name_char(line[word - 1]) || line[word - 1] == '/')) {
+        --word;
+      }
+      while (word > 0 && is_blank(line[word - 1])) {
+        --word;
+      }
+      const std::string_view before = std::string_view(line).substr(0, word);
+      if ((before.ends_with("$(") || before.ends_with("<(") || before.ends_with("`")) &&
+          contains_any(before, kRunners)) {
+        return line_excerpt(line);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> download_mention(std::string_view text) {
+  for (const std::string& line : plain_code_lines(text)) {
+    for (const std::string_view f : kFetchers) {
+      if (find_command_word(line, f) != std::string_view::npos) {
+        return std::string(f);
+      }
+    }
+    for (const std::string_view device : {"/dev/tcp/", "/dev/udp/"}) {
+      if (contains(line, device)) {
+        return std::string(device);
+      }
+    }
+    if (auto netcat = netcat_with_program(line); netcat.has_value()) {
+      return netcat;
+    }
+    if (find_command_word(line, "socat") != std::string_view::npos) {
+      return "socat";
+    }
+    for (const std::string_view decoder : kDecoderCalls) {
+      if (contains(line, decoder)) {
+        return std::string(decoder);
+      }
+    }
+    if (find_pipe_to_shell(line) != std::string_view::npos) {
+      return "| sh";
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> remote_code(std::string_view text) {
+  if (auto line = download_to_shell(text); line.has_value()) {
+    return line;
+  }
+  for (const std::string& line : plain_code_lines(text)) {
+    const bool decoded = contains_any(line, kDecoderCalls) &&
+                         find_pipe_to_shell(line) != std::string_view::npos;
+    const bool socket = (contains(line, "/dev/tcp/") || contains(line, "/dev/udp/")) &&
+                        (contains(line, "sh -i") || contains(line, "0>&1") ||
+                         contains(line, "<&1") || find_pipe_to_shell(line) != std::string_view::npos);
+    if (decoded || socket || netcat_with_program(line).has_value()) {
+      return line_excerpt(line);
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace packguard::analyzers

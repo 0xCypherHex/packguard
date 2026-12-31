@@ -23,8 +23,11 @@
 # Rows added in 1.0.3 (fp-loop-eval-kernel, fp-glob-test, tp-loop-eval-*):
 # v100 is what 1.0.0 to 1.0.2 return (measured with 1.0.2), v101 what 1.0.3
 # requires; checks101 holds from 1.0.3 on. Rows added in 1.0.4 (*-autorun-*,
-# *-syntax-*, fp-glob-test-quoted): v100 is what 1.0.3 returns (measured),
-# v101 what 1.0.4 requires.
+# *-syntax-*, *-values-*, *-written-*, *-installed-*, *-chained-*, *-printf-*,
+# *-kept-*, tp-dash-echo, fp-null-output, fp-glob-test-quoted): v100 is what 1.0.3 returns
+# (measured), v101 what 1.0.4 requires.
+# 1.0.4 also raises tp-cron-dropin to CRITICAL (20 with 1.0.1 to 1.0.3): it reads the
+# job that the postinst writes.
 fixture	config	v100	v101	checks100	checks101	origin
 fp-blob-heredoc	default	10	10	-	AST-OBF-004=1;verdict:interactive=warn	apache2 preinst (fixup_conffiles base64)
 fp-own-initd-rename	default	20	0	-	AST-PERSIST-012=0	procps postrm restoreoldconffile
@@ -48,7 +51,7 @@ tp-ldpreload-env	default	20	20	-	AST-PERSIST-015=1	LD_PRELOAD in /etc/environmen
 tp-systemd-foreign	default	20	20	-	-	new unit in /etc/systemd/system + enable
 tp-dropin-core	default	20	20	-	-	drop-in for another package's ssh.service
 tp-template-foreign	default	10	10	-	AST-PERSIST-007=1	enable of an instance of a template the package does not ship
-tp-cron-dropin	default	20	20	-	AST-PERSIST-003=1	/etc/cron.d job running a download through sh
+tp-cron-dropin	default	20	30	-	AST-PERSIST-003=1;FS-PATH-001=1	/etc/cron.d job running a download through sh
 tp-own-initd-write	default	20	20	-	AST-PERSIST-012=1	new content written to its own init script
 tp-rename-into-initd	default	20	20	-	AST-PERSIST-012=1	rename from /var/tmp into /etc/init.d
 tp-script-conf	default	20	20	-	CONT-MAGIC-001=1	/etc/*.conf that is a #!/bin/sh script
@@ -106,3 +109,39 @@ tp-syntax-negated-group	default	0	30	-	AST-NET-001=1	download in a group after '
 tp-syntax-heredoc-indent	default	0	30	-	AST-NET-001=1	download in an indented here-document line
 tp-syntax-trap	default	0	30	-	AST-NET-001=1	download in the argument of trap
 gate-syntax-heredoc-pipe	default	30	2	-	error=internal_analyzer_unavailable	pipe that continues after a here-document: fails closed
+tp-autorun-variable	default	0	30	-	FS-PATH-001=1	service script: the download goes through a variable and a function
+tp-autorun-temporary-file	default	0	30	-	FS-PATH-001=1	service script: the download is stored, made executable and run
+tp-autorun-remote-shell	default	0	30	-	FS-PATH-001=1	service script: a shell on a network connection, with a named pipe
+tp-autorun-logged	default	0	30	-	FS-PATH-001=1	service script: the pipe to the shell is inside another pipe
+tp-values-branch	default	0	30	-	AST-NET-001=1	the branch that changes the name of the program does not run
+tp-values-function	default	0	30	-	AST-NET-001=1	a function changes the name of the program
+tp-values-setuid	default	0	20	-	AST-SEC-013=1	man-db postinst: chmod $mode, 6755 in one branch and 0755 in the other
+tp-syntax-alias	default	0	30	-	AST-NET-001=1	an alias, which dash expands in scripts
+tp-syntax-override	default	0	30	-	AST-NET-001=1	a function named echo makes $(echo true) print something else
+fp-values-branch	default	0	0	-	-	both branches set a harmless value
+tp-autorun-install-script	default	0	30	-	FS-PATH-001=1	a clean postinst that runs a script of the package, which downloads and runs code
+tp-autorun-core-pattern	default	0	30	-	FS-PATH-001=1	sysctl.d: the kernel runs a script of the package at every crash of a program
+tp-written-heredoc	default	0	30	-	AST-NET-001=1;AST-SEC-001=1	the postinst writes a script with a here-document and runs it
+tp-written-text	default	0	20	-	AST-NET-001=1	GNU sed runs the command after 1e; the text is reported
+tp-written-own-text	default	0	20	-	AST-OBF-002=1	the postinst runs what is in its comments
+fp-written-trigger	default	0	0	-	-	Ubuntu kernel image postinst: writes a trigger script and runs it
+tp-written-unit	default	0	30	-	FS-PATH-001=1	the postinst writes a D-Bus service that downloads and runs code
+tp-installed-hook	default	0	30	-	FS-PATH-001=1	the postinst links an example of the documentation as a kernel hook
+fp-installed-config	default	0	0	-	-	a postinst that writes and copies harmless settings
+tp-chained-copy	default	0	30	-	FS-PATH-001=1	the service runs a file that the postinst copies from the documentation
+tp-chained-scripts	default	0	30	-	FS-PATH-001=1;AST-NET-001=1	the preinst writes a script and the postinst runs it
+tp-chained-find	default	0	20	-	FS-PATH-001=1	find -exec cp puts a hidden kernel hook in place
+tp-chained-decoded	default	0	30	-	FS-PATH-001=1	the service runs what the postinst decodes from a data file
+tp-chained-download	default	0	30	-	FS-PATH-001=1	one service stores a download, another one runs it
+fp-chained-template	default	0	0	-	-	a postinst that fills in a harmless start script
+fp-printf-control	default	30	0	-	AST-OBF-001=0	git 2.47 git-sh-prompt: a printf with control characters is no hidden code
+tp-printf-letters	default	30	30	-	AST-OBF-001=1	a command written in octal
+fp-installed-python	default	0	0	-	-	pyenv postinst: py3compile copies nothing
+tp-kept-variable	default	0	30	-	AST-NET-001>=1	a download command in a variable, with a computed URL
+tp-kept-function	default	0	30	-	AST-NET-001>=1	a download command in the arguments of a function
+tp-kept-arguments	default	20	30	-	AST-NET-001>=1	a download command in the arguments of the script
+tp-dash-echo	default	0	30	-	AST-NET-001>=1	dash: echo decodes octal escapes without -e
+fp-kept-wrapper	default	0	0	-	-	functions and variables that run ordinary commands
+fp-kept-download	default	0	0	-	-	smartmontools update-smart-drivedb: downloads data with a tool in a variable
+fp-kept-callbacks	default	0	0	-	-	ubuntu-fan: callbacks and variables that stand for each other
+fp-null-output	default	0	0	-	-	mariadbd-safe: nc with its output to /dev/null is no download that runs

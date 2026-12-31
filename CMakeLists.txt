@@ -188,6 +188,8 @@ add_library(
   src/analyzers/bash_ast.cpp
   src/analyzers/bash_rewrite.cpp
   src/analyzers/text_scan.cpp
+  src/analyzers/shell_flow.cpp
+  src/analyzers/shell_kept.cpp
   src/analyzers/shell_model.cpp
   src/analyzers/ast_analyzer.cpp
   src/analyzers/finding_budget.cpp

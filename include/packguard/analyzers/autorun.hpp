@@ -18,19 +18,29 @@
 //      Phase 3 shell analyzer (Perl scripts with the Phase 4B one), follows
 //      the scripts of the same package they run, source or name, at any
 //      depth, and reports the results that are reliable outside install
-//      scripts.
+//      scripts. The scripts that install scripts run are read as well: what
+//      they do happens during the installation;
+//   4. what the scripts of the package write, copy or link (shell_flow.hpp)
+//      counts as a file of the package as well: in one of the locations, and
+//      wherever another file of the package uses its name. Moving a unit from
+//      the package to the postinst, or the code of a service to a data file
+//      that the postinst copies, must not hide it.
 //
 // What scan() reports (as FS-PATH-001, by fs_analyzer.cpp):
 //
-//   critical  downloaded or decoded data is executed, or a shell is attached
-//             to a network connection (AST-NET-001 / AST-OBF-001);
+//   critical  downloaded or decoded data is executed, or put where it runs,
+//             or a shell is attached to a network connection (AST-NET-001 /
+//             AST-OBF-001);
 //   high      a change that install scripts are reported for as critical
 //             (system_change_rules(): sudo rules, accounts, SSH keys, PAM,
 //             ld.so.preload, setuid programs, ...); a shell that executes the
 //             output of a program other than cat, find, sed and the like;
 //             inline interpreter code with network or process primitives in
-//             a configuration file; content the analyzers refuse because of
-//             its size, its nesting or a NUL byte (no distribution package
+//             a configuration file; an archive or a compressed file that a
+//             script unpacks where it runs; a file that downloads and runs
+//             code, when an install script copies files to such a place in a
+//             way that is not followed; content the analyzers refuse because
+//             of its size, its nesting or a NUL byte (no distribution package
 //             ships any);
 //   medium    a shell script that cannot be parsed and mentions a download, a
 //             decoder or a pipe into a shell; a session script that edits the
@@ -78,11 +88,12 @@ enum class Format : std::uint8_t {
   DpkgConfig,         // pre-invoke, post-invoke, status-logger
   NetworkInterfaces,  // up, post-up, pre-down, ... of ifupdown
   AcpiEvent,          // action=
+  SysctlConfig,       // kernel.core_pattern=|program and the like
   // Whole files of code.
   Executable,  // executed: the interpreter comes from the "#!" line
   Sourced,     // read by a shell: a "#!" line is only a comment
   Mixed,       // executed or sourced, depending on the caller
-  CShell,      // read by csh/tcsh, which no analyzer supports
+  OtherShell,  // read by csh or fish, which no analyzer supports
 };
 
 // Where a rule looks below its path.
@@ -151,7 +162,7 @@ inline constexpr std::size_t kMaxArgumentBytes = std::size_t{128} * 1024U;
 using EnvironmentReader = std::function<std::optional<std::string>(std::string_view path)>;
 
 // The commands of a configuration file; empty for Executable, Sourced, Mixed
-// and CShell. Never fails: lines the real reader would refuse are skipped or
+// and OtherShell. Never fails: lines the real reader would refuse are skipped or
 // read leniently.
 [[nodiscard]] Extraction extract_commands(Format format, std::string_view content,
                                           const EnvironmentReader& environment = {});
@@ -167,6 +178,7 @@ enum class IssueKind : std::uint8_t {
   CodeExecution,  // critical / high
   SystemChange,   // high / medium
   InlineCode,     // high
+  HiddenCode,     // critical / high: decoded or unpacked where it runs
   TooMuch,        // high: refused because of a limit
   Unparsable,     // medium: unsupported syntax that mentions a download
 };
@@ -177,7 +189,9 @@ enum class IssueKind : std::uint8_t {
 inline constexpr std::string_view kOriginMark = " [run by ";
 
 struct Issue {
-  std::uint32_t entry{0};  // the regular payload member that holds the code
+  // The regular member that holds the code: a payload file, or the install
+  // script that writes the file.
+  std::uint32_t entry{0};
   IssueKind kind{IssueKind::CodeExecution};
   Severity severity{Severity::High};
   Confidence confidence{Confidence::High};
@@ -223,13 +237,5 @@ using ContentReader = std::function<Result<std::optional<std::string>>(std::uint
 // fails (the workspace does not match the manifest).
 [[nodiscard]] Result<ScanResult> scan(const ingestion::PackageManifest& manifest,
                                       const ContentReader& read, const ScanOptions& options);
-
-// --- Text checks for content no parser accepts (exposed for tests) ------------------------
-
-// "curl ... | sh", "bash -c $(wget ...)" or the like on one line, after
-// removing quotes and backslashes; comment lines ('#', '//') are ignored.
-[[nodiscard]] std::optional<std::string> download_to_shell(std::string_view text);
-// A fetcher, raw socket, decoder or pipe into a shell anywhere in shell code.
-[[nodiscard]] std::optional<std::string> download_mention(std::string_view text);
 
 }  // namespace packguard::analyzers::autorun

@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -43,6 +44,18 @@ class TempDir {
 
  private:
   std::filesystem::path path_;
+};
+
+// The CPU time that this process has used since the object was made: for limits
+// that also hold on a busy machine.
+class CpuTime {
+ public:
+  [[nodiscard]] double seconds() const noexcept {
+    return static_cast<double>(std::clock() - start_) / static_cast<double>(CLOCKS_PER_SEC);
+  }
+
+ private:
+  std::clock_t start_{std::clock()};
 };
 
 inline void write_file(const std::filesystem::path& path, std::string_view content,

@@ -9,12 +9,14 @@
 #include <cstddef>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
 #include <utility>
 
 #include <packguard/analyzers/bash_rewrite.hpp>
+#include <packguard/analyzers/shell_kept.hpp>
 #include <packguard/analyzers/shell_model.hpp>
 
 namespace packguard::analyzers::shell {
@@ -30,17 +32,88 @@ constexpr std::size_t kMaxLiterals = 500'000;
 // collect_assigned_names(): bound and the "every name" marker past it.
 constexpr std::size_t kMaxAssignedNames = 500'000;
 constexpr std::string_view kAnyName = "*";
+constexpr std::string_view kBlanks = " \t\n";
 constexpr std::size_t kMaxBraceWords = 64;
 // Elements recorded per array assignment (the joined value is unbounded by
 // count, only by the word size limit).
 constexpr std::size_t kMaxArrayElements = 4096;
 constexpr std::size_t kMaxFileOps = 200'000;
+// How often printf uses its format again for more arguments.
+constexpr std::size_t kMaxPrintfPasses = 65'536;
+
+// Programs that the rules and the analysis of data look for. When a pattern
+// stands for several, it is taken for the first.
+constexpr std::array<std::string_view, 158> kPrograms = {
+    "curl", "wget", "wget2", "bash", "sh", "dash", "nc", "ncat", "netcat", "socat", "telnet",
+    "ftp", "tftp", "sftp", "scp", "ssh", "rsync", "git", "svn", "aria2c", "axel", "lynx", "w3m",
+    "ash", "ksh", "mksh", "zsh", "csh", "tcsh", "fish", "busybox", "python3", "python",
+    "python2", "perl", "ruby", "node", "php", "lua", "awk", "gawk", "base64", "base32",
+    "basenc", "xxd", "openssl", "gpg", "uudecode", "gunzip", "gzip", "zcat", "bunzip2", "bzip2",
+    "unxz", "xz", "zstd", "tar", "unzip", "env", "sudo", "su", "doas", "runuser", "exec",
+    "eval", "source", "command", "nohup", "nice", "ionice", "timeout", "setsid", "xargs",
+    "find", "chroot", "unshare", "nsenter", "setpriv", "systemd-run", "start-stop-daemon", "at",
+    "batch", "crontab", "trap", "cp", "mv", "ln", "install", "tee", "dd", "sed", "rm", "chmod",
+    "chown", "chgrp", "chattr", "setfacl", "setcap", "dpkg-statoverride", "dpkg-divert",
+    "systemctl", "service", "update-rc.d", "invoke-rc.d", "deb-systemd-invoke", "rc-update",
+    "chkconfig", "sysctl", "insmod", "modprobe", "useradd", "usermod", "userdel", "adduser",
+    "addgroup", "groupadd", "gpasswd", "passwd", "chpasswd", "chage", "visudo", "apt",
+    "apt-get", "aptitude", "dpkg", "dnf", "yum", "zypper", "pacman", "yay", "paru", "snap",
+    "flatpak", "pip", "pip3", "pipx", "uv", "npm", "npx", "pnpm", "yarn", "gem", "cargo", "go",
+    "composer", "conda", "setenforce", "aa-complain", "aa-disable", "aa-teardown",
+    "apparmor_parser", "auditctl", "iptables", "ip6tables", "nft", "ufw", "firewall-cmd",
+    "journalctl"};
+// Stands for $(...) and $((...)) in code whose values are not known.
+constexpr std::string_view kUnknownValue = "${_}";
 // 1.0.3: values of a `for` over a literal word list that are bound while its
 // body is modelled, and combinations of bound values one eval may expand to.
 constexpr std::size_t kMaxLoopValues = 64;
 constexpr std::size_t kMaxLoopCombinations = 64;
 
-using Env = std::map<std::string, std::optional<std::string>>;
+// Another value a variable may have at some point of the script.
+struct Possible {
+  enum class Kind : std::uint8_t { Known, Unknown, Unset };
+  Kind kind{Kind::Unknown};
+  std::string value;
+
+  friend bool operator==(const Possible&, const Possible&) = default;
+};
+
+Possible possible(const std::optional<std::string>& value) {
+  return value.has_value() ? Possible{Possible::Kind::Known, *value} : Possible{};
+}
+
+// What is known of a variable: its value after the last assignment in the
+// text (nullopt: not known), and the values it may have instead (1.0.4),
+// because that assignment is in a branch, a loop or a function, or because a
+// command writes the variable.
+struct Variable {
+  std::optional<std::string> value;
+  std::vector<Possible> others;
+  bool assigned{false};  // false: only `others` says anything about it
+};
+using Env = std::map<std::string, Variable>;
+
+// An assignment somewhere in a script, found before the script is modelled.
+struct Write {
+  std::uint32_t offset{0};
+  std::string name;
+  Possible value;
+};
+// A call of a function of the script, likewise.
+struct Call {
+  std::uint32_t offset{0};
+  std::string name;
+};
+
+// Values kept per variable besides the one of the text; more are "unknown".
+constexpr std::size_t kMaxOthers = 7;
+// Bounds on the work and the memory for possible values in one script: changes
+// of variables, and variables copied for nested code, which is read later with
+// the values they have where it runs.
+constexpr std::size_t kMaxVariableSteps = 500'000;
+constexpr std::size_t kMaxCopiedVariables = 1'000'000;
+// Words of the commands of one script that have the value of a variable.
+constexpr std::size_t kMaxSplitWords = 500'000;
 
 std::string_view basename_of(std::string_view path) noexcept {
   while (path.size() > 1 && path.back() == '/') {
@@ -116,11 +189,20 @@ std::optional<std::uint32_t> read_number(std::string_view s, std::size_t& i, int
   return value;
 }
 
-enum class EscapeStyle : std::uint8_t { AnsiC, Echo, Printf };
+enum class EscapeStyle : std::uint8_t {
+  AnsiC,       // $'...'
+  Echo,        // echo -e
+  Printf,      // the format of printf
+  Argument,    // %b
+  DashEcho,    // dash: echo and %b
+  DashPrintf,  // dash: the format of printf
+};
 
-// Shared backslash-escape decoder for $'...', echo -e / %b and printf formats.
-// Sets `stop` when an echo-style \c ends the output.
+// Shared backslash-escape decoder. Sets `stop` when a \c ends the output.
 std::string decode_escapes(std::string_view s, EscapeStyle style, bool& stop) {
+  const bool dash = style == EscapeStyle::DashEcho || style == EscapeStyle::DashPrintf;
+  const bool text =
+      style == EscapeStyle::Echo || style == EscapeStyle::Argument || style == EscapeStyle::DashEcho;
   std::string out;
   stop = false;
   for (std::size_t i = 0; i < s.size(); ++i) {
@@ -138,7 +220,12 @@ std::string decode_escapes(std::string_view s, EscapeStyle style, bool& stop) {
         break;
       case 'e':
       case 'E':
-        out.push_back('\x1b');
+        if (dash && c == 'E') {
+          out.push_back('\\');
+          out.push_back(c);
+        } else {
+          out.push_back('\x1b');
+        }
         break;
       case 'f':
         out.push_back('\f');
@@ -171,7 +258,7 @@ std::string decode_escapes(std::string_view s, EscapeStyle style, bool& stop) {
       case 'c':
         if (style == EscapeStyle::AnsiC && i + 1 < s.size()) {
           out.push_back(static_cast<char>(static_cast<unsigned char>(s[++i]) & 0x1FU));
-        } else if (style == EscapeStyle::Echo) {
+        } else if (text) {
           stop = true;
           return out;
         } else {
@@ -181,7 +268,7 @@ std::string decode_escapes(std::string_view s, EscapeStyle style, bool& stop) {
         break;
       case 'x': {
         std::size_t j = i + 1;
-        const auto v = read_number(s, j, 16, 2);
+        const auto v = dash ? std::nullopt : read_number(s, j, 16, 2);
         if (!v) {
           out.push_back('\\');
           out.push_back('x');
@@ -194,7 +281,7 @@ std::string decode_escapes(std::string_view s, EscapeStyle style, bool& stop) {
       case 'u':
       case 'U': {
         std::size_t j = i + 1;
-        const auto v = read_number(s, j, 16, c == 'u' ? 4 : 8);
+        const auto v = dash ? std::nullopt : read_number(s, j, 16, c == 'u' ? 4 : 8);
         if (!v) {
           out.push_back('\\');
           out.push_back(c);
@@ -206,8 +293,8 @@ std::string decode_escapes(std::string_view s, EscapeStyle style, bool& stop) {
       }
       default:
         if (c >= '0' && c <= '7') {
-          // AnsiC/Printf: \NNN; Echo: \0NNN.
-          std::size_t j = (style == EscapeStyle::Echo && c == '0') ? i + 1 : i;
+          // \NNN, and \0NNN where a text is decoded; echo -e knows that only.
+          std::size_t j = (text && c == '0') ? i + 1 : i;
           if (style == EscapeStyle::Echo && c != '0') {
             out.push_back('\\');
             out.push_back(c);
@@ -226,11 +313,36 @@ std::string decode_escapes(std::string_view s, EscapeStyle style, bool& stop) {
   return out;
 }
 
-std::size_t count_byte_escapes(std::string_view s) noexcept {
+// Byte escapes (\NNN, \0NNN, \xHH) that hide what a text says: those that
+// stand for a visible ASCII character or a blank, which a script can write as
+// it is. Control characters and bytes beyond ASCII are often written this way
+// for good reason, and no command is made of them: git evaluates the output of
+// a printf that sets its variables for SOH, STX and ESC (1.0.4). "\x" without
+// digits builds an escape for another decoder. Whatever the count, the
+// resulting text is analysed when it is known.
+std::size_t count_hiding_escapes(std::string_view s) noexcept {
+  const auto visible = [](const std::optional<std::uint32_t>& c) {
+    return c.has_value() && *c >= 0x20U && *c < 0x7FU;
+  };
   std::size_t n = 0;
   for (std::size_t i = 0; i + 1 < s.size(); ++i) {
-    if (s[i] == '\\' && (s[i + 1] == 'x' || (s[i + 1] >= '0' && s[i + 1] <= '7'))) {
-      ++n;
+    if (s[i] != '\\') {
+      continue;
+    }
+    const char c = s[i + 1];
+    if (c == 'x') {
+      std::size_t digits = i + 2;
+      const auto value = read_number(s, digits, 16, 2);
+      n += !value.has_value() || visible(value) ? 1U : 0U;
+      ++i;
+    } else if (c >= '0' && c <= '7') {
+      // echo and %b read "\0143" as \143, a printf format as \014 and "3".
+      std::size_t digits = i + 1;
+      std::size_t after_zero = i + 2;
+      n += visible(read_number(s, digits, 8, 3)) ||
+                   (c == '0' && visible(read_number(s, after_zero, 8, 3)))
+               ? 1U
+               : 0U;
       ++i;
     }
   }
@@ -344,7 +456,8 @@ std::optional<std::string> expand_tr_set(std::string_view set) {
 
 // --- printf ------------------------------------------------------------------------
 
-std::optional<std::string> run_printf(const std::vector<Word>& args, std::size_t max_bytes) {
+std::optional<std::string> run_printf(const std::vector<Word>& args, std::size_t max_bytes,
+                                      bool dash) {
   if (args.empty()) {
     return std::nullopt;
   }
@@ -358,7 +471,11 @@ std::optional<std::string> run_printf(const std::vector<Word>& args, std::size_t
   const std::string& format = args[first].text;
   std::size_t next = first + 1;
   std::string out;
-  for (int pass = 0; pass < 1024; ++pass) {
+  bool ends = false;  // \c in an argument for %b
+  for (std::size_t pass = 0;; ++pass) {
+    if (pass >= kMaxPrintfPasses) {
+      return std::nullopt;
+    }
     bool consumed = false;
     for (std::size_t i = 0; i < format.size(); ++i) {
       const char c = format[i];
@@ -368,6 +485,10 @@ std::optional<std::string> run_printf(const std::vector<Word>& args, std::size_t
         std::size_t len = 2;
         if (i + 1 < format.size()) {
           const char e = format[i + 1];
+          if (e == '%') {  // no escape: "\%s" is a backslash and the argument
+            out.push_back('\\');
+            continue;
+          }
           if (e == 'x') {
             len = 2;
             while (len < 4 && i + len < format.size() && hex_value(format[i + len]) >= 0) {
@@ -388,7 +509,8 @@ std::optional<std::string> run_printf(const std::vector<Word>& args, std::size_t
           }
         }
         bool stop = false;
-        out += decode_escapes(std::string_view(format).substr(j, len), EscapeStyle::Printf, stop);
+        out += decode_escapes(std::string_view(format).substr(j, len),
+                              dash ? EscapeStyle::DashPrintf : EscapeStyle::Printf, stop);
         i += len - 1;
         continue;
       }
@@ -446,7 +568,8 @@ std::optional<std::string> run_printf(const std::vector<Word>& args, std::size_t
           break;
         case 'b': {
           bool stop = false;
-          piece = decode_escapes(arg, EscapeStyle::Echo, stop);
+          piece = decode_escapes(arg, dash ? EscapeStyle::DashEcho : EscapeStyle::Argument, stop);
+          ends = ends || stop;
           break;
         }
         case 'c':
@@ -479,6 +602,9 @@ std::optional<std::string> run_printf(const std::vector<Word>& args, std::size_t
       i = j;
       if (out.size() > max_bytes) {
         return std::nullopt;
+      }
+      if (ends) {
+        return out;
       }
     }
     if (!consumed || next >= args.size()) {
@@ -555,6 +681,44 @@ rules::ScriptScope scope_of(ScriptKind kind) noexcept {
       return rules::ScriptScope::ArchPkgbuild;
   }
   return rules::ScriptScope::DebianMaintainer;
+}
+
+bool glob_matches(std::string_view pattern, std::string_view name) noexcept {
+  if (name.starts_with('.') && !pattern.starts_with('.')) {
+    return false;
+  }
+  std::size_t p = 0;
+  std::size_t n = 0;
+  std::size_t star = std::string_view::npos;
+  std::size_t resume = 0;
+  while (n < name.size()) {
+    if (p < pattern.size() && pattern[p] == '*') {
+      star = p++;
+      resume = n;
+      continue;
+    }
+    std::size_t next = p + 1;
+    bool one = p < pattern.size() && (pattern[p] == '?' || pattern[p] == name[n]);
+    if (p < pattern.size() && pattern[p] == '[') {
+      if (const std::size_t close = pattern.find(']', p + 2); close != std::string_view::npos) {
+        one = true;
+        next = close + 1;
+      }
+    }
+    if (one) {
+      p = next;
+      ++n;
+    } else if (star != std::string_view::npos) {
+      p = star + 1;
+      n = ++resume;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.size() && pattern[p] == '*') {
+    ++p;
+  }
+  return p == pattern.size();
 }
 
 std::string decode_ansi_c(std::string_view body) {
@@ -743,6 +907,10 @@ std::optional<std::vector<std::string>> brace_expand(std::string_view text, std:
   return std::nullopt;
 }
 
+bool is_known_program(std::string_view path) noexcept {
+  return std::find(kPrograms.begin(), kPrograms.end(), basename_of(path)) != kPrograms.end();
+}
+
 bool is_shell(std::string_view base) noexcept {
   constexpr std::array<std::string_view, 12> kShells = {
       "sh", "bash", "dash", "ash", "ksh", "ksh93", "mksh", "zsh", "posh", "yash", "rbash", "lksh"};
@@ -794,7 +962,49 @@ const Word* shell_command_string(const Command& command) noexcept {
   return nullptr;
 }
 
+bool starts_shell(const Command& command) noexcept {
+  const std::string_view b = command.base;
+  if (b == "sudo" || b == "doas") {  // still there: no command follows
+    return has_opt(command.args, {"--shell", "--login"}) || has_short_flag(command.args, 's') ||
+           has_short_flag(command.args, 'i');
+  }
+  // The short options that take a value, and the operands before a command.
+  struct Starter {
+    std::string_view name;
+    std::string_view with_value;
+    std::size_t operands;
+  };
+  static constexpr std::array<Starter, 7> kStarters = {{{"su", "sgGwT", 1},
+                                                        {"runuser", "sgGwTu", 1},
+                                                        {"newgrp", "", 1},
+                                                        {"chroot", "", 1},
+                                                        {"unshare", "RwSG", 0},
+                                                        {"nsenter", "tSG", 0},
+                                                        {"script", "IOBTmoE", 1}}};
+  const auto* starter = std::find_if(kStarters.begin(), kStarters.end(),
+                                     [&](const Starter& s) { return s.name == b; });
+  if (starter == kStarters.end()) {
+    return false;
+  }
+  std::size_t operands = 0;
+  for (std::size_t i = 0; i < command.args.size(); ++i) {
+    const std::string& a = command.args[i].text;
+    if (a == "-c" || a.starts_with("--command") || a.starts_with("--session-command")) {
+      return false;
+    }
+    if (a.size() == 2 && a[0] == '-' && starter->with_value.find(a[1]) != std::string_view::npos) {
+      ++i;
+    } else if (!a.starts_with('-')) {
+      ++operands;
+    }
+  }
+  return operands <= starter->operands;
+}
+
 bool shell_reads_stdin(const Command& command) noexcept {
+  if (starts_shell(command)) {
+    return true;
+  }
   if (!is_shell(command.base) || shell_command_string(command) != nullptr) {
     return false;
   }
@@ -821,6 +1031,14 @@ bool shell_reads_stdin(const Command& command) noexcept {
   return true;
 }
 
+bool is_compressor(std::string_view base) noexcept {
+  static constexpr std::array<std::string_view, 25> kTools = {
+      "gzip",   "gunzip",  "zcat",    "bzip2", "bunzip2", "bzcat",  "xz",    "unxz",  "xzcat",
+      "lzma",   "unlzma",  "lzcat",   "zstd",  "unzstd",  "zstdcat", "lz4",  "unlz4", "lz4cat",
+      "lzop",   "pigz",    "unpigz",  "pbzip2", "brotli", "unbrotli", "gzcat"};
+  return std::find(kTools.begin(), kTools.end(), base) != kTools.end();
+}
+
 bool is_decoder(const Command& c) noexcept {
   const std::string_view b = c.base;
   const auto decompress =
@@ -832,18 +1050,19 @@ bool is_decoder(const Command& c) noexcept {
   if (b == "xxd") {
     return has_opt(c.args, {"-r", "-revert"}) || has_short_flag(c.args, 'r');
   }
-  if (b == "uudecode" || b == "rev" || b == "gunzip" || b == "zcat" || b == "bunzip2" ||
-      b == "bzcat" || b == "unxz" || b == "xzcat" || b == "unlzma" || b == "lzcat" ||
-      b == "unzstd" || b == "zstdcat" || b == "lz4cat" || b == "unlz4") {
+  if (b == "uudecode" || b == "rev") {
     return true;
   }
-  if (b == "gzip" || b == "bzip2" || b == "xz" || b == "lzma" || b == "zstd" || b == "lz4" ||
-      b == "lzop" || b == "pigz" || b == "pbzip2" || b == "brotli") {
-    return decompress;
+  if (is_compressor(b)) {
+    return decompress || b.starts_with("un") || b.ends_with("cat") || b == "gunzip" ||
+           b == "bunzip2";
   }
   if (b == "openssl") {
     // openssl enc -d, openssl base64 -d, openssl aes-256-cbc -d, ...
     return has_opt(c.args, {"-d"});
+  }
+  if (b == "gpg" || b == "gpg2") {
+    return has_opt(c.args, {"-d", "--decrypt"});
   }
   if (b == "tr" && c.args.size() >= 2 && c.args[0].text.find('-') != std::string::npos &&
       c.args[0].text != c.args[1].text) {
@@ -861,14 +1080,14 @@ bool is_decoder(const Command& c) noexcept {
   if (b == "printf" && !c.args.empty()) {
     std::size_t escapes = 0;
     for (const Word& w : c.args) {
-      escapes += count_byte_escapes(w.text);
+      escapes += count_hiding_escapes(w.text);
     }
     return escapes >= 3;
   }
-  if (b == "echo" && has_short_flag(c.args, 'e')) {
+  if (b == "echo" && (c.dash || has_short_flag(c.args, 'e'))) {
     std::size_t escapes = 0;
     for (const Word& w : c.args) {
-      escapes += count_byte_escapes(w.text);
+      escapes += count_hiding_escapes(w.text);
     }
     return escapes >= 3;
   }
@@ -884,9 +1103,13 @@ std::optional<std::string> static_stdout(const Command& c, const std::optional<s
   std::optional<std::string> out;
   if (b == "echo") {
     bool newline = true;
-    bool escapes = false;
+    bool escapes = c.dash;
     std::size_t i = 0;
-    for (; i < c.args.size(); ++i) {
+    if (c.dash && !c.args.empty() && c.args[0].text == "-n") {
+      newline = false;
+      ++i;
+    }
+    for (; !c.dash && i < c.args.size(); ++i) {
       const std::string& a = c.args[i].text;
       if (a.size() < 2 || a[0] != '-' || a.find_first_not_of("neE", 1) != std::string::npos) {
         break;
@@ -909,7 +1132,7 @@ std::optional<std::string> static_stdout(const Command& c, const std::optional<s
     }
     if (escapes) {
       bool stop = false;
-      text = decode_escapes(text, EscapeStyle::Echo, stop);
+      text = decode_escapes(text, c.dash ? EscapeStyle::DashEcho : EscapeStyle::Echo, stop);
       newline = newline && !stop;
     }
     if (newline) {
@@ -917,7 +1140,7 @@ std::optional<std::string> static_stdout(const Command& c, const std::optional<s
     }
     out = std::move(text);
   } else if (b == "printf") {
-    out = run_printf(c.args, max_bytes);
+    out = run_printf(c.args, max_bytes, c.dash);
   } else if (b == "cat") {
     if (c.args.empty() || (c.args.size() == 1 && c.args[0].text == "-")) {
       out = input;
@@ -1078,6 +1301,25 @@ struct NestedRequest {
   std::uint32_t command{kNone};
   // The text of `...`: the code belongs to this substitution (1.0.4).
   std::uint32_t substitution{kNone};
+  // Code with values that are not known: sh -c "curl $URL | sh" (1.0.4). The
+  // shell runs what those values add to it, so the command stays computed
+  // code for the analyzer; what is written in the script is read as well, on
+  // a budget of its own and without an error when that is not possible.
+  bool partial{false};
+  bool over_budget{false};  // too many before it: it is not read
+};
+
+// The nested code found so far, in the order it is read: `partial` comes
+// last, so that it never takes the budget of code that is known.
+struct NestedQueue {
+  std::vector<NestedRequest> known;
+  std::vector<NestedRequest> partial;
+  // The files that the script writes and runs, one place for each: it is
+  // filled when the command that runs the file is read, which says what the
+  // variables are. They come after everything else (WrittenCode::command).
+  std::span<const WrittenCode> files;
+  std::multimap<std::uint32_t, std::size_t> runs;  // command -> index in `files`
+  std::vector<std::optional<NestedRequest>> written;
 };
 
 // The text between backquotes once more: the shell removes the backslash of
@@ -1141,6 +1383,17 @@ struct LoopFacts {
   bool nameref_or_attributes{false};
   bool ifs{false};
   std::set<std::string> functions;  // a call may write the variable (dynamic scope)
+  std::map<std::string, Word> aliases;  // alias NAME=VALUE (1.0.4)
+  // Per function, the global variables it writes and the functions it calls;
+  // per variable, every value it gets anywhere in the script (1.0.4).
+  std::map<std::string, std::map<std::string, std::vector<Possible>>> effects;
+  std::map<std::string, std::set<std::string>> calls;
+  // The same with the functions it calls, at any depth: made at its first call.
+  std::map<std::string, std::vector<std::pair<std::string, Possible>>> all_effects;
+  std::map<std::string, std::vector<Possible>> values;
+  std::size_t steps{0};
+  std::size_t copied{0};
+  std::size_t words{0};
   std::vector<LoopResolution> resolutions;
 };
 
@@ -1408,9 +1661,9 @@ class Builder {
  public:
   Builder(const ParsedScript& script, ScriptKind kind, const ModelLimits& limits,
           ScriptModel& model, std::vector<std::uint32_t>& subst_depth_of,
-          std::vector<NestedRequest>& queue, const std::set<std::string>& assigned,
-          LoopFacts& facts, std::uint32_t origin, std::uint32_t depth, Env env, Context context,
-          std::string function)
+          NestedQueue& queue, const std::set<std::string>& assigned, LoopFacts& facts,
+          std::uint32_t origin, std::uint32_t depth, Env env, Context context,
+          std::string function, Alternative alternative, bool partial = false)
       : s_(script),
         kind_(kind),
         limits_(limits),
@@ -1423,12 +1676,18 @@ class Builder {
         depth_(depth),
         env_(std::move(env)),
         ctx_(context),
-        function_(std::move(function)) {}
+        function_(std::move(function)),
+        partial_(partial),
+        alternative_(alternative) {}
 
-  void run() { visit_body(s_.root()); }
+  void run() {
+    find_writes();
+    visit_body(s_.root());
+  }
 
   // The code of substitution `index`, read from its unescaped text.
   void run_substitution(std::uint32_t index, std::uint32_t owner) {
+    find_writes();
     open_substitutions_.push_back(index);
     subst_depth_ = 1;
     subst_owner_ = owner;
@@ -1444,6 +1703,20 @@ class Builder {
         std::all_of(shape.begin(), shape.end(), [](const auto& s) { return s.size() == 1; })) {
       m_.substitutions[index].stages = shape;
     }
+  }
+
+  // A command whose words are kept elsewhere in the script; its index.
+  std::uint32_t add_kept(Command c) {
+    const std::uint32_t idx = reserve_command();
+    if (idx != kNone) {
+      c.origin = origin_;
+      identify(c);
+      m_.commands[idx] = std::move(c);
+      derive_file_ops(idx);
+      extract_nested(idx);
+      read_written_files(idx);
+    }
+    return idx;
   }
 
   [[nodiscard]] const std::optional<std::string>& failure() const noexcept { return failure_; }
@@ -1571,7 +1844,7 @@ class Builder {
       case NodeKind::VariableAssignments: {
         // Followed by a redirection and a command, they are its environment.
         const auto attached = take_attachment(node);
-        Env saved = env_;
+        const std::size_t mark = log_.size();
         if (kind(node) == NodeKind::VariableAssignment) {
           visit_assignment(node, false);
         } else {
@@ -1584,7 +1857,7 @@ class Builder {
         if (!attached.has_value()) {
           return {};
         }
-        env_ = std::move(saved);
+        undo(mark);
         const std::uint32_t idx = visit_trailing(*attached->pending, *attached->trailing);
         return idx == kNone ? Outline{} : Outline{{idx}};
       }
@@ -1595,8 +1868,10 @@ class Builder {
         for (const Child& c : children(node)) {
           if (ts_node_is_named(c.node)) {
             const Word w = eval_word(c.node);
+            note_subscript(c.node, w);
             if (is_identifier(w.text)) {
-              env_[w.text] = std::string{};
+              set_variable(w.text, std::string{});
+              add_possible(w.text, Possible{Possible::Kind::Unset, {}});  // ${x-default}
             }
           }
         }
@@ -1605,11 +1880,27 @@ class Builder {
         visit_function(node);
         return {};
       case NodeKind::Subshell: {
-        Env saved = env_;
+        const std::size_t mark = log_.size();
         visit_body(node);
-        env_ = std::move(saved);
+        undo(mark);
         break;
       }
+      case NodeKind::IfStatement:
+        visit_if(node);
+        break;
+      case NodeKind::WhileStatement:
+      case NodeKind::CStyleForStatement: {
+        possible_in_loop(node);
+        const std::size_t mark = log_.size();
+        ++rounds_;
+        visit_generic(node);
+        --rounds_;
+        keep_earlier_values(mark);
+        break;
+      }
+      case NodeKind::List:
+        visit_list(node);
+        break;
       case NodeKind::ForStatement:
         visit_for(node);
         break;
@@ -1629,37 +1920,470 @@ class Builder {
   // (if/while/case/test/arithmetic/...), so every command in it is recorded.
   void visit_generic(TSNode node) {
     for (const Child& c : children(node)) {
+      if (ts_node_is_named(c.node) && !failure_.has_value()) {
+        visit_child(c.node);
+      }
+    }
+  }
+
+  // unset 'a[$(cmd)]', [ -v 'a[$(cmd)]' ], declare 'a[$(cmd)]=x': Bash runs
+  // cmd to know the element. These are no commands of the model, so the text is
+  // kept as a value of `a`, for those who look for code in text.
+  void note_subscript(TSNode node, const Word& w) {
+    const std::size_t open = w.is_static ? w.text.find('[') : std::string::npos;
+    if (open == std::string::npos || (w.text.find("$(", open) == std::string::npos &&
+                                      w.text.find('`', open) == std::string::npos) ||
+        m_.assignments.size() >= kMaxLiterals) {
+      return;
+    }
+    Assignment a;
+    a.name = w.text.substr(0, open);
+    a.value = w;
+    a.context = ctx_;
+    a.offset = start(node);
+    a.origin = origin_;
+    m_.assignments.push_back(std::move(a));
+  }
+
+  void visit_child(TSNode node) {
+    const NodeKind k = kind(node);
+    if (k == NodeKind::CaseItem) {
+      const std::size_t mark = log_.size();
+      ++branches_;
+      visit_generic(node);
+      --branches_;
+      keep_earlier_values(mark);
+    } else if (k == NodeKind::DoGroup || k == NodeKind::ElifClause || k == NodeKind::ElseClause) {
+      visit_generic(node);
+    } else if (is_statement_kind(k)) {
+      visit_statement(node);
+    } else if (is_word_kind(k)) {
+      note_subscript(node, eval_word(node));
+    } else if (k == NodeKind::HeredocRedirect) {
+      // A here-document outside a redirected statement: still evaluate
+      // its body (command substitutions in it run) and continuations.
+      Pending ignored;
+      std::optional<TSNode> pipeline;
+      std::vector<TSNode> tail;
+      Trailing words;
+      eval_heredoc(node, ignored, pipeline, tail, words);
+      if (pipeline.has_value()) {
+        visit_generic(*pipeline);
+      }
+      for (const TSNode t : tail) {
+        static_cast<void>(visit_statement(t));
+      }
+    } else if (k != NodeKind::Comment && k != NodeKind::HeredocBody) {
+      visit_generic(node);
+    }
+  }
+
+  // --- assignments of the whole script (1.0.4) --------------------------------------------------
+
+  // Every node below `root`, in the order of the text.
+  template <typename F>
+  static void each_node(TSNode root, F&& f) {
+    bash::TreeCursor cursor(root);
+    for (;;) {
+      f(cursor.node());
+      if (cursor.first_child()) {
+        continue;
+      }
+      while (!cursor.next_sibling()) {
+        if (!cursor.parent()) {
+          return;
+        }
+      }
+    }
+  }
+
+  // Fills writes_, and tells facts_ what this script and its functions write.
+  void find_writes() {
+    struct Body {
+      std::string name;
+      std::uint32_t first{0};
+      std::uint32_t last{0};
+      std::set<std::string> locals;
+    };
+    std::vector<Body> bodies;
+    std::vector<std::size_t> open;  // bodies around the current node
+    std::vector<Call> calls;
+    replaying_ = true;
+    each_node(s_.root(), [&](TSNode node) {
+      while (!open.empty() && bodies[open.back()].last <= start(node)) {
+        open.pop_back();
+      }
+      const NodeKind k = kind(node);
+      if (k == NodeKind::FunctionDefinition) {
+        for (const Child& c : children(node)) {
+          if (c.field != nullptr && std::strcmp(c.field, "name") == 0) {
+            open.push_back(bodies.size());
+            bodies.push_back(
+                Body{std::string(text(c.node).substr(0, 256)), start(node), end(node), {}});
+          }
+        }
+      } else if (k == NodeKind::VariableAssignment) {
+        find_assignment(node);
+      } else if (k == NodeKind::ForStatement) {
+        for (const Child& c : children(node)) {
+          if (kind(c.node) == NodeKind::VariableName) {
+            writes_.push_back(Write{start(c.node), std::string(text(c.node)), Possible{}});
+          }
+        }
+      } else if (k == NodeKind::Command) {
+        find_command(node, calls);
+      } else if (k == NodeKind::DeclarationCommand && !open.empty() &&
+                 !text(node).starts_with("export") && !text(node).starts_with("readonly")) {
+        for (const Child& c : children(node)) {
+          bodies[open.back()].locals.insert(declared_name(c.node));
+        }
+      }
+    });
+    replaying_ = false;
+    std::stable_sort(writes_.begin(), writes_.end(), before<Write>);
+    for (const Write& w : writes_) {
+      keep(facts_.values[w.name], w.value);
+    }
+    if (!bodies.empty()) {
+      facts_.all_effects.clear();
+    }
+    for (const Body& body : bodies) {
+      std::map<std::string, std::vector<Possible>>& effects = facts_.effects[body.name];
+      for (auto w = std::lower_bound(writes_.begin(), writes_.end(), Write{body.first, {}, {}},
+                                     before<Write>);
+           w != writes_.end() && w->offset < body.last; ++w) {
+        ++facts_.steps;
+        if (body.locals.count(w->name) == 0) {
+          keep(effects[w->name], w->value);
+        }
+      }
+      for (auto c = std::lower_bound(calls.begin(), calls.end(), Call{body.first, {}},
+                                     before<Call>);
+           c != calls.end() && c->offset < body.last; ++c) {
+        ++facts_.steps;
+        facts_.calls[body.name].insert(c->name);
+      }
+    }
+  }
+
+  template <typename T>
+  static bool before(const T& a, const T& b) noexcept {
+    return a.offset < b.offset;
+  }
+
+  static void keep(std::vector<Possible>& values, const Possible& value) {
+    if (std::find(values.begin(), values.end(), value) != values.end()) {
+      return;
+    }
+    if (values.size() <= kMaxOthers) {
+      values.push_back(value);
+    } else {
+      values.back() = Possible{};
+    }
+  }
+
+  std::string declared_name(TSNode node) const {
+    for (const Child& c : children(node)) {
+      if (kind(c.node) == NodeKind::VariableName) {
+        return std::string(text(c.node));
+      }
+    }
+    return std::string(text(node).substr(0, 256));
+  }
+
+  void find_assignment(TSNode node) {
+    std::string name;
+    std::optional<TSNode> value;
+    bool plain = true;  // no subscript, no "+=", no array
+    for (const Child& c : children(node)) {
+      const NodeKind k = kind(c.node);
+      if (k == NodeKind::VariableName) {
+        name = std::string(text(c.node));
+      } else if (k == NodeKind::Subscript) {
+        name = declared_name(c.node);
+        plain = false;
+      } else if (is_word_kind(k)) {
+        value = c.node;
+      } else if (text(c.node) != "=") {
+        plain = false;
+      }
+    }
+    Possible known;
+    if (plain && !value.has_value()) {
+      known = Possible{Possible::Kind::Known, {}};
+    } else if (plain && is_literal_word(*value)) {
+      known = Possible{Possible::Kind::Known, eval_word(*value).text};
+    }
+    writes_.push_back(Write{start(node), std::move(name), std::move(known)});
+  }
+
+  // read, printf -v and the like; calls of functions of the script.
+  void find_command(TSNode node, std::vector<Call>& calls) {
+    std::string name;
+    std::vector<std::string_view> words;
+    for (const Child& c : children(node)) {
+      if (kind(c.node) == NodeKind::CommandName) {
+        name = std::string(text(c.node).substr(0, 256));
+      } else if (!name.empty() && is_word_kind(kind(c.node))) {
+        words.push_back(text(c.node));
+      }
+    }
+    if (facts_.functions.count(name) != 0) {
+      calls.push_back(Call{start(node), name});
+    }
+    if (is_variable_writer(name)) {
+      for (const std::string_view w : words) {
+        if (is_identifier(w)) {
+          writes_.push_back(Write{start(node), std::string(w), Possible{}});
+        }
+      }
+    }
+  }
+
+  static bool is_variable_writer(std::string_view name) noexcept {
+    return name == "read" || name == "mapfile" || name == "readarray" || name == "getopts" ||
+           name == "printf";
+  }
+
+  // Variables a command changes without an assignment.
+  void note_written(const Command& c) {
+    if (facts_.effects.count(c.name.text) != 0) {
+      call_function(c.name.text);
+    } else if (c.base == "eval" && all_static(c.args)) {
+      std::string code;
+      for (const Word& w : c.args) {
+        code += w.text + " ";
+      }
+      note_assignments(code);
+    } else if (c.base == "printf") {
+      for (std::size_t i = 0; i + 1 < c.args.size() && c.args[i].text.starts_with("-v"); ++i) {
+        const bool attached = c.args[i].text.size() > 2;
+        const std::string name = attached ? c.args[i].text.substr(2) : c.args[i + 1].text;
+        Command plain = c;
+        plain.args.erase(plain.args.begin(),
+                         plain.args.begin() + static_cast<std::ptrdiff_t>(attached ? i + 1 : i + 2));
+        add_possible(name, possible(static_stdout(plain, std::nullopt, limits_.max_static_output)));
+        break;
+      }
+    } else if (is_variable_writer(c.base)) {
+      std::vector<std::string> names;
+      for (const Word& w : c.args) {
+        if (is_identifier(w.text)) {
+          names.push_back(w.text);
+        }
+      }
+      // read x <<E: the first line, without the blanks around it.
+      Possible value;
+      if (c.base == "read" && names.size() == 1 && c.stdin_text.has_value()) {
+        const std::string line = c.stdin_text->substr(0, c.stdin_text->find('\n'));
+        const std::size_t first = std::min(line.find_first_not_of(" \t"), line.size());
+        const std::size_t last = line.find_last_not_of(" \t");
+        value = Possible{Possible::Kind::Known,
+                         last == std::string::npos ? std::string{}
+                                                   : line.substr(first, last + 1 - first)};
+      }
+      for (const std::string& name : names) {
+        add_possible(name, value);
+      }
+    }
+  }
+
+  void call_function(const std::string& name) {
+    const auto [entry, first] = facts_.all_effects.try_emplace(name);
+    if (first) {
+      std::vector<std::string> todo{name};
+      std::set<std::string> seen;
+      while (!todo.empty() && facts_.steps <= kMaxVariableSteps) {
+        const std::string f = std::move(todo.back());
+        todo.pop_back();
+        if (!seen.insert(f).second) {
+          continue;
+        }
+        ++facts_.steps;
+        if (const auto effects = facts_.effects.find(f); effects != facts_.effects.end()) {
+          for (const auto& [variable, values] : effects->second) {
+            facts_.steps += values.size();
+            for (const Possible& value : values) {
+              entry->second.emplace_back(variable, value);
+            }
+          }
+        }
+        if (const auto calls = facts_.calls.find(f); calls != facts_.calls.end()) {
+          todo.insert(todo.end(), calls->second.begin(), calls->second.end());
+        }
+      }
+    }
+    ++facts_.steps;
+    if (facts_.steps > kMaxVariableSteps) {
+      limit("too many values of variables");
+      return;
+    }
+    for (const auto& [variable, value] : entry->second) {
+      add_possible(variable, value);
+    }
+  }
+
+  // NAME=word in code that is modelled later: eval 'c=curl'.
+  void note_assignments(std::string_view code) {
+    for (std::size_t eq = code.find('='); eq != std::string_view::npos; eq = code.find('=', eq + 1)) {
+      std::size_t from = eq;
+      while (from > 0 && (std::isalnum(static_cast<unsigned char>(code[from - 1])) != 0 ||
+                          code[from - 1] == '_')) {
+        --from;
+      }
+      const std::string name(code.substr(from, eq - from));
+      if (!is_identifier(name)) {
+        continue;
+      }
+      const std::size_t stop = std::min(code.find_first_of(" \t\n;|&()<>", eq + 1), code.size());
+      const std::string_view value = code.substr(eq + 1, stop - eq - 1);
+      const bool plain = value.find_first_of("$`\\\"'*?[{~") == std::string_view::npos;
+      add_possible(name, plain ? Possible{Possible::Kind::Known, std::string(value)} : Possible{});
+    }
+  }
+
+  // --- branches and loops (1.0.4) -------------------------------------------------------------
+  //
+  // The model follows the text: after "c=curl; if x; then c=true; fi", $c is
+  // "true". What it can be instead is kept with the variable, and further
+  // models of the script use those values (ScriptModel::alternatives).
+
+  void remember(const std::string& name) {
+    const auto it = env_.find(name);
+    log_.push_back(Change{name, it == env_.end() ? std::nullopt : std::optional(it->second)});
+  }
+
+  void set_variable(const std::string& name, std::optional<std::string> value) {
+    remember(name);
+    if (const auto ref = references_.find(name); ref != references_.end()) {
+      add_possible(ref->second, possible(value));  // declare -n
+    }
+    env_[name] = Variable{std::move(value), {}, true};
+  }
+
+  void add_possible(const std::string& name, Possible value) {
+    if (++facts_.steps > kMaxVariableSteps) {
+      limit("too many values of variables");
+      return;
+    }
+    const auto it = env_.find(name);
+    if (it != env_.end()) {
+      const Variable& v = it->second;
+      if ((value.kind == Possible::Kind::Known && v.value == value.value) ||
+          (value.kind == Possible::Kind::Unknown && !v.value.has_value()) ||
+          std::find(v.others.begin(), v.others.end(), value) != v.others.end()) {
+        return;
+      }
+    }
+    remember(name);
+    std::vector<Possible>& others = env_[name].others;
+    if (others.size() < kMaxOthers) {
+      others.push_back(std::move(value));
+    } else {
+      others.back() = Possible{};
+    }
+  }
+
+  // Forgets every change since `mark`: the end of a subshell or function.
+  void undo(std::size_t mark) {
+    while (log_.size() > mark) {
+      Change& c = log_.back();
+      if (c.before.has_value()) {
+        env_[c.name] = std::move(*c.before);
+      } else {
+        env_.erase(c.name);
+      }
+      log_.pop_back();
+    }
+  }
+
+  // The code since `mark` may not have run: what the variables it changed
+  // held before is still possible.
+  void keep_earlier_values(std::size_t mark) {
+    const std::size_t last = log_.size();
+    std::set<std::string> seen;
+    for (std::size_t i = mark; i < last; ++i) {
+      if (!seen.insert(log_[i].name).second) {
+        continue;
+      }
+      const std::string name = log_[i].name;
+      const std::optional<Variable> before = log_[i].before;
+      if (!before.has_value() || !before->assigned) {
+        add_possible(name, Possible{Possible::Kind::Unset, {}});
+      } else {
+        add_possible(name, possible(before->value));
+      }
+      for (std::size_t k = 0; before.has_value() && k < before->others.size(); ++k) {
+        add_possible(name, before->others[k]);
+      }
+    }
+  }
+
+  // Values assigned further down in a loop are there in its next round.
+  void possible_in_loop(TSNode node) {
+    const std::uint32_t stop = end(node);
+    for (auto it = std::lower_bound(writes_.begin(), writes_.end(), start(node),
+                                    [](const Write& w, std::uint32_t at) { return w.offset < at; });
+         it != writes_.end() && it->offset < stop; ++it) {
+      add_possible(it->name, it->value);
+    }
+  }
+
+  // if / elif: the condition always runs, each branch only sometimes.
+  void visit_if(TSNode node) {
+    std::optional<std::size_t> branch;
+    for (const Child& c : children(node)) {
+      if (failure_.has_value()) {
+        return;
+      }
+      const NodeKind k = kind(c.node);
+      if (!ts_node_is_named(c.node)) {
+        if (text(c.node) == "then") {
+          branch = log_.size();
+          ++branches_;
+        }
+        continue;
+      }
+      if (k != NodeKind::ElifClause && k != NodeKind::ElseClause) {
+        visit_child(c.node);
+        continue;
+      }
+      if (branch.has_value()) {
+        keep_earlier_values(*branch);
+        branch.reset();
+        --branches_;
+      }
+      const std::size_t mark = log_.size();
+      ++branches_;
+      if (k == NodeKind::ElifClause) {
+        visit_if(c.node);
+      } else {
+        visit_generic(c.node);
+      }
+      --branches_;
+      keep_earlier_values(mark);
+    }
+    if (branch.has_value()) {
+      keep_earlier_values(*branch);
+      --branches_;
+    }
+  }
+
+  // a && b, a || b
+  void visit_list(TSNode node) {
+    bool first = true;
+    for (const Child& c : children(node)) {
       if (!ts_node_is_named(c.node) || failure_.has_value()) {
         continue;
       }
-      const NodeKind k = kind(c.node);
-      if (is_statement_kind(k) || k == NodeKind::DoGroup || k == NodeKind::ElifClause ||
-          k == NodeKind::ElseClause || k == NodeKind::CaseItem) {
-        if (k == NodeKind::DoGroup || k == NodeKind::ElifClause || k == NodeKind::ElseClause ||
-            k == NodeKind::CaseItem) {
-          visit_generic(c.node);
-        } else {
-          visit_statement(c.node);
-        }
-      } else if (is_word_kind(k)) {
-        static_cast<void>(eval_word(c.node));
-      } else if (k == NodeKind::HeredocRedirect) {
-        // A here-document outside a redirected statement: still evaluate
-        // its body (command substitutions in it run) and continuations.
-        Pending ignored;
-        std::optional<TSNode> pipeline;
-        std::vector<TSNode> tail;
-        Trailing words;
-        eval_heredoc(c.node, ignored, pipeline, tail, words);
-        if (pipeline.has_value()) {
-          visit_generic(*pipeline);
-        }
-        for (const TSNode t : tail) {
-          static_cast<void>(visit_statement(t));
-        }
-      } else if (k != NodeKind::Comment && k != NodeKind::HeredocBody) {
-        visit_generic(c.node);
+      const std::size_t mark = log_.size();
+      branches_ += first ? 0 : 1;
+      visit_child(c.node);
+      if (!first) {
+        --branches_;
+        keep_earlier_values(mark);
       }
+      first = first && kind(c.node) == NodeKind::Comment;
     }
   }
 
@@ -1670,6 +2394,9 @@ class Builder {
     bool is_for = false;
     bool literal = true;
     std::vector<std::string> values;
+    std::vector<Word> words;
+    possible_in_loop(node);
+    const std::size_t mark = log_.size();
     for (const Child& c : children(node)) {
       if (!ts_node_is_named(c.node)) {
         is_for = is_for || text(c.node) == "for";
@@ -1678,7 +2405,7 @@ class Builder {
       const NodeKind k = kind(c.node);
       if (k == NodeKind::VariableName) {
         variable = std::string(text(c.node));
-        env_[variable] = std::nullopt;
+        set_variable(variable, std::nullopt);
       } else if (is_word_kind(k)) {
         const Word w = eval_word(c.node);
         if (literal && w.is_static && is_literal_word(c.node) && values.size() < kMaxLoopValues) {
@@ -1686,14 +2413,22 @@ class Builder {
         } else {
           literal = false;
         }
+        append_fields(w, field_separators(), words);
+        words.resize(std::min(words.size(), kMaxLoopWords));
       } else if (k == NodeKind::DoGroup) {
+        if (!words.empty()) {
+          m_.loops.push_back(
+              LoopVariable{variable, std::exchange(words, {}), start(c.node), end(c.node), function_, origin_});
+        }
         const bool bind =
             is_for && literal && !values.empty() && !variable.empty() && loop_binding_allowed();
         if (bind) {
           loops_.push_back(LoopBinding{variable, values, m_.commands.size(), m_.assignments.size(),
                                        start(c.node), function_});
         }
+        ++rounds_;
         visit_generic(c.node);
+        --rounds_;
         if (bind) {
           loops_.pop_back();
         }
@@ -1703,6 +2438,7 @@ class Builder {
         visit_generic(c.node);
       }
     }
+    keep_earlier_values(mark);
   }
 
   void visit_function(TSNode node) {
@@ -1726,21 +2462,39 @@ class Builder {
     if (!have_body) {
       return;
     }
-    Env saved_env = env_;
+    const std::size_t mark = log_.size();
     const Context saved_ctx = ctx_;
     const std::string saved_function = function_;
+    const std::size_t branches = std::exchange(branches_, 0);
+    const std::size_t rounds = std::exchange(rounds_, 0);
     if (function_.empty()) {
       function_ = name.substr(0, 256);
       ctx_ = classify_function(name);
+    }
+    // It runs when it is called: a global variable may have any value then.
+    for (const auto& [variable, values] : facts_.values) {
+      for (const Possible& value : values) {
+        add_possible(variable, value);
+      }
+    }
+    const std::size_t inner = m_.bodies.size();
+    if (m_.bodies.size() < 4096) {
+      m_.bodies.push_back(FunctionBody{name.substr(0, 256),
+                                       static_cast<std::uint32_t>(m_.commands.size()), 0});
     }
     if (kind(body) == NodeKind::CompoundStatement) {
       visit_body(body);
     } else {
       visit_statement(body);
     }
-    env_ = std::move(saved_env);
+    if (inner < m_.bodies.size()) {
+      m_.bodies[inner].last = static_cast<std::uint32_t>(m_.commands.size());
+    }
+    undo(mark);
     ctx_ = saved_ctx;
     function_ = saved_function;
+    branches_ = branches;
+    rounds_ = rounds;
   }
 
   void visit_assignment(TSNode node, bool exported) {
@@ -1814,24 +2568,18 @@ class Builder {
       }
       a.value.text = joined;
       a.value.is_static = all;
-      env_[a.name] = std::nullopt;  // arrays are not resolved as scalars
+      set_variable(a.name, std::nullopt);  // arrays are not resolved as scalars
     } else {
       Word w = value.has_value() ? eval_word(*value) : Word{};
       if (append) {
-        const auto it = env_.find(a.name);
-        if (it != env_.end() && it->second.has_value() && w.is_static) {
-          w.text = *it->second + w.text;
+        const std::optional<std::string> old = lookup(a.name);
+        if (old.has_value() && w.is_static) {
+          w.text = *old + w.text;
         } else {
           w.is_static = false;
         }
       }
-      if (subscript) {
-        env_[a.name] = std::nullopt;
-      } else if (w.is_static) {
-        env_[a.name] = w.text;
-      } else {
-        env_[a.name] = std::nullopt;
-      }
+      set_variable(a.name, !subscript && w.is_static ? std::optional(w.text) : std::nullopt);
       a.value = std::move(w);
     }
     assign_target_ = saved_target;
@@ -1854,13 +2602,20 @@ class Builder {
         if (nameref) {
           for (const Child& n : children(c.node)) {
             if (kind(n.node) == NodeKind::VariableName) {
-              env_[std::string(text(n.node))] = std::nullopt;
+              const std::string name(text(n.node));
+              const std::optional<std::string> target = lookup(name);
+              if (target.has_value() && is_identifier(*target) && *target != name &&
+                  references_.size() < 256) {
+                references_.insert_or_assign(name, *target);
+              }
+              set_variable(name, std::nullopt);
               break;
             }
           }
         }
       } else if (is_word_kind(k) || k == NodeKind::VariableName) {
         const Word w = eval_word(c.node);
+        note_subscript(c.node, w);
         if (w.text.starts_with("-") && w.text.find('n') != std::string::npos) {
           nameref = true;
         }
@@ -1873,36 +2628,56 @@ class Builder {
 
   Outline visit_pipeline(TSNode node) {
     const auto p = static_cast<std::uint32_t>(m_.pipelines.size());
-    m_.pipelines.push_back(Pipeline{{}, start(node)});
+    m_.pipelines.push_back(Pipeline{{}, start(node), kNone, 0, {}});
     Outline stages;
-    collect_stages(node, stages);
-    finish_pipeline(p, stages);
+    std::vector<std::uint32_t> bounds;
+    collect_stages(node, stages, bounds);
+    finish_pipeline(p, stages, std::move(bounds));
     return stages;
   }
 
-  void collect_stages(TSNode node, Outline& stages) {
+  // The first command of each stage goes to `bounds`.
+  void collect_stages(TSNode node, Outline& stages, std::vector<std::uint32_t>& bounds) {
     for (const Child& c : children(node)) {
       if (!ts_node_is_named(c.node) || kind(c.node) == NodeKind::Comment) {
         continue;
       }
       if (kind(c.node) == NodeKind::Pipeline) {
-        collect_stages(c.node, stages);
+        collect_stages(c.node, stages, bounds);
         continue;
       }
-      Env saved = env_;
+      const std::size_t mark = log_.size();
       const std::size_t before = m_.commands.size();
+      bounds.push_back(static_cast<std::uint32_t>(before));
+      ++pipes_;
       static_cast<void>(visit_statement(c.node));
-      env_ = std::move(saved);
+      --pipes_;
+      undo(mark);
       stages.push_back(direct_since(before));
     }
   }
 
-  void finish_pipeline(std::uint32_t p, const Outline& stages) {
+  void finish_pipeline(std::uint32_t p, const Outline& stages, std::vector<std::uint32_t> bounds) {
     m_.pipelines[p].stages = stages;
+    bounds.push_back(static_cast<std::uint32_t>(m_.commands.size()));
+    m_.pipelines[p].bounds = std::move(bounds);
     for (std::size_t s = 0; s < stages.size(); ++s) {
+      const auto stage = static_cast<std::uint32_t>(s);
       for (const std::uint32_t c : stages[s]) {
-        m_.commands[c].pipeline = p;
-        m_.commands[c].stage = static_cast<std::uint32_t>(s);
+        if (m_.commands[c].pipeline == kNone) {
+          m_.commands[c].pipeline = p;
+          m_.commands[c].stage = stage;
+          continue;
+        }
+        // Part of a pipeline inside this one: { a | b; } | c.
+        std::uint32_t inner = m_.commands[c].pipeline;
+        while (m_.pipelines[inner].parent != kNone) {
+          inner = m_.pipelines[inner].parent;
+        }
+        if (inner != p) {
+          m_.pipelines[inner].parent = p;
+          m_.pipelines[inner].parent_stage = stage;
+        }
       }
     }
     // Static (or statically decoded) text piped into a shell is code.
@@ -1911,7 +2686,8 @@ class Builder {
         continue;
       }
       const Command& sink = m_.commands[stages[k][0]];
-      if (!shell_reads_stdin(sink) || sink.stdin_text.has_value() || sink.stdin_dynamic) {
+      if ((!shell_reads_stdin(sink) && !is_job_scheduler(sink.base)) ||
+          sink.stdin_text.has_value() || sink.stdin_dynamic) {
         continue;
       }
       bool decoded = false;
@@ -1919,6 +2695,16 @@ class Builder {
       if (code.has_value()) {
         enqueue(*code, std::string(decoded ? "decoded " : "") + "stdin of " + sink.base,
                 stages[k][0], decoded);
+      } else if (stages[k - 1].size() == 1) {
+        // echo "curl $URL | sh" | sh: the text with placeholders.
+        Command printer = m_.commands[stages[k - 1][0]];
+        for (Word& w : printer.args) {
+          w.is_static = true;
+        }
+        if (printer.base == "echo") {
+          enqueue_partial(static_stdout(printer, std::nullopt, limits_.max_static_output).value_or(""),
+                          "stdin of " + sink.base, stages[k][0]);
+        }
       }
     }
   }
@@ -1932,8 +2718,8 @@ class Builder {
         return std::nullopt;
       }
       const Command& c = m_.commands[stages[s][0]];
-      if (c.stdin_dynamic) {
-        return std::nullopt;
+      if (c.stdin_dynamic || facts_.functions.count(c.base) != 0) {
+        return std::nullopt;  // a function of the script has that name
       }
       const std::optional<std::string> input = s == 0 ? c.stdin_text : data;
       data = static_stdout(c, input, limits_.max_static_output);
@@ -1987,9 +2773,21 @@ class Builder {
       out = visit_statement(*body);  // "! x=1 2>/dev/null cmd args"
       attached_ = outer;
     } else {
+      // { ...; } <<E | sh: the compound command is the first stage (1.0.4).
       const std::size_t before = m_.commands.size();
+      const std::size_t mark = log_.size();
+      const auto p = static_cast<std::uint32_t>(m_.pipelines.size());
+      const bool piped = heredoc_pipeline.has_value();
+      if (piped) {
+        m_.pipelines.push_back(Pipeline{{}, start(node), kNone, 0, {}});
+        ++pipes_;
+      }
       if (body.has_value()) {
         out = visit_statement(*body);
+      }
+      if (piped) {
+        --pipes_;
+        undo(mark);
       }
       const auto direct = direct_since(before);
       // Redirections of a compound command apply to all of it; ">file" alone
@@ -1997,19 +2795,34 @@ class Builder {
       for (const Redirect& r : pending.redirects) {
         add_redirect_op(r, direct.empty() ? kNone : direct.back(), std::nullopt);
       }
-      if (heredoc_pipeline.has_value()) {
-        Outline stages;
-        collect_stages(*heredoc_pipeline, stages);
+      if (m_.commands.size() > before && !pending.redirects.empty()) {
+        for (Redirect& r : pending.redirects) {
+          if (r.kind == RedirectKind::Heredoc && r.fd.value_or(0) == 0 &&
+              pending.stdin_text.has_value()) {
+            r.content.text = *pending.stdin_text;
+          }
+        }
+        m_.blocks.push_back(Block{static_cast<std::uint32_t>(before),
+                                  static_cast<std::uint32_t>(m_.commands.size()),
+                                  pending.redirects, start(node), origin_});
+      }
+      if (piped) {
+        Outline stages{direct};
+        std::vector<std::uint32_t> bounds{static_cast<std::uint32_t>(before)};
+        collect_stages(*heredoc_pipeline, stages, bounds);
+        finish_pipeline(p, stages, std::move(bounds));
+        out = stages;
       }
     }
     if (idx != kNone) {
       out = {{idx}};
       if (heredoc_pipeline.has_value()) {
         const auto p = static_cast<std::uint32_t>(m_.pipelines.size());
-        m_.pipelines.push_back(Pipeline{{}, start(node)});
+        m_.pipelines.push_back(Pipeline{{}, start(node), kNone, 0, {}});
         Outline stages{{idx}};
-        collect_stages(*heredoc_pipeline, stages);
-        finish_pipeline(p, stages);
+        std::vector<std::uint32_t> bounds{idx};
+        collect_stages(*heredoc_pipeline, stages, bounds);
+        finish_pipeline(p, stages, std::move(bounds));
         out = stages;
       }
     }
@@ -2130,9 +2943,9 @@ class Builder {
       }
       if (!seen_name && k == NodeKind::VariableAssignment) {
         // FOO=bar cmd: command-local environment.
-        const Env saved = env_;
+        const std::size_t mark = log_.size();
         visit_assignment(c, false);
-        env_ = saved;
+        undo(mark);
         continue;
       }
       if (k == NodeKind::CommandName) {
@@ -2202,6 +3015,7 @@ class Builder {
         for (std::string& w : *words) {
           Word x = cmd.name;
           x.text = std::move(w);
+          x.unquoted.clear();
           x.obfuscated = true;
           expanded.push_back(std::move(x));
         }
@@ -2217,6 +3031,7 @@ class Builder {
           for (std::string& w : *words) {
             Word x = cmd.args[i];
             x.text = std::move(w);
+            x.unquoted.clear();
             args.push_back(std::move(x));
           }
           continue;
@@ -2237,15 +3052,326 @@ class Builder {
     const bool braces = d.expandable_name ||
                         std::find(d.expandable.begin(), d.expandable.end(), true) !=
                             d.expandable.end();
-    unwrap(cmd);
-    cmd.base = std::string(basename_of(cmd.name.text));
+    const bool one_node_each = d.nodes.size() == cmd.args.size();
+    split_words(cmd);
+    const std::optional<Command> aliased =
+        facts_.aliases.count(cmd.name.text) != 0 ? std::optional(cmd) : std::nullopt;
+    identify(cmd);
     if (cmd.base == "trap") {
       facts_.trap = true;
+    } else if (cmd.base == "alias") {
+      define_aliases(cmd);
+    } else if (cmd.base == "shift") {
+      m_.shifts.push_back(Shift{idx, branches_ > 0, rounds_ > 0});
     }
     m_.commands[idx] = std::move(cmd);
+    note_written(m_.commands[idx]);
     derive_file_ops(idx);
-    if (!resolve_loop_eval(idx, d.nodes, braces)) {
+    if (!one_node_each || !resolve_loop_eval(idx, d.nodes, braces)) {
       extract_nested(idx);
+    }
+    read_written_files(idx);
+    if (aliased.has_value()) {
+      expand_alias(*aliased);
+    }
+  }
+
+  // --- which program it is ---------------------------------------------------------------------
+
+  // Finds the command behind sudo, env and the like, and its name.
+  void identify(Command& c) {
+    unwrap(c);
+    if (c.name.pattern || !c.name.is_static) {
+      name_program(c.name);
+    }
+    c.base = std::string(basename_of(c.name.text));
+    if (c.base == "echo" || c.base == "printf") {
+      note_printer(c);
+    }
+  }
+
+  // /usr/bin/cur? is curl, and so are c$@url and cu${x}rl when nothing gives x
+  // a value (1.0.4).
+  void name_program(Word& name) const {
+    const std::string text = without_unset(name.text);
+    const std::string_view pattern = basename_of(text);
+    if (text.empty() || std::none_of(pattern.begin(), pattern.end(), [](char c) {
+          return std::isalnum(static_cast<unsigned char>(c)) != 0;
+        })) {
+      return;
+    }
+    const auto program = std::find_if(kPrograms.begin(), kPrograms.end(), [&](std::string_view p) {
+      return p == pattern || (name.pattern && glob_matches(pattern, p));
+    });
+    if (program != kPrograms.end() && !name.text.ends_with(*program)) {
+      name.text = text.substr(0, text.size() - pattern.size()) + std::string(*program);
+      name.obfuscated = true;
+    }
+  }
+
+  // The text without the variables that the script never sets, and without
+  // arguments.
+  std::string without_unset(std::string_view text) const {
+    std::string out;
+    std::size_t at = 0;
+    for (std::size_t open = text.find("${"); open != std::string_view::npos;
+         open = text.find("${", at)) {
+      const std::size_t close = text.find('}', open);
+      if (close == std::string_view::npos) {
+        break;
+      }
+      const std::string name(text.substr(open + 2, close - open - 2));
+      out += text.substr(at, open - at);
+      at = close + 1;
+      if (is_identifier(name) &&
+          (assigned_.count(name) != 0 || assigned_.count(std::string(kAnyName)) != 0)) {
+        out += text.substr(open, at - open);
+      }
+    }
+    return out + std::string(text.substr(at));
+  }
+
+  // The model shows what echo and printf print in Bash. In dash, the /bin/sh of
+  // Debian, echo reads escapes without -e, \NNN among them, and neither knows
+  // \xHH. A script has another model when that may matter: the text goes
+  // somewhere and names a program (1.0.4).
+  void note_printer(Command& c) {
+    c.dash = alternative_.dash;
+    if (kind_ != ScriptKind::DebianMaintainer || m_.dash_differs ||
+        std::none_of(c.args.begin(), c.args.end(),
+                     [](const Word& w) { return w.text.find('\\') != std::string::npos; }) ||
+        (function_.empty() && pipes_ == 0 && !c.in_substitution && origin_ == kNone &&
+         c.redirects.empty())) {
+      return;
+    }
+    Command printer = c;
+    for (Word& w : printer.args) {
+      w.is_static = true;
+    }
+    const auto text = [&](bool dash) {
+      printer.dash = dash;
+      return static_stdout(printer, std::nullopt, limits_.max_static_output);
+    };
+    const std::optional<std::string> bash = text(false);
+    if (c.base == "echo") {  // that dash prints "-e" as well does not matter
+      std::erase_if(printer.args, [](const Word& w) { return w.text == "-e" || w.text == "-ne"; });
+    }
+    const std::optional<std::string> dash = text(true);
+    m_.dash_differs = bash != dash && (!dash.has_value() || names_a_program(*dash));
+  }
+
+  static bool names_a_program(std::string_view text) {
+    const auto in_name = [](char c) {
+      return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' || c == '.' || c == '_';
+    };
+    for (std::size_t i = 0; i < text.size();) {
+      std::size_t end = i;
+      while (end < text.size() && in_name(text[end])) {
+        ++end;
+      }
+      if (is_known_program(text.substr(i, end - i))) {
+        return true;
+      }
+      i = end + 1;
+    }
+    return false;
+  }
+
+  // --- field splitting (1.0.4) ----------------------------------------------------------------
+  //
+  // What an expansion outside double quotes gives is as many words as blanks
+  // make of it, or none: with c='curl -s URL', $c runs curl.
+
+  void split_words(Command& cmd) {
+    const auto splits = [](const Word& w) { return !w.unquoted.empty(); };
+    if (!splits(cmd.name) && std::none_of(cmd.args.begin(), cmd.args.end(), splits)) {
+      return;
+    }
+    const std::string separators = field_separators();
+    std::vector<Word> words;
+    append_fields(cmd.name, separators, words);
+    for (const Word& w : cmd.args) {
+      append_fields(w, separators, words);
+    }
+    facts_.words += words.size();
+    if (facts_.words > kMaxSplitWords) {
+      limit("more than " + std::to_string(kMaxSplitWords) + " words of split values");
+      return;
+    }
+    if (words.empty()) {
+      cmd.name.text.clear();
+      cmd.name.unquoted.clear();
+      cmd.args.clear();
+      return;
+    }
+    cmd.name = std::move(words.front());
+    cmd.args.assign(std::make_move_iterator(words.begin() + 1),
+                    std::make_move_iterator(words.end()));
+  }
+
+  // The value of IFS; blanks when it is not set or not known.
+  std::string field_separators() {
+    const auto known = env_.find("IFS");
+    const bool unset =
+        known != env_.end() &&
+        std::any_of(known->second.others.begin(), known->second.others.end(),
+                    [](const Possible& p) { return p.kind == Possible::Kind::Unset; });
+    const std::optional<std::string> value = lookup("IFS");
+    return !value.has_value() || (value->empty() && unset) ? std::string(kBlanks) : *value;
+  }
+
+  static void append_fields(const Word& w, std::string_view separators, std::vector<Word>& out) {
+    if (w.unquoted.empty() || (w.text.starts_with("${") && w.text.find('}') + 1 == w.text.size())) {
+      out.push_back(w);  // nothing to split, or one value that is not known
+      return;
+    }
+    std::string field;
+    bool open = false;
+    const auto close = [&] {
+      if (open) {
+        Word f = w;
+        f.text = std::exchange(field, {});
+        f.unquoted.clear();
+        out.push_back(std::move(f));
+        open = false;
+      }
+    };
+    std::size_t at = 0;
+    const auto keep = [&](std::size_t to) {
+      if (to > at) {
+        field.append(w.text, at, to - at);
+        open = true;
+        at = to;
+      }
+    };
+    for (const auto& [first, last] : w.unquoted) {
+      keep(std::min<std::size_t>(first, w.text.size()));
+      for (; at < std::min<std::size_t>(last, w.text.size()); ++at) {
+        if (separators.find(w.text[at]) != std::string_view::npos) {
+          close();
+        } else {
+          field.push_back(w.text[at]);
+          open = true;
+        }
+      }
+    }
+    keep(w.text.size());
+    close();
+  }
+
+  // --- aliases (1.0.4) ----------------------------------------------------------------------
+  //
+  // dash expands them in scripts, and so does Bash as "sh"; Bash under its
+  // own name does not. The model has the command as written and, next to it,
+  // the command with the alias expanded.
+
+  void define_aliases(const Command& c) {
+    for (const Word& w : c.args) {
+      const std::size_t eq = w.text.find('=');
+      if (eq == std::string::npos || eq == 0 || facts_.aliases.size() >= 256) {
+        continue;
+      }
+      Word value = w;
+      value.text = w.text.substr(eq + 1);
+      const std::string name = w.text.substr(0, eq);
+      facts_.functions.insert(name);  // what `name` prints is not known any more
+      facts_.aliases.insert_or_assign(name, std::move(value));
+    }
+  }
+
+  // The words of "grep -q" or "printf '%s\n'"; nullopt when the text is more
+  // than one simple command.
+  static std::optional<std::vector<std::string>> simple_words(std::string_view text) {
+    std::vector<std::string> words;
+    bool inside = false;
+    char quote = 0;
+    for (const char c : text) {
+      if (quote != 0) {
+        if (c == quote) {
+          quote = 0;
+        } else if (quote == '"' && (c == '$' || c == '`' || c == '\\')) {
+          return std::nullopt;
+        } else {
+          words.back().push_back(c);
+        }
+        continue;
+      }
+      if (c == ' ' || c == '\t') {
+        inside = false;
+        continue;
+      }
+      if (std::string_view("\n;|&<>()$`\\*?[{~#!").find(c) != std::string_view::npos) {
+        return std::nullopt;
+      }
+      if (!inside) {
+        words.emplace_back();
+        inside = true;
+      }
+      if (c == '\'' || c == '"') {
+        quote = c;
+      } else {
+        words.back().push_back(c);
+      }
+    }
+    return quote == 0 && !words.empty() ? std::optional(std::move(words)) : std::nullopt;
+  }
+
+  // Adds the command that `command` is when its name is an alias.
+  void expand_alias(Command command) {
+    for (int round = 0; round < 4; ++round) {
+      const auto found = command.name.text.empty() ? facts_.aliases.end()
+                                                   : facts_.aliases.find(command.name.text);
+      if (found == facts_.aliases.end()) {
+        break;
+      }
+      const auto words = found->second.is_static ? simple_words(found->second.text) : std::nullopt;
+      if (!words.has_value()) {
+        expand_complex_alias(command, found->second);
+        return;
+      }
+      std::vector<Word> args;
+      for (std::size_t i = 1; i < words->size(); ++i) {
+        Word w = command.name;
+        w.text = (*words)[i];
+        args.push_back(std::move(w));
+      }
+      args.insert(args.end(), command.args.begin(), command.args.end());
+      const bool same = words->front() == command.name.text;
+      command.name.text = words->front();
+      command.args = std::move(args);
+      if (same) {
+        break;  // alias grep='grep -q'
+      }
+    }
+    const std::uint32_t idx = reserve_command();
+    if (idx == kNone) {
+      return;
+    }
+    identify(command);
+    m_.commands[idx] = std::move(command);
+    derive_file_ops(idx);
+    extract_nested(idx);
+  }
+
+  void expand_complex_alias(const Command& c, Word code) {
+    for (const Word& w : c.args) {
+      code.is_static = code.is_static && w.is_static;
+      code.text += " ";
+      if (!w.is_static) {
+        code.text += w.text;
+        continue;
+      }
+      code.text += "'";
+      for (const char ch : w.text) {
+        code.text += ch == '\'' ? std::string("'\\''") : std::string(1, ch);
+      }
+      code.text += "'";
+    }
+    const std::uint32_t idx = reserve_command();
+    if (idx != kNone) {
+      m_.commands[idx] = c;
+      m_.commands[idx].args.clear();
+      enqueue_code(code, "alias " + c.name.text, idx);
     }
   }
 
@@ -2433,7 +3559,7 @@ class Builder {
       return false;
     }
     const auto it = env_.find(b.name);
-    if (it == env_.end() || it->second.has_value()) {
+    if (it == env_.end() || it->second.value.has_value()) {
       return false;
     }
     for (std::size_t a = b.first_assignment; a < m_.assignments.size(); ++a) {
@@ -2474,8 +3600,7 @@ class Builder {
       return false;
     }
     const Command& c = m_.commands[idx];
-    if (c.base != "eval" || !c.wrappers.empty() || c.args.empty() ||
-        nodes.size() != c.args.size() || all_static(c.args)) {
+    if (c.base != "eval" || !c.wrappers.empty() || c.args.empty() || all_static(c.args)) {
       return false;
     }
     std::set<std::string> refs;
@@ -2510,7 +3635,7 @@ class Builder {
       }
       first_command = std::min(first_command, b->first_command);
     }
-    if (queue_.size() + combinations > limits_.max_nested_scripts) {
+    if (queue_.known.size() + combinations > limits_.max_nested_scripts) {
       return false;
     }
     struct Text {
@@ -2525,7 +3650,7 @@ class Builder {
     for (std::size_t n = 0; n < combinations && ok; ++n) {
       std::size_t rest = n;
       for (const LoopBinding* b : bound) {
-        env_[b->name] = b->values[rest % b->values.size()];
+        env_[b->name] = Variable{b->values[rest % b->values.size()], {}, true};
         rest /= b->values.size();
       }
       replaying_ = true;
@@ -2751,8 +3876,11 @@ class Builder {
                             "max-lines", "max-chars", "eof"},
                            0);
       } else if (b == "runuser") {
-        if (has_opt(c.args, {"-c", "--command"})) {
-          break;  // handled as nested code
+        if (has_opt(c.args, {"-c", "--command"}) ||
+            (!has_opt(c.args, {"-u"}) && !has_short_flag(c.args, 'u') &&
+             std::none_of(c.args.begin(), c.args.end(),
+                          [](const Word& w) { return w.text.starts_with("--user"); }))) {
+          break;  // handled as nested code; without -u it is su
         }
         at = first_operand("ugG", {"user", "group", "supp-group"}, 0);
       } else if (b == "env") {
@@ -2827,11 +3955,19 @@ class Builder {
 
   // --- nested code -------------------------------------------------------------------------
 
-  void enqueue(const std::string& code, std::string how, std::uint32_t command, bool decoded) {
-    if (code.empty() || queue_.size() >= limits_.max_nested_scripts * 4) {
-      return;
+  void enqueue(const std::string& code, std::string how, std::uint32_t command, bool decoded,
+               bool partial = false) {
+    std::vector<NestedRequest>& queue = partial || partial_ ? queue_.partial : queue_.known;
+    if (!code.empty() && queue.size() < limits_.max_nested_scripts * 4) {
+      queue.push_back(request(code, std::move(how), command, decoded, partial,
+                              queue.size() >= limits_.max_nested_scripts));
     }
+  }
+
+  NestedRequest request(const std::string& code, std::string how, std::uint32_t command,
+                        bool decoded, bool partial, bool over_budget) {
     NestedRequest r;
+    r.over_budget = over_budget;
     r.code = code;
     r.how = std::move(how);
     r.outer_offset = origin_ != kNone    ? m_.origins[origin_].offset
@@ -2841,9 +3977,43 @@ class Builder {
     r.decoded = decoded || (origin_ != kNone && m_.origins[origin_].decoded);
     r.context = ctx_;
     r.function = function_;
-    r.env = env_;
     r.command = command;
-    queue_.push_back(std::move(r));
+    r.partial = partial || partial_;
+    if (!over_budget) {
+      r.env = env_;
+      facts_.copied += env_.size();
+      if (facts_.copied > kMaxCopiedVariables) {
+        limit("too many variables for nested code");
+      }
+    }
+    return r;
+  }
+
+  void enqueue_partial(std::string code, std::string how, std::uint32_t command) {
+    if (code.size() >= limits_.max_word_bytes) {
+      return;
+    }
+    if (const auto readable = with_unknown_values(std::move(code)); readable.has_value()) {
+      enqueue(*readable, std::move(how), command, false, true);
+    }
+  }
+
+  void read_written_files(std::uint32_t idx) {
+    const auto [first, last] = queue_.runs.equal_range(idx);
+    for (auto it = first; it != last; ++it) {
+      const WrittenCode& w = queue_.files[it->second];
+      queue_.written[it->second] =
+          request(w.text, std::string(kWrittenFile) + w.file, idx, false, w.partial,
+                  it->second >= limits_.max_nested_scripts);
+    }
+  }
+
+  void enqueue_code(const Word& code, std::string how, std::uint32_t command) {
+    if (code.is_static) {
+      enqueue(code.text, std::move(how), command, code.decoded);
+    } else {
+      enqueue_partial(code.text, std::move(how), command);
+    }
   }
 
   void extract_nested(std::uint32_t idx) {
@@ -2892,7 +4062,7 @@ class Builder {
         return;
       }
     }
-    if (c.base == "eval" && !c.args.empty() && all_static(c.args)) {
+    if (c.base == "eval" && !c.args.empty()) {
       std::string code;
       for (const Word& w : c.args) {
         if (!code.empty()) {
@@ -2900,26 +4070,40 @@ class Builder {
         }
         code += w.text;
       }
-      enqueue(code, "eval", idx, any_decoded(c.args));
+      if (all_static(c.args)) {
+        enqueue(code, "eval", idx, any_decoded(c.args));
+      } else {
+        enqueue_partial(std::move(code), "eval", idx);
+      }
       return;
     }
-    if (const Word* s = shell_command_string(c); s != nullptr && s->is_static) {
-      enqueue(s->text, c.base + " -c", idx, s->decoded);
+    if (const Word* s = shell_command_string(c); s != nullptr) {
+      enqueue_code(*s, c.base + " -c", idx);
       return;
     }
-    if (is_shell(c.base) && shell_reads_stdin(c) && c.stdin_text.has_value()) {
-      enqueue(*c.stdin_text, "here-document fed to " + c.base, idx, false);
-      return;
+    if (shell_reads_stdin(c) || is_job_scheduler(c.base)) {
+      if (c.stdin_text.has_value()) {
+        enqueue(*c.stdin_text, "here-document fed to " + c.base, idx, false);
+        return;
+      }
+      for (const Redirect& r : c.redirects) {
+        if (r.kind == RedirectKind::Heredoc && !r.content.text.empty()) {
+          enqueue_partial(r.content.text, "here-document fed to " + c.base, idx);
+          return;
+        }
+      }
     }
     if (c.base == "su" || c.base == "runuser") {
       for (std::size_t i = 0; i < c.args.size(); ++i) {
         const std::string& a = c.args[i].text;
-        if ((a == "-c" || a == "--command") && i + 1 < c.args.size() && c.args[i + 1].is_static) {
-          enqueue(c.args[i + 1].text, c.base + " -c", idx, c.args[i + 1].decoded);
+        if ((a == "-c" || a == "--command") && i + 1 < c.args.size()) {
+          enqueue_code(c.args[i + 1], c.base + " -c", idx);
           return;
         }
         if (a.starts_with("--command=")) {
-          enqueue(a.substr(10), c.base + " -c", idx, c.args[i].decoded);
+          Word code = c.args[i];
+          code.text.erase(0, 10);
+          enqueue_code(code, c.base + " -c", idx);
           return;
         }
       }
@@ -2933,11 +4117,13 @@ class Builder {
   // -- -c, flock FILE -c (1.0.4).
   void extract_wrapped(std::uint32_t idx) {
     const Command& c = m_.commands[idx];
+    if (extract_option_code(idx)) {
+      return;
+    }
     if (c.base == "trap") {
       const std::size_t first = !c.args.empty() && c.args[0].text == "--" ? 1 : 0;
-      if (first < c.args.size() && c.args[first].is_static &&
-          !c.args[first].text.starts_with('-')) {
-        enqueue(c.args[first].text, "trap", idx, c.args[first].decoded);
+      if (first < c.args.size() && !c.args[first].text.starts_with('-')) {
+        enqueue_code(c.args[first], "trap", idx);
       }
       return;
     }
@@ -2961,10 +4147,82 @@ class Builder {
       const Word& code = *(flag + 1);
       const bool takes_code = f == "--command" || (f.size() >= 2 && f.size() <= 8 && f[0] == '-' &&
                                                    f[1] != '-' && f.back() == 'c');
-      if (takes_code && code.is_static) {
-        enqueue(code.text, how + " -c", idx, code.decoded);
+      if (takes_code) {
+        enqueue_code(code, how + " -c", idx);
       }
     }
+  }
+
+  // Commands with an option, or a place, for a shell command. False: not one.
+  bool extract_option_code(std::uint32_t idx) {
+    const Command& c = m_.commands[idx];
+    const std::string& b = c.base;
+    if (b == "sg" && c.args.size() > 1 && !c.args[1].text.starts_with('-')) {
+      enqueue_code(c.args[1], "sg", idx);  // sg GROUP CODE
+      return true;
+    }
+    if (b == "watch") {
+      Word code;
+      for (std::size_t i = 0; i < c.args.size(); ++i) {
+        const Word& w = c.args[i];
+        if (code.text.empty() && w.text.starts_with('-')) {
+          if (w.text == "-n" || w.text == "--interval") {
+            ++i;
+          }
+          continue;
+        }
+        if (!code.text.empty()) {
+          code.text.push_back(' ');
+        }
+        merge(code, w);
+      }
+      enqueue_code(code, "watch", idx);
+      return true;
+    }
+    if (b == "csh" || b == "tcsh" || b == "fish") {  // simple commands look the same there
+      for (std::size_t i = 0; i + 1 < c.args.size(); ++i) {
+        if (c.args[i].text == "-c" || c.args[i].text == "--command") {
+          enqueue_partial(c.args[i + 1].text, b + " -c", idx);
+        }
+      }
+      return true;
+    }
+    if (b == "compgen" || b == "complete" || b == "mapfile" || b == "readarray") {
+      for (std::size_t i = 0; i + 1 < c.args.size(); ++i) {
+        if (c.args[i].text == "-C") {
+          enqueue_code(c.args[i + 1], b + " -C", idx);
+        }
+      }
+      return true;
+    }
+    const bool tar = b == "tar" || b == "bsdtar";
+    if (!tar && b != "dpkg" && !b.starts_with("apt")) {
+      return false;
+    }
+    for (std::size_t i = 0; i < c.args.size(); ++i) {
+      const std::string& a = c.args[i].text;
+      std::size_t from = std::string::npos;  // where the code starts in the word
+      if (tar) {
+        for (const std::string_view option :
+             {"--checkpoint-action=exec=", "exec=", "--to-command=", "--use-compress-program=",
+              "--info-script=", "--new-volume-script=", "--rsh-command="}) {
+          from = from == std::string::npos && a.starts_with(option) ? option.size() : from;
+        }
+        if ((a == "-I" || a == "-F") && i + 1 < c.args.size()) {
+          enqueue_code(c.args[i + 1], "tar " + a, idx);
+        }
+      } else if (a.starts_with("--pre-invoke=") || a.starts_with("--post-invoke=") ||
+                 a.find("-Invoke") != std::string::npos) {
+        const std::size_t equals = a.find('=');
+        from = equals == std::string::npos ? equals : equals + 1;
+      }
+      if (from != std::string::npos) {
+        Word code = c.args[i];
+        code.text.erase(0, from);
+        enqueue_code(code, b + " " + a.substr(0, std::min<std::size_t>(from, 40)), idx);
+      }
+    }
+    return true;
   }
 
   // --- file operations -----------------------------------------------------------------------
@@ -3245,10 +4503,18 @@ class Builder {
   // --- words -------------------------------------------------------------------------------
 
   Word eval_word(TSNode node) {
+    if (word_depth_ == 0) {
+      uncertain_.clear();
+    }
+    ++word_depth_;
     Word w = eval_word_inner(node);
+    --word_depth_;
     w.offset = start(node);
     w.end = end(node);
     cap(w);
+    if (word_depth_ == 0 && alternative_.values > 0 && uncertain_.size() > 1) {
+      w.is_static = false;  // the other combinations of their values are not modelled
+    }
     return w;
   }
 
@@ -3258,6 +4524,8 @@ class Builder {
       case NodeKind::Word:
       case NodeKind::BraceExpression: {
         w.text = word_unescape(text(node), w.obfuscated);
+        w.pattern = w.text.find_first_of("*?[") != std::string::npos &&
+                    has_unquoted_expansion_char(text(node));
         record_literal(w.text, start(node));
         return w;
       }
@@ -3317,7 +4585,12 @@ class Builder {
   }
 
   void merge(Word& into, const Word& part) {
+    const auto shift = static_cast<std::uint32_t>(into.text.size());
+    for (const auto& [first, last] : part.unquoted) {
+      into.unquoted.emplace_back(first + shift, last + shift);
+    }
     into.text += part.text;
+    into.pattern = into.pattern || part.pattern;
     into.is_static = into.is_static && part.is_static;
     into.has_substitution = into.has_substitution || part.has_substitution;
     into.obfuscated = into.obfuscated || part.obfuscated;
@@ -3391,6 +4664,8 @@ class Builder {
     if (inner_end > pos) {
       w.text += literal(src.substr(pos, inner_end - pos));
     }
+    w.unquoted.clear();
+    w.pattern = false;
     record_literal(w.text, start(node));
     return w;
   }
@@ -3431,23 +4706,55 @@ class Builder {
     return w;
   }
 
-  std::optional<std::string> lookup(std::string_view name) const {
+  std::optional<std::string> lookup(std::string_view name) {
     const auto it = env_.find(std::string(name));
+    // Before the script changes it, IFS has blanks: curl${IFS}URL (1.0.4).
+    const std::optional<std::string> initial =
+        name == "IFS" ? std::optional<std::string>(kBlanks) : std::nullopt;
     if (it == env_.end()) {
-      return std::nullopt;
+      return initial;
     }
-    return it->second;
+    const Variable& v = it->second;
+    if (v.others.empty()) {
+      return v.assigned ? v.value : initial;
+    }
+    m_.alternatives =
+        std::max(m_.alternatives, static_cast<std::uint32_t>(std::min(v.others.size(), kMaxOthers)));
+    if (std::find(uncertain_.begin(), uncertain_.end(), name) == uncertain_.end()) {
+      uncertain_.emplace_back(name);
+    }
+    const Possible* other = chosen(v);
+    if (other == nullptr || other->kind == Possible::Kind::Unset) {
+      return v.assigned ? v.value : initial;  // unset matters to ${x:-word} only
+    }
+    return other->kind == Possible::Kind::Known ? std::optional(other->value) : std::nullopt;
+  }
+
+  // The other value this model uses for a variable; null: that of the text.
+  const Possible* chosen(const Variable& v) const {
+    const std::size_t which = alternative_.values;
+    return which == 0 || which > v.others.size() ? nullptr : &v.others[which - 1];
+  }
+
+  bool may_be_unset(std::string_view name) const {
+    const auto it = env_.find(std::string(name));
+    const Possible* other = it == env_.end() ? nullptr : chosen(it->second);
+    return other != nullptr && other->kind == Possible::Kind::Unset;
   }
 
   Word placeholder(std::string_view name) const {
     Word w;
     w.text = "${" + std::string(name.substr(0, 128)) + "}";
     w.is_static = false;
+    all_unquoted(w);
     return w;
   }
 
   Word eval_simple_expansion(TSNode node) {
     std::string_view name = text(node);
+    // "$a $b": for the grammar, the blank is part of the second one (1.0.4).
+    const std::string blanks(name.substr(0, std::min(name.find('$'), name.size())));
+    name.remove_prefix(blanks.size());
     if (name.starts_with("$")) {
       name.remove_prefix(1);
     }
@@ -3460,15 +4767,33 @@ class Builder {
     Word w;
     if (const auto v = lookup(name); v.has_value()) {
       w.text = *v;
+      all_unquoted(w);
     } else {
       w = placeholder(name);
     }
-    w.text += suffix;
+    w.text = blanks + w.text + suffix;
+    for (auto& [first, last] : w.unquoted) {
+      first += static_cast<std::uint32_t>(blanks.size());
+      last += static_cast<std::uint32_t>(blanks.size());
+    }
+    return w;
+  }
+
+  // The value of an expansion or a substitution, as if it had no quotes
+  // around it; eval_string() knows when it has.
+  static void all_unquoted(Word& w) {
+    w.unquoted.assign(1, {0U, static_cast<std::uint32_t>(w.text.size())});
+    w.pattern = w.is_static && w.text.find_first_of("*?[") != std::string::npos;
+  }
+
+  Word eval_expansion(TSNode node) {
+    Word w = expansion_value(node);
+    all_unquoted(w);
     return w;
   }
 
   // ${...} through a small parser of the parameter-expansion operators.
-  Word eval_expansion(TSNode node) {
+  Word expansion_value(TSNode node) {
     visit_generic(node);  // command substitutions inside ${x:-$(cmd)} still run
     std::string_view raw = text(node);
     if (raw.starts_with("$") && !raw.starts_with("${")) {
@@ -3499,6 +4824,9 @@ class Builder {
       ++n;
     }
     if (n == 0) {
+      if (inner.starts_with("@:") || inner.starts_with("*:")) {
+        return placeholder(inner);  // the arguments from the second one on: ${@:2}
+      }
       if (!inner.empty() && std::string_view("@*#?-$!0").find(inner[0]) != std::string_view::npos) {
         return placeholder(inner.substr(0, 1));
       }
@@ -3506,7 +4834,7 @@ class Builder {
     }
     const std::string_view name = inner.substr(0, n);
     const std::string_view op = inner.substr(n);
-    const std::optional<std::string> value = lookup(name);
+    std::optional<std::string> value = lookup(name);
     if (op.empty()) {
       if (value.has_value()) {
         Word w;
@@ -3544,13 +4872,18 @@ class Builder {
     // Defaults and alternatives. A name the script never assigns is unset
     // (maintainer scripts and PKGBUILDs run in an environment the package
     // does not control), so ${X:-word} is `word`: "${Z:-cu}${Z:-rl}" is curl.
-    const bool never_set = !value.has_value() && env_.find(std::string(name)) == env_.end() &&
-                           std::isdigit(static_cast<unsigned char>(name[0])) == 0 &&
-                           assigned_.count(std::string(name)) == 0 &&
-                           assigned_.count(std::string(kAnyName)) == 0;
+    const auto known = env_.find(std::string(name));
+    bool never_set = !value.has_value() && (known == env_.end() || !known->second.assigned) &&
+                     std::isdigit(static_cast<unsigned char>(name[0])) == 0 &&
+                     assigned_.count(std::string(name)) == 0 &&
+                     assigned_.count(std::string(kAnyName)) == 0;
+    if (may_be_unset(name) && std::string_view(":-=+").find(op[0]) != std::string_view::npos) {
+      never_set = true;
+      value.reset();
+    }
     const auto assign_default = [&](const std::optional<std::string>& word) {
       if (word.has_value()) {
-        env_[std::string(name)] = *word;
+        set_variable(std::string(name), *word);
       }
       return with(word);
     };
@@ -3754,22 +5087,42 @@ class Builder {
     if (code.find_first_not_of(" \t\n") == std::string::npos) {
       return;
     }
-    const std::size_t before = queue_.size();
+    std::vector<NestedRequest>& queue = partial_ ? queue_.partial : queue_.known;
+    const std::size_t before = queue.size();
     enqueue(code, "`...`", subst_owner_, false);
-    if (queue_.size() > before) {
-      queue_.back().substitution = substitution;
+    if (queue.size() > before) {
+      queue.back().substitution = substitution;
       if (origin_ == kNone) {
-        queue_.back().outer_offset = m_.substitutions[substitution].offset;
+        queue.back().outer_offset = m_.substitutions[substitution].offset;
       }
     }
+  }
+
+  // $(<file): the statement is only a redirection (1.0.4).
+  std::optional<Word> file_content(TSNode statement) {
+    TSNode redirect = statement;
+    if (kind(redirect) == NodeKind::RedirectedStatement &&
+        ts_node_named_child_count(redirect) == 1) {
+      redirect = ts_node_named_child(redirect, 0);
+    }
+    if (kind(redirect) != NodeKind::FileRedirect || ts_node_named_child_count(redirect) != 1 ||
+        !text(redirect).starts_with('<')) {
+      return std::nullopt;
+    }
+    Trailing none;
+    Redirect r = eval_file_redirect(redirect, none);
+    return r.kind == RedirectKind::Read ? std::optional(std::move(r.target)) : std::nullopt;
   }
 
   Word eval_substitution(TSNode node) {
     const bool process = kind(node) == NodeKind::ProcessSubstitution;
     const auto sidx = static_cast<std::uint32_t>(m_.substitutions.size());
-    m_.substitutions.push_back(Substitution{process, {}, {}, std::nullopt, start(node)});
+    m_.substitutions.push_back(
+        Substitution{process, {}, {}, std::nullopt, start(node), std::nullopt});
     open_substitutions_.push_back(sidx);
-    Env saved = env_;
+    const std::size_t mark = log_.size();
+    const std::size_t word_depth = std::exchange(word_depth_, 0);
+    std::vector<std::string> uncertain = std::exchange(uncertain_, {});
     ++subst_depth_;
     std::vector<TSNode> statements;
     for (const Child& c : children(node)) {
@@ -3778,11 +5131,18 @@ class Builder {
       }
     }
     Outline shape;
-    for (const TSNode st : statements) {
-      shape = visit_statement(st);
+    if (const auto file = statements.size() == 1 ? file_content(statements[0]) : std::nullopt;
+        file.has_value()) {
+      m_.substitutions[sidx].file = file;
+    } else {
+      for (const TSNode st : statements) {
+        shape = visit_statement(st);
+      }
     }
     --subst_depth_;
-    env_ = std::move(saved);
+    word_depth_ = word_depth;
+    uncertain_ = std::move(uncertain);
+    undo(mark);
     open_substitutions_.pop_back();
 
     Word w;
@@ -3816,6 +5176,7 @@ class Builder {
           w.text = strip_trailing_newlines(*value);
           w.obfuscated = true;
           w.decoded = decoded;
+          all_unquoted(w);
           m_.substitutions[sidx].value = w.text;
           record_literal(w.text, start(node));
           return w;
@@ -3849,6 +5210,13 @@ class Builder {
   }
 
   // Any redirection except a here-document.
+  std::optional<int> descriptor_number(TSNode node) const {
+    int fd = 0;
+    const std::string_view t = text(node);
+    const bool number = std::from_chars(t.data(), t.data() + t.size(), fd).ptr == t.data() + t.size();
+    return number ? std::optional<int>(fd) : std::nullopt;
+  }
+
   void eval_redirect(TSNode node, Pending& pending, Trailing& trailing) {
     if (is_herestring(node)) {
       eval_herestring(node, pending, trailing);
@@ -3870,11 +5238,7 @@ class Builder {
         continue;
       }
       if (k == NodeKind::FileDescriptor) {
-        int fd = 0;
-        const std::string_view t = text(c.node);
-        if (std::from_chars(t.data(), t.data() + t.size(), fd).ptr == t.data() + t.size()) {
-          r.fd = fd;
-        }
+        r.fd = descriptor_number(c.node);
         continue;
       }
       if (is_word_kind(k)) {
@@ -3907,6 +5271,7 @@ class Builder {
                             return std::isdigit(static_cast<unsigned char>(c)) != 0 || c == '-';
                           });
       r.kind = number || op[0] == '<' ? RedirectKind::Duplicate : RedirectKind::Write;
+      r.input = op[0] == '<';
     } else {
       r.kind = RedirectKind::Write;
     }
@@ -3942,6 +5307,7 @@ class Builder {
   void eval_heredoc(TSNode node, Pending& pending, std::optional<TSNode>& pipeline,
                     std::vector<TSNode>& tail, Trailing& trailing) {
     bool strip = false;
+    std::optional<int> fd;
     std::optional<TSNode> start_node;
     std::optional<TSNode> body;
     for (const Child& c : children(node)) {
@@ -3951,6 +5317,9 @@ class Builder {
         continue;
       }
       switch (k) {
+        case NodeKind::FileDescriptor:
+          fd = descriptor_number(c.node);
+          break;
         case NodeKind::HeredocStart:
           start_node = c.node;
           break;
@@ -3979,6 +5348,7 @@ class Builder {
     Redirect r;
     r.kind = RedirectKind::Heredoc;
     r.offset = start(node);
+    r.fd = fd;
     const std::string_view delimiter =
         start_node.has_value() ? text(*start_node) : std::string_view{};
     r.target.text = std::string(delimiter.substr(0, 256));
@@ -3995,12 +5365,15 @@ class Builder {
       content.text = strip_heredoc_tabs(content.text);
     }
     record_literal(content.text, body.has_value() ? start(*body) : r.offset);
-    if (content.is_static) {
+    if (fd.value_or(0) != 0) {
+      r.content = std::move(content);  // cat <&3 3<<EOF
+    } else if (content.is_static) {
       pending.stdin_text = content.text;
       pending.stdin_dynamic = false;
     } else {
       pending.stdin_text.reset();
       pending.stdin_dynamic = true;
+      r.content = std::move(content);
     }
     pending.redirects.push_back(std::move(r));
   }
@@ -4035,7 +5408,8 @@ class Builder {
           continue;
         }
         const auto sidx = static_cast<std::uint32_t>(m_.substitutions.size());
-        m_.substitutions.push_back(Substitution{false, {}, {}, std::nullopt, *open});
+        m_.substitutions.push_back(
+            Substitution{false, {}, {}, std::nullopt, *open, std::nullopt});
         w.has_substitution = true;
         w.is_static = false;
         w.substitutions.push_back(sidx);
@@ -4081,7 +5455,7 @@ class Builder {
   const ModelLimits& limits_;
   ScriptModel& m_;
   std::vector<std::uint32_t>& subst_depth_of_;
-  std::vector<NestedRequest>& queue_;
+  NestedQueue& queue_;
   const std::set<std::string>& assigned_;
   LoopFacts& facts_;
   std::uint32_t origin_;
@@ -4089,6 +5463,7 @@ class Builder {
   Env env_;
   Context ctx_;
   std::string function_;
+  bool partial_;  // reading code with unknown values (NestedRequest::partial)
   std::uint32_t subst_depth_{0};
   std::uint32_t subst_owner_{kNone};
   std::vector<std::uint32_t> open_substitutions_;
@@ -4097,6 +5472,20 @@ class Builder {
   std::vector<LoopBinding> loops_;  // enclosing loops over literal words (1.0.3)
   std::optional<Attachment> attached_;
   bool replaying_{false};  // re-evaluating eval arguments: record nothing
+  std::size_t branches_{0};  // around the current statement, in its function
+  std::size_t rounds_{0};    // the same for loops
+  std::size_t pipes_{0};     // pipelines around the current statement
+  // Values variables may have (1.0.4).
+  struct Change {
+    std::string name;
+    std::optional<Variable> before;
+  };
+  std::vector<Change> log_;                  // changes of env_, undone at the end of a scope
+  Alternative alternative_;                  // which of the other values this model uses
+  std::vector<Write> writes_;                // assignments of this script, by offset
+  std::vector<std::string> uncertain_;       // variables with other values in the current word
+  std::size_t word_depth_{0};
+  std::map<std::string, std::string> references_;  // declare -n NAME=TARGET
 };
 
 // tee / crontab - content comes from the previous pipeline stage.
@@ -4109,20 +5498,9 @@ void resolve_stdin_content(ScriptModel& m, const ModelLimits& limits) {
     if (c.pipeline == kNone || c.stage == 0) {
       continue;
     }
-    const Pipeline& p = m.pipelines[c.pipeline];
-    std::optional<std::string> data;
-    bool ok = true;
-    for (std::uint32_t s = 0; s < c.stage && ok; ++s) {
-      if (p.stages[s].size() != 1) {
-        ok = false;
-        break;
-      }
-      const Command& stage = m.commands[p.stages[s][0]];
-      data = static_stdout(stage, s == 0 ? stage.stdin_text : data, limits.max_static_output);
-      ok = data.has_value();
-    }
-    if (ok) {
-      f.content = data;
+    const std::vector<std::uint32_t>& before = m.pipelines[c.pipeline].stages[c.stage - 1];
+    if (before.size() == 1) {
+      f.content = known_output(m, m.commands[before.front()], limits.max_static_output);
     }
   }
 }
@@ -4160,44 +5538,202 @@ void revoke_loop_resolutions(ScriptModel& m, const LoopFacts& facts,
 
 }  // namespace
 
+bool is_job_scheduler(std::string_view base) noexcept {
+  return base == "at" || base == "batch";
+}
+
+std::optional<std::string> known_output(const ScriptModel& model, const Command& command,
+                                        std::size_t max_bytes) {
+  if (command.pipeline == kNone) {
+    return static_stdout(command, command.stdin_text, max_bytes);
+  }
+  const Pipeline& p = model.pipelines[command.pipeline];
+  std::optional<std::string> data;
+  for (std::size_t s = 0; s <= command.stage && s < p.stages.size(); ++s) {
+    if (p.stages[s].size() != 1) {
+      return std::nullopt;
+    }
+    const Command& stage = model.commands[p.stages[s].front()];
+    data = static_stdout(stage, s == 0 ? stage.stdin_text : data, max_bytes);
+    if (!data.has_value()) {
+      return std::nullopt;
+    }
+  }
+  return data;
+}
+
+std::optional<std::string> with_unknown_values(std::string text) {
+  for (const std::string_view unknown : {"$((...))", "$(...)"}) {
+    for (std::size_t at = text.find(unknown); at != std::string::npos;
+         at = text.find(unknown, at)) {
+      text.replace(at, unknown.size(), kUnknownValue);
+    }
+  }
+  return text.find("(...)") == std::string::npos ? std::optional(std::move(text)) : std::nullopt;
+}
+
+std::vector<std::uint32_t> feeding_commands(const ScriptModel& model, const Command& command) {
+  std::vector<std::uint32_t> out;
+  std::uint32_t stage = command.stage;
+  for (std::uint32_t p = command.pipeline; p != kNone;) {
+    const Pipeline& pipeline = model.pipelines[p];
+    for (std::uint32_t s = 0; s < stage && s < pipeline.stages.size(); ++s) {
+      out.insert(out.end(), pipeline.stages[s].begin(), pipeline.stages[s].end());
+    }
+    stage = pipeline.parent_stage;
+    p = pipeline.parent;
+  }
+  return out;
+}
+
+std::vector<std::uint32_t> previous_stage(const ScriptModel& model, const Command& command) {
+  std::uint32_t stage = command.stage;
+  for (std::uint32_t p = command.pipeline; p != kNone;) {
+    const Pipeline& pipeline = model.pipelines[p];
+    if (stage > 0 && stage <= pipeline.stages.size()) {
+      return pipeline.stages[stage - 1];
+    }
+    stage = pipeline.parent_stage;
+    p = pipeline.parent;
+  }
+  return {};
+}
+
+bool feeds_a_pipe(const ScriptModel& model, const Command& command) noexcept {
+  std::uint32_t stage = command.stage;
+  for (std::uint32_t p = command.pipeline; p != kNone;) {
+    const Pipeline& pipeline = model.pipelines[p];
+    if (std::size_t{stage} + 1 < pipeline.stages.size()) {
+      return true;
+    }
+    stage = pipeline.parent_stage;
+    p = pipeline.parent;
+  }
+  return false;
+}
+
+std::vector<std::uint32_t> fed_commands(const ScriptModel& model, const Command& command) {
+  std::vector<std::uint32_t> out;
+  std::uint32_t stage = command.stage;
+  for (std::uint32_t p = command.pipeline; p != kNone;) {
+    const Pipeline& pipeline = model.pipelines[p];
+    for (std::size_t s = std::size_t{stage} + 1; s < pipeline.stages.size(); ++s) {
+      out.insert(out.end(), pipeline.stages[s].begin(), pipeline.stages[s].end());
+    }
+    stage = pipeline.parent_stage;
+    p = pipeline.parent;
+  }
+  return out;
+}
+
+std::vector<Alternative> further_models(const ScriptModel& first) {
+  std::vector<Alternative> out;
+  for (std::uint32_t v = 1; v <= first.alternatives; ++v) {
+    out.emplace_back(v);
+  }
+  for (std::uint32_t v = 0; first.dash_differs && v <= first.alternatives; ++v) {
+    out.emplace_back(v, true);
+  }
+  return out;
+}
+
 Result<ScriptModel> build_model(const ParsedScript& script, ScriptKind kind,
-                                bash::BashParser& parser, const ModelLimits& limits) {
+                                bash::BashParser& parser, const ModelLimits& limits,
+                                Alternative alternative, std::span<const WrittenCode> written) {
   ScriptModel model;
   model.kind = kind;
   std::vector<std::uint32_t> subst_depth_of;
-  std::vector<NestedRequest> queue;
+  NestedQueue queue;
+  queue.files = written;
+  queue.written.resize(written.size());
+  for (std::size_t i = 0; i < written.size(); ++i) {
+    queue.runs.emplace(written[i].command, i);
+  }
   std::set<std::string> assigned;
   LoopFacts facts;
   {
     collect_assigned_names(script, assigned);
     collect_loop_facts(script, facts);
     Builder b(script, kind, limits, model, subst_depth_of, queue, assigned, facts, kNone, 0, Env{},
-              Context::TopLevel, std::string{});
+              Context::TopLevel, std::string{}, alternative);
     b.run();
     if (b.failure().has_value()) {
       return fail(ErrorCode::InternalAnalyzerUnavailable, "script model limit: " + *b.failure());
     }
   }
-  std::size_t processed = 0;
-  std::size_t nested_bytes = 0;
-  std::size_t nested_scripts = 0;
-  while (processed < queue.size()) {
-    NestedRequest req = std::move(queue[processed++]);
+  struct Budget {
+    std::size_t next{0};
+    std::size_t scripts{0};
+    std::size_t bytes{0};
+  };
+  Budget known;
+  Budget partial;
+  Budget files;
+  KeptWords kept_words;
+  // Adds the commands whose words are kept elsewhere: false when there are none.
+  const auto add_kept_words = [&]() -> Result<bool> {
+    const std::vector<KeptCommand> found = kept_words.next(model);
+    for (const KeptCommand& kept : found) {
+      const Command& runner = model.commands[kept.runner];
+      const std::uint32_t depth =
+          runner.origin == kNone ? 0 : model.origins[runner.origin].depth;
+      const auto origin = static_cast<std::uint32_t>(model.origins.size());
+      const std::uint32_t offset =
+          runner.origin == kNone ? runner.offset : model.origins[runner.origin].offset;
+      Builder b(script, kind, limits, model, subst_depth_of, queue, assigned, facts, origin, depth,
+                Env{}, runner.context, runner.function, alternative);
+      model.origins.push_back(Origin{kept.how, offset, depth, false, kept.runner,
+                                     !kept.command.name.is_static || !all_static(kept.command.args)});
+      const std::uint32_t idx = b.add_kept(kept.command);
+      if (b.failure().has_value()) {
+        return fail(ErrorCode::InternalAnalyzerUnavailable, "script model limit: " + *b.failure());
+      }
+      kept_words.placed(kept, idx);
+    }
+    return !found.empty();
+  };
+  for (;;) {
+    if (known.next == queue.known.size() && partial.next == queue.partial.size()) {
+      const Result<bool> more = add_kept_words();
+      if (!more) {
+        return fail(more.error());
+      }
+      if (*more) {
+        continue;
+      }
+      if (files.next == queue.written.size()) {
+        break;
+      }
+    }
+    Budget& budget = known.next < queue.known.size()       ? known
+                     : partial.next < queue.partial.size() ? partial
+                                                           : files;
+    NestedRequest req;
+    if (&budget != &files) {
+      req = std::move((&budget == &known ? queue.known : queue.partial)[budget.next++]);
+    } else if (std::optional<NestedRequest>& file = queue.written[budget.next++];
+               file.has_value()) {
+      req = std::move(*file);
+    } else {
+      continue;
+    }
     const auto opaque = [&](std::string reason) {
-      model.opaque.push_back(
-          OpaqueCode{req.how, req.outer_offset, std::move(reason), req.decoded, req.command});
+      if (!req.partial) {
+        model.opaque.push_back(
+            OpaqueCode{req.how, req.outer_offset, std::move(reason), req.decoded, req.command});
+      }
     };
     if (req.depth > limits.max_nesting) {
       opaque("nested code exceeds the nesting limit of " + std::to_string(limits.max_nesting));
       continue;
     }
-    if (nested_scripts >= limits.max_nested_scripts ||
-        req.code.size() > limits.max_nested_bytes - nested_bytes) {
+    if (req.over_budget || budget.scripts >= limits.max_nested_scripts ||
+        req.code.size() > limits.max_nested_bytes - budget.bytes) {
       opaque("nested code exceeds the analysis budget");
       continue;
     }
-    ++nested_scripts;
-    nested_bytes += req.code.size();
+    ++budget.scripts;
+    budget.bytes += req.code.size();
     bash::ParseLimits plimits;
     plimits.max_bytes = limits.max_nested_bytes;
     plimits.timeout = std::chrono::milliseconds(2'000);
@@ -4207,12 +5743,13 @@ Result<ScriptModel> build_model(const ParsedScript& script, ScriptKind kind,
       continue;
     }
     const auto origin = static_cast<std::uint32_t>(model.origins.size());
-    model.origins.push_back(Origin{req.how, req.outer_offset, req.depth, req.decoded, req.command});
+    model.origins.push_back(
+        Origin{req.how, req.outer_offset, req.depth, req.decoded, req.command, req.partial});
     collect_assigned_names(*parsed, assigned);
     collect_loop_facts(*parsed, facts);
     Builder nested(*parsed, kind, limits, model, subst_depth_of, queue, assigned, facts, origin,
-                   req.depth,
-                   std::move(req.env), req.context, std::move(req.function));
+                   req.depth, std::move(req.env), req.context, std::move(req.function),
+                   alternative, req.partial);
     if (req.substitution != kNone) {
       nested.run_substitution(req.substitution, req.command);
     } else {
@@ -4222,6 +5759,10 @@ Result<ScriptModel> build_model(const ParsedScript& script, ScriptKind kind,
       return fail(ErrorCode::InternalAnalyzerUnavailable,
                   "script model limit: " + *nested.failure());
     }
+  }
+  if (!kept_words.complete()) {
+    model.opaque.push_back(OpaqueCode{"a command kept in variables or arguments", 0,
+                                      std::string(kKeptTooComplex), false, kNone});
   }
   revoke_loop_resolutions(model, facts, assigned);
   resolve_stdin_content(model, limits);

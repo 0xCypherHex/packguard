@@ -4,6 +4,7 @@
 // Helpers for the Phase 3 script analyzer tests.
 #pragma once
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -98,6 +99,7 @@ struct ScriptOptions {
   std::optional<std::string> package{"packguard-fixture"};
   std::set<std::string> shipped;
   const analyzers::CompiledRulePack* rules{nullptr};
+  std::function<bool(std::string_view)> system_runs;  // ScriptAnalysisOptions::system_runs
 };
 
 inline ScriptRun analyze_script(std::string_view source, const ScriptOptions& o = {}) {
@@ -109,6 +111,7 @@ inline ScriptRun analyze_script(std::string_view source, const ScriptOptions& o 
   analyzers::ScriptAnalysisOptions options;
   options.package_name = o.package;
   options.shipped_paths = o.shipped;
+  options.system_runs = o.system_runs;
   ScriptRun run;
   run.result = analyzers::analyze_script_text(
       input, o.rules != nullptr ? *o.rules : default_rules(), options, &bash_parser());

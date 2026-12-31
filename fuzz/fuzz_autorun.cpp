@@ -4,7 +4,8 @@
 // Fuzzes the analysis of the files the system runs by itself, as Worker B
 // performs it (1.0.4): the readers of every configuration format, the shell
 // text they produce, and the scan of a small package that contains the file,
-// scripts it can call, an environment file and links.
+// scripts it can call, an environment file, links, and two install scripts that
+// can run, write, copy and unpack such files, also each other's.
 //
 // The first two bytes select the location (and with it the format) and small
 // limits. The rest is the content of the package's files, separated by 0x1e.
@@ -16,8 +17,8 @@
 //   * formats that do not run their commands through a shell yield one simple
 //     command each: no byte of the file can end the quoting, so operators,
 //     expansions and redirections of the file stay arguments;
-//   * findings are well formed, bound to a member of the package or to the
-//     artifact, and within the budget of the filesystem analyzer.
+//   * the supervisor accepts the findings: they are well formed, bound to the
+//     member they name, and within the budget of the filesystem analyzer.
 
 #include <algorithm>
 #include <array>
@@ -36,9 +37,11 @@
 #include <packguard/analyzers/autorun.hpp>
 #include <packguard/analyzers/container_analyzer.hpp>
 #include <packguard/analyzers/fs_analyzer.hpp>
+#include <packguard/analyzers/text_scan.hpp>
 #include <packguard/core/sha256.hpp>
 #include <packguard/ingestion/magic_bytes.hpp>
 #include <packguard/rules/toml_rule_loader.hpp>
+#include <packguard/sandbox/backend.hpp>
 
 namespace {
 
@@ -159,20 +162,20 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   const std::uint8_t selector = data[1];
   std::vector<std::string> parts(1);
   for (std::size_t i = 2; i < size; ++i) {
-    if (data[i] == 0x1e && parts.size() < 6) {
+    if (data[i] == 0x1e && parts.size() < 8) {
       parts.emplace_back();
     } else {
       parts.back().push_back(static_cast<char>(data[i]));
     }
   }
-  parts.resize(6);
+  parts.resize(8);
 
   // 1. The reader of the format.
   check_extraction(rule.format, parts[0], parts[1]);
 
   // 2. The text checks accept anything.
-  static_cast<void>(autorun::download_to_shell(parts[0]));
-  static_cast<void>(autorun::download_mention(parts[0]));
+  static_cast<void>(remote_code(parts[0]));
+  static_cast<void>(download_mention(parts[0]));
 
   // 3. The package, as Worker B analyses it.
   ingestion::PackageManifest m;
@@ -182,9 +185,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   m.artifact_sha256 = digest_of("artifact");
   m.metadata.name = "t";
   std::map<std::uint32_t, std::string> blobs;
-  const auto file = [&](std::string path, std::string content, std::uint32_t mode) {
+  const auto file = [&](std::string path, std::string content, std::uint32_t mode,
+                        ingestion::EntryStream stream = ingestion::EntryStream::DebData) {
     ingestion::ManifestEntry e;
-    e.stream = ingestion::EntryStream::DebData;
+    e.stream = stream;
     e.type = EntryType::Regular;
     e.path = std::move(path);
     e.mode = mode;
@@ -218,6 +222,12 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
          (selector & 2U) != 0 ? EntryType::Hardlink : EntryType::Symlink);
     link("./etc/cron.daily/any", parts[5], EntryType::Symlink);
   }
+  for (const auto& [name, script] : {std::pair("./postinst", 6U), std::pair("./preinst", 7U)}) {
+    if (!parts[script].empty()) {
+      m.script_entries.push_back(static_cast<std::uint32_t>(m.entries.size()));
+      file(name, parts[script], 0755, ingestion::EntryStream::DebControl);
+    }
+  }
 
   FsAnalysisOptions options;
   options.rules = (selector & 4U) != 0 ? nullptr : &default_rules();
@@ -235,18 +245,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   if (!result) {
     __builtin_trap();  // the blobs match the manifest
   }
-  if (result->findings.size() > kMaxFsFindings) {
+  if (!sandbox::validate_worker_findings(result->findings, m, m.artifact_sha256).has_value()) {
     __builtin_trap();
-  }
-  for (const Finding& f : result->findings) {
-    const bool bound =
-        f.artifact_sha256 == m.artifact_sha256 ||
-        std::any_of(m.entries.begin(), m.entries.end(), [&](const ingestion::ManifestEntry& e) {
-          return e.sha256 == f.artifact_sha256;
-        });
-    if (!bound || !validate_finding(f).has_value()) {
-      __builtin_trap();
-    }
   }
   return 0;
 }

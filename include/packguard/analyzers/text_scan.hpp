@@ -3,12 +3,13 @@
 //
 // Byte-level script scans that do not need a syntax tree: source locations,
 // invisible / bidirectional Unicode controls (Trojan Source), Shannon
-// entropy and interpreter (shebang) detection. All functions take untrusted
-// bytes and never assume valid UTF-8.
+// entropy, interpreter (shebang) detection, and shell commands in text. All
+// functions take untrusted bytes and never assume valid UTF-8.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -81,5 +82,17 @@ struct Interpreter {
 };
 
 [[nodiscard]] Interpreter detect_interpreter(std::string_view source);
+
+// --- Shell commands in text that is not parsed as shell code (1.0.4) ---------------------
+//
+// One line is judged at a time, after removing quotes and backslashes; comment
+// lines ('#', '//') are ignored. The result is an excerpt of the line.
+
+// "curl ... | sh", "bash -c $(wget ...)" or the like.
+[[nodiscard]] std::optional<std::string> download_to_shell(std::string_view text);
+// The same, "base64 -d ... | sh", or a shell on a network connection.
+[[nodiscard]] std::optional<std::string> remote_code(std::string_view text);
+// The name of a fetcher, raw socket, decoder or pipe into a shell anywhere.
+[[nodiscard]] std::optional<std::string> download_mention(std::string_view text);
 
 }  // namespace packguard::analyzers

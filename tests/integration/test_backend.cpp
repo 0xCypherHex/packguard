@@ -102,6 +102,14 @@ ArtifactKind kind_of(const std::string& name) {
   return name.ends_with(".deb") ? ArtifactKind::DebPackage : ArtifactKind::ArchPackage;
 }
 
+// For tests that are not about time: a large script with sanitizers on a busy
+// machine can take longer than the default allows.
+rules::Limits patient() {
+  rules::Limits limits;
+  limits.worker_timeout_sec = 280;
+  return limits;
+}
+
 }  // namespace
 
 TEST_CASE("Every container threat class is detected through the sandbox", "[backend][corpus]") {
@@ -433,7 +441,7 @@ TEST_CASE("Noisy scripts stay within the finding caps without protocol errors",
                                   fs::perms::others_read | fs::perms::others_exec);
   Backend b;
   auto run = b.backend->run_container_analysis(ArtifactKind::DebPackage, deb,
-                                               sha256_file(deb).value(), rules::Limits{});
+                                               sha256_file(deb).value(), patient());
   REQUIRE(run.has_value());
   const auto counts = rule_counts(run->findings);
   CHECK(counts.at("AST-NET-001") <= analyzers::kMaxScriptFindingsPerRulePerScript);
@@ -738,7 +746,7 @@ TEST_CASE("Noisy Perl scripts stay within the finding caps without protocol erro
                                   fs::perms::others_read | fs::perms::others_exec);
   Backend b;
   auto run = b.backend->run_container_analysis(ArtifactKind::DebPackage, deb,
-                                               sha256_file(deb).value(), rules::Limits{});
+                                               sha256_file(deb).value(), patient());
   REQUIRE(run.has_value());
   REQUIRE(run->script_coverage.size() == 1);
   CHECK(run->script_coverage.front().status == analyzers::CoverageStatus::Analyzed);

@@ -66,8 +66,8 @@ constexpr std::string_view kChangedRationale =
     "The new version changes a file that the system runs by itself: a service, a timer, a udev "
     "or cron job, a boot, kernel, network or login hook. The file and the scripts it calls were "
     "read, and anything dangerous in them is reported on its own; this notice only says that "
-    "what runs unattended after the upgrade is not what ran before it. About one update in "
-    "sixteen contains such a change.";
+    "what runs unattended after the upgrade is not what ran before it. A few percent of the "
+    "updates of a distribution contain such a change.";
 constexpr std::string_view kChangedRemediation =
     "Nothing to do for an update from your distribution. For any other source, compare the file "
     "in both packages (dpkg-deb --extract or bsdtar -x into two directories, then diff).";
@@ -723,7 +723,9 @@ class Comparer {
   // objects; a script that became a program is a change like any other.
   static bool runs_something_else(std::string_view path, const ManifestEntry& b,
                                   const ManifestEntry& c) {
-    if (!analyzers::autorun::classify(path).has_value() ||
+    const auto kind = analyzers::autorun::classify(path);
+    // Kernel parameters rarely name a program; what they run is analysed.
+    if (!kind.has_value() || kind->format == analyzers::autorun::Format::SysctlConfig ||
         (b.content == ingestion::ContentKind::Elf && c.content == ingestion::ContentKind::Elf)) {
       return false;
     }

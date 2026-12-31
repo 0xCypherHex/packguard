@@ -92,11 +92,13 @@ TEST_CASE("Static evasions collapse to the real command name", "[model][deobfusc
   CHECK(find(model_of("${D:=wget} x; $D y\n"), "wget") != nullptr);
   // Decoders mark the value as decoded.
   CHECK(find(model_of("$(echo YmFzaA== | base64 -d) x\n"), "bash")->name.decoded);
-  // Unknown values stay visible placeholders.
+  // Unknown values stay visible placeholders. They may also be empty: then the
+  // next word is the command (1.0.4).
   const ScriptModel u = model_of("$UNKNOWN_CMD arg\n");
-  REQUIRE(u.commands.size() == 1);
+  REQUIRE(u.commands.size() == 2);
   CHECK(u.commands[0].name.text == "${UNKNOWN_CMD}");
   CHECK_FALSE(u.commands[0].name.is_static);
+  CHECK(u.commands[1].name.text == "arg");
 }
 
 TEST_CASE("Brace expansion and wrappers reveal the executed command", "[model][wrappers]") {
@@ -263,7 +265,8 @@ TEST_CASE("Code passed on by other commands is modelled (1.0.4)", "[model][neste
     INFO(src);
     const ScriptModel m = model_of(src);
     CHECK_FALSE(runs(m));
-    CHECK(m.origins.empty());
+    // "$x" as code: read for what is known of it, which is nothing.
+    CHECK(std::all_of(m.origins.begin(), m.origins.end(), [](const Origin& o) { return o.partial; }));
     CHECK(m.opaque.empty());
   }
   // Bounded like any nested code.

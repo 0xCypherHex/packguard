@@ -399,6 +399,11 @@ Result<void> validate_worker_findings(const std::vector<Finding>& findings,
           return fail(ErrorCode::InternalProtocol,
                       "analysis worker exceeded the filesystem/supply-chain finding cap");
         }
+        // 1.0.4: also a file that an install script writes where the system
+        // runs it; its code is in the script.
+        if (f.rule_id == analyzers::kRuleFsSensitivePath && bound(script_digests, f)) {
+          continue;
+        }
         if (!bound(f.category == Category::Filesystem ? fs_digests : supply_digests, f)) {
           return fail(ErrorCode::InternalProtocol,
                       "analysis worker bound a " + std::string(to_string(f.category)) +

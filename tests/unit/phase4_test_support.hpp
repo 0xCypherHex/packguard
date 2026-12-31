@@ -106,7 +106,9 @@ class Phase4Manifest {
                         (e.stream == EntryStream::ArchPackage && p == ".PKGINFO") ||
                         (e.stream == EntryStream::BuildDirectory && p == "PKGBUILD");
       const bool script =
-          (e.stream == EntryStream::DebControl && p == "postinst") ||
+          (e.stream == EntryStream::DebControl &&
+           (p == "config" || p == "preinst" || p == "postinst" || p == "prerm" ||
+            p == "postrm")) ||
           (e.stream == EntryStream::ArchPackage && p == ".INSTALL") ||
           (e.stream == EntryStream::BuildDirectory && (p == "PKGBUILD" || p.ends_with(".install")));
       if (meta) {

@@ -56,7 +56,11 @@ add_executable(
   unit/test_bash_ast.cpp
   unit/test_text_scan.cpp
   unit/test_shell_model.cpp
+  unit/test_shell_flow.cpp
+  unit/test_shell_kept.cpp
   unit/test_shell_reading.cpp
+  unit/test_shell_values.cpp
+  unit/test_written_code.cpp
   unit/test_ast_analyzer.cpp
   unit/test_rule_pack.cpp
   # Phase 4A: ELF, filesystem, capability and supply-chain analyzers
@@ -931,12 +935,12 @@ packguard_cli_test(help_data_dir 0 STDOUT_REGEX "data +${PACKGUARD_INSTALL_FULL_
 
 
 # --- 1.0.1: calibration regression suite -------------------------------------------------
-# tests/data/calibration/fixtures.toml declares 73 minimal .deb packages: the
+# tests/data/calibration/fixtures.toml declares 109 minimal .deb packages: the
 # false positives of the QA week-2 sweep, of real Debian 13 security updates
 # (from 1.0.3) and of the files the system runs after the installation (from
 # 1.0.4) (fp-*), the hostile controls that every calibration must keep
 # detecting (tp-*) and four fail-closed controls (gate-*).
-# expected.tsv holds the required outcome of each of its 81 rows;
+# expected.tsv holds the required outcome of each of its 116 rows;
 # CTest runs one test per row, calibration.<fixture>.<config>. The fixtures
 # are built at test time with libarchive, without dpkg-deb, openssl or Python
 # (none is available in Arch checkdepends or RPM %check), and the setuid
