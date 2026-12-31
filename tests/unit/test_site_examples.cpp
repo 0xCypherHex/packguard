@@ -150,8 +150,18 @@ TEST_CASE("The release notes describe this version", "[release][docs]") {
     CHECK(at != std::string::npos);
     CHECK(at < v102);
   }
+  // 1.0.4: files the system runs, data flow and the shell analyzer's evasions.
+  const std::size_t v103 = changelog.find("\n## 1.0.3 ");
+  REQUIRE(v103 != std::string::npos);
+  CHECK(v103 < v102);
+  for (const char* item :
+       {"F1", "F2", "F3", "F4", "F5", "F6", "A1", "A2", "A3", "A4", "A5", "A6", "D2"}) {
+    INFO(item);
+    CHECK(changelog.find(std::string("**") + item + "**") < v103);
+  }
   for (const char* guide :
-       {"allowlist.md", "site-rule-packs.md", "upgrading-to-1.0.1.md", "upgrading-to-1.0.2.md"}) {
+       {"allowlist.md", "servers.md", "site-rule-packs.md", "upgrading-to-1.0.1.md",
+        "upgrading-to-1.0.2.md", "upgrading-to-1.0.4.md"}) {
     INFO(guide);
     CHECK(fs::is_regular_file(source_dir() / "docs" / guide));
   }

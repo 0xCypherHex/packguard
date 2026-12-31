@@ -7,6 +7,123 @@ All notable changes to PackGuard. Every 1.x release keeps the interfaces frozen 
 report schema 1.0, rule identifiers, exit codes, error codes and the version-1 policy,
 allowlist and rule-pack formats (see "Compatibility (v1.x)" in `README.md`).
 
+## 1.0.4 (2026-12-30)
+
+**Security release.** Upgrading is recommended for every user. PackGuard now reads the files that
+the system runs *after* the installation, the most important gap of the 1.0 series, and it closes
+ways to hide commands from the analyzer in install scripts ("Fixed vulnerabilities" in
+`SECURITY.md`). `docs/upgrading-to-1.0.4.md` lists what to expect after the upgrade.
+
+**Unchanged.** Exit codes, error codes, rule identifiers, report schema 1.0, configuration formats,
+policy keys, the default rule pack, the APT and pacman hooks and their lifecycle, and
+`/etc/packguard/policy.toml` (byte-for-byte). There are no new dependencies.
+
+### Files that the system runs after the installation
+
+* **F1** systemd units and drop-ins, D-Bus services, udev, modprobe and sysctl rules, cron,
+  logrotate and init jobs, login and network hooks, generators, kernel and initramfs hooks and more
+  (`README.md` has the list) are read with the rules of the program that uses them, and what they
+  run is analysed with the shell and Perl analyzers. A command is followed to the script of the
+  same package it runs, at any depth. Findings have the existing rule FS-PATH-001: CRITICAL for
+  code that is downloaded or decoded and then executed and for remote shells, HIGH for changes that
+  install scripts are already blocked for (sudo rules, accounts, SSH keys, PAM, `ld.so.preload`,
+  setuid programs, ...), MEDIUM for shell code that cannot be analysed next to signs of a download.
+  Files in other languages are listed in one INFO finding. The finding is bound to the file that
+  holds the code, not to the unit that runs it. A payload file never causes exit code 2.
+* **F2** The scripts of the package that an install script runs are analysed the same way. Until
+  1.0.3 a clean `postinst` that called `/usr/lib/x/setup` was all PackGuard saw.
+* **F3** Data flow. What a script downloads or decodes is followed through pipes, substitutions,
+  variables, here-documents, files, archives, descriptors, functions and nested code to the command
+  that executes it. AST-NET-001 and AST-OBF-001 are CRITICAL for all of them, no longer only for a
+  direct pipe, `$(...)` or a file with a literal path. A shell on a network connection through a
+  named pipe and `/dev/tcp` on a compound command are reported too.
+* **F4** `packguard diff` and the hooks: DIFF-PERSIST-001 also covers boot-loader, kernel,
+  initramfs, sleep and shutdown hooks (MEDIUM), power event hooks and user units in every directory
+  (LOW), and reports other content in an existing file that the system runs (LOW, no effect on the
+  verdict in the `balanced` profile). Findings are matched without line numbers and without the
+  unit that leads to a script, so a harmless change of a file does not turn old findings into new
+  ones.
+* **F5** What the scripts of a package write, copy, link or move counts as a file of the package: in
+  one of those places (`cat > /etc/cron.d/x <<EOF`, `systemctl enable FILE`), and anywhere else when
+  another script or a service runs it. Until 1.0.3 it was enough to split the work between two files:
+  the `preinst` writes a script and the `postinst` runs it, or the `postinst` copies a harmless-looking
+  data file to the path that a service starts. Of 154 places where the system looks for files to run,
+  an install script could write to 107 without any finding. A finding about a file that a script writes
+  is bound to the script.
+* **F6** What cannot be reviewed does not pass in silence. A script of the package that stores a
+  download, or data that it decodes (`base64 -d /usr/share/x/data > ...`), where the system or another
+  file of the package runs it is CRITICAL, one that unpacks an archive or a compressed file there is
+  HIGH. When an install script copies files there in a way that is not followed (`find ... -exec cp`,
+  `tar | tar`, a line of Perl), the files of the package that it names are read, and one that downloads
+  and runs code is HIGH.
+
+### Shell analyzer
+
+* **A1** Syntax that used to fail closed (exit 2) is read: `[ \( ... \) -o ... ]`, `case` patterns
+  without blanks, `( ... ) then`, `for x do`, `<<EOF;`, nested backquotes and more. On Ubuntu
+  24.04, 60 of the 61 maintainer scripts that 1.0.3 refused because of their syntax are analysed,
+  among them those of samba, cryptsetup, libvirt-daemon-system, spamassassin, etckeeper and
+  popularity-contest. The script is read in up to three ways, each verified completely; a tree with
+  an error node is never accepted.
+* **A2** Constructs that hid a command are seen or refused: a group after `!`, `time` or `coproc`,
+  `$(...)` at the start of an indented here-document line or in `${x#...}`, nested backquotes,
+  redirections in front of operands (`sh >/dev/null -c ...`) or alone (`> file`), reserved words as
+  arguments, code given to `trap`, `find -exec sh -c`, `flock -c`, `setpriv`, `systemd-run`,
+  `start-stop-daemon`, `script`, `at`, and code in the subscript of a variable
+  (`unset 'a[$(...)]'`). Text that Bash does not run (`\$(...)` on an indented here-document line) is
+  no longer reported.
+* **A3** A variable is analysed with every value it can have, not only that of the last assignment
+  in the text (`c=curl; if false; then c=true; fi; $c ...`), including values from functions,
+  loops, `read`, `printf -v` and `declare -n`. Aliases are expanded, and a function named like
+  `echo` or `cat` no longer makes PackGuard predict the wrong output.
+* **A4** Code with unknown values (`sh -c "curl $URL | sh"`) is still reported as computed code
+  (AST-OBF-002), and what is written in it is analysed too.
+* **A5** `git clone` and its like count as downloads (AST-NET-001). A script with more than 64
+  findings of one rule keeps the most severe ones.
+* **A6** Text that becomes code. A file that the script writes and runs (`cat > "$f" <<EOF ... EOF;
+  sh "$f"`) is analysed with every rule, like the argument of `sh -c`; until 1.0.3 nothing in it was
+  seen. Text that `sed` or another program changes before it runs, and text from the script's own
+  comments that it runs, is AST-OBF-002 (HIGH). Text that downloads code and runs it, in one line or
+  in several, is AST-NET-001 (HIGH) when it is written to a file or given to another program (`make`,
+  `vim -c`, `sed '1e ...'`), unless it is only printed. `su user`, `chroot dir` and `sudo -s` that read
+  a here-document count as shells. AST-OBF-001 also follows what decoders write to a file by themselves
+  (`openssl enc -d -out x`, `xxd -r in out`, `gpg -d -o x`) and, in install scripts, every compressed
+  file.
+* **A7** Commands whose words are somewhere else. Until 1.0.3 `CMD='curl -s URL'; $CMD | sh` had no
+  finding, and neither had the same command in the arguments of a function (`run() { "$@"; }`), of the
+  script (`set --`) or of `sh -c`, in an array, a loop, a here-document that is read line by line, the
+  input of `xargs` or the arguments of `find -exec`. Values are now split into words as the shell does
+  it, and these commands are found, also when only a part of a value is known, and analysed with every
+  rule. So are a program under another name (`ln -s /usr/bin/curl x`), one that a pattern names
+  (`/usr/bin/cur?`), and what `systemd-run`, `start-stop-daemon` and similar programs start. The
+  evidence says where the command comes from (`[inside function run]`). A script that combines its
+  values in too many ways is AST-OBF-002 (HIGH). What a function does with a path or a mode that it is
+  given is not looked at ("Residual risks" in `SECURITY.md`).
+* **A8** Details of the shells. `echo` and `printf` of dash, the `/bin/sh` of Debian, decode escapes
+  that those of Bash leave alone (`echo 'c\165rl ...' | sh`), so such a script is read in both ways.
+  The pipe behind the here-document of a compound command (`{ cat; } <<E | sh`) and the blank between
+  two variables in quotes (`"$a $b"`) are no longer lost.
+
+### Results on real packages
+
+* 36 901 maintainer scripts, all of Ubuntu 24.04 `main` and `universe`: besides the 60 scripts
+  above, three that had no finding get a HIGH one: man-db (its `postinst` makes `man` setuid when the
+  administrator asks for it), inn2 and mailman3-web (`su -c` with values that are computed at run
+  time).
+* 2 905 packages of the same release with files that the system runs or scripts that `postinst` runs:
+  ten that 1.0.3 allowed are now blocked, man-db among them, all for what they do by design
+  (`docs/upgrading-to-1.0.4.md`); three get a warning; 24 that failed closed are allowed.
+* The same for Ubuntu 22.04, 25.04 and 26.04, with another 122 719 scripts and 9 951 packages: 8 to 12
+  packages of each release are newly blocked, nearly always the same ones, and 19 to 25 that failed
+  closed are allowed. In none of the four does a maintainer script run a hidden download.
+* 662 real updates: no finding of 1.0.3 is lost; 38 updates get the LOW notice of F4.
+
+### Documentation
+
+* **D2** `docs/servers.md`: setup for servers with unattended upgrades, with the first filling of
+  APT's cache, backups, and updates of PackGuard itself. `docs/upgrading-to-1.0.4.md`.
+* **Calibration.** 70 new fixtures; 116 calibration tests.
+
 ## 1.0.3 (2026-12-27)
 
 Analyzer release from the field test with real Debian 13 security updates (QA week 4). Two shell

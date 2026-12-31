@@ -31,7 +31,8 @@ Treat the following as security vulnerabilities:
 * temporary files left behind, or files written outside their intended location;
 * a worker that escapes its namespaces, Landlock domain or seccomp filter, or outlives its supervisor;
 * a decompression bomb or oversized input that exhausts memory, disk or time instead of failing closed;
-* a script construct that bash executes differently from how PackGuard models it (a parser differential) without the script being reported as unanalysable, or a static evasion of a documented detector (quote splitting, ANSI-C strings, variables, wrappers, nested `eval`/`sh -c`/here-documents);
+* a script construct that bash executes differently from how PackGuard models it (a parser differential) without the script being reported as unanalysable, or a static evasion of a documented detector (quote splitting, ANSI-C strings, variables, aliases, wrappers, nested `eval`/`sh -c`/here-documents, or a way from a download to its execution that the data flow analysis does not follow);
+* a file that the system runs by itself after the installation, in one of the locations listed in `README.md`, whose shell or Perl code downloads and executes something without a finding;
 * rule-pack loading flaws: a malformed or unbounded rule that is accepted, a rule pack an unprivileged user can plant for root, or a regular expression whose cost is not bounded;
 * `packguard diff` flaws: a diff that exits 0 although either package was not fully analysed, a finding the candidate introduces that is classified as unchanged or resolved without a matching baseline finding, or supervisor code that reads artifact bytes instead of the workers' validated results;
 * hook flaws: `scan-hook` exiting 0 for a transaction in which a package was blocked, could not be located or could not be analysed; a package file that the package manager installs but the hook did not analyse; a baseline used for comparison that is not the trusted cached copy of the installed version; a confirmation prompt answered by anything other than the user typing on the terminal; worker output reaching the terminal unsanitised.
@@ -112,6 +113,7 @@ Root, and anyone who can write root-owned configuration or caches, is trusted: s
 |---|---|
 | Archive tricks: traversal, links, devices, shadowing, polyglots, disguised files, decompression bombs | findings or a fail-closed abort in the ingestion worker; member names never touch the filesystem (2, 7) |
 | Malicious install scripts, obfuscated or nested; parser differentials against bash | static deobfuscation and nested analysis; parse trees verified against the source; anything unverifiable trips the coverage gate (1) |
+| Malicious code in a unit, hook, job or script that the system runs after the installation, behind a clean install script, or placed there by it (1.0.4) | those files and the package's scripts they call are analysed; a finding is bound to the file that holds the code (8) |
 | Malicious or weakly hardened ELF files, setuid bits, capabilities, persistence drops, takeover metadata | dedicated analyzers; findings bound to member digests (8) |
 | Exploiting a parser (libarchive, tree-sitter, libelf, PCRE2, the Perl lexer) | parsing only in unprivileged, namespaced, Landlocked, seccomp-filtered workers with rlimits and a deadline; supervisor validates all output (2, 3, 9) |
 | Making the auditor say "clean": crashes, hangs, oversized output, protocol tricks, unanalysable content | every such case exits 1 or 2; bounded output; coverage gate (1, 9) |
@@ -123,7 +125,18 @@ Root, and anyone who can write root-owned configuration or caches, is trusted: s
 
 ### Residual risks and non-goals
 
-* **Static analysis is not proof of safety.** PackGuard judges install-time content and well-defined properties of installed files. It does not execute packages, does not analyse what an ELF program does at run time, and cannot detect malicious behaviour that only a program's later execution reveals. A clean verdict means "no rule matched in content that was completely analysed".
+* **Static analysis is not proof of safety.** PackGuard judges install-time content, the files the system runs by itself, and well-defined properties of the other installed files. It does not execute packages, does not analyse what an ELF program does at run time, and cannot detect malicious behaviour that only a program's later execution reveals. A clean verdict means "no rule matched in content that was completely analysed".
+* **Code that runs after the installation (1.0.4).** For install scripts PackGuard refuses what it cannot analyse. For the files of the payload it does not, because almost every daemon would be refused. A package can therefore be allowed although it contains:
+  * malicious ELF programs, or scripts in Python, Ruby, JavaScript, Tcl, csh, fish and other languages, that a service or job starts. Scripts are listed in an INFO finding, programs are not. Only a line such as `curl … | sh` is found in them;
+  * shell commands whose text is only known when they run (`eval "$X"` with data from a configuration file or the network), and a service that sends data out or listens on a port;
+  * a download that a file of another package runs, or a program in another language;
+  * code in an archive or a compressed file of the package that a script unpacks: these are not opened. PackGuard reports the unpacking when the result goes where the system, a script or a service runs it;
+  * a file that a script copies in a way that is not followed (`find … -exec cp`, a line of Perl) and that does something else than download and run code, such as adding a sudo rule. A compiled program can copy files without being seen;
+  * files that the first boot or another program creates or runs: `tmpfiles.d`, `binfmt.d`, `.pth` files of Python, shell completions, plugins, and the configuration of other daemons (rsyslog, fail2ban, xinetd);
+  * a script in `/usr/bin` that nothing in the package runs. It runs when a user calls it.
+* **Programs that an install script runs.** A shell or Perl script of the package that `postinst` runs is analysed like the files above (1.0.4). A compiled program, or a script in another language, is not; such a script is listed in the INFO finding.
+* **Commands that other programs run for an install script** (an editor, `make`, `gdb`, `ssh`): only a line such as `curl … | sh` in their text is found.
+* **Values that a script passes to its own functions (1.0.4).** A command among them is found, and so is a download that they lead to. A path, a mode or the name of an account is not: when the function has the `chmod` or `cp` and the call has the path, the rules for setuid bits and for files of the system do not see the two together. The same holds for a path or a mode that the script reads from text. Official packages use such functions for ordinary directories, base-files among them, and would be blocked.
 * **Time of check to time of use.** dpkg and pacman read a package file again after the hook. For files in the root-owned caches this is a race only root can win; a file a user hands to `pacman -U` from their own directory can be replaced by that user between the hook and the extraction.
 * **Hook coverage.** The hooks live in libapt-pkg (`DPkg::Pre-Install-Pkgs`) and libalpm, so every front end built on them is audited; a libalpm front end that installs a file PackGuard cannot locate in the cache is refused (exit 1). `dpkg -i` and manual extraction run no hook. This is a gate for the package managers, not a boundary against root.
 * **Degraded sandboxes.** On hosts that restrict unprivileged user namespaces (for example Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1`) or lack Landlock, `balanced` and `permissive` run with privilege drop, seccomp and rlimits only. Use `strict` where that is unacceptable, and treat "sandbox degraded" warnings as findings about the host.
@@ -140,21 +153,37 @@ Root, and anyone who can write root-owned configuration or caches, is trusted: s
 4. Make sure the sandbox is complete: run `packguard scan` on any package and confirm that no "sandbox degraded" warning appears.
 5. Review allowlist entries like code: each one pins one rule to one digest and one package name with a reason, never a package name alone (`docs/allowlist.md`). Regenerate the digests of entries that pre-approve setuid programs for fresh installs after **every** security update or rebuild of those packages; until then the findings return and unattended fresh installs block (fail closed). Upgrades through the hooks do not need such entries as long as the package manager keeps the installed version's package file (APT: `Binary::apt::APT::Keep-Downloaded-Packages "true";`, no periodic `autoclean`; pacman's cache keeps installed versions): findings present in both versions are unchanged and do not block.
 6. Deploy site rule packs from the shipped examples (`/usr/share/doc/packguard/examples/rules.d/`, see `docs/site-rule-packs.md`) only after `packguard verify-rules`. When upgrading from 1.0.0, replace a deployed `51-site-statoverride-setuid.toml` with the 1.0.1 example, which no longer duplicates AST-SEC-013/AST-SEC-022. Also remove the 1.0.0 allowlist bridge entries for procps, systemd, dbus-broker and nftables, which 1.0.1 makes obsolete. Keep base-passwd; keep apache2 only if it must exit 0 rather than warn (`docs/upgrading-to-1.0.1.md`).
-7. Keep unattended upgrades non-interactive: a `prompt` verdict then blocks, and the log shows why.
+7. Keep unattended upgrades non-interactive: a `prompt` verdict then blocks, and the log shows why. On a server with unattended upgrades, follow [`docs/servers.md`](docs/servers.md): without the installed version's package file in APT's cache, the upgrades of packages with setuid programs, and of many others, block.
 
 ## Supported versions
 
 | Version | Security fixes |
 |---|---|
-| 1.0.3 (latest 1.0.x) | yes |
-| 1.0.2 | no: upgrade to 1.0.3, a drop-in replacement (shell analyzer fixes; see `CHANGELOG.md`) |
-| 1.0.1 | no: upgrade to 1.0.3, which includes the 1.0.2 APT hook order fix (see "Fixed vulnerabilities"; `docs/upgrading-to-1.0.2.md`) |
-| 1.0.0 | no: upgrade to 1.0.3, a drop-in replacement with the same interfaces (`docs/upgrading-to-1.0.1.md`, then `docs/upgrading-to-1.0.2.md`) |
-| earlier development snapshots (phases 1 to 5A) | no: upgrade to 1.0.3 |
+| 1.0.4 (latest 1.0.x) | yes |
+| 1.0.3 | no: upgrade to 1.0.4, which fixes ways to hide commands in install scripts (see "Fixed vulnerabilities"; `docs/upgrading-to-1.0.4.md`) |
+| 1.0.2 | no: upgrade to 1.0.4 (`docs/upgrading-to-1.0.4.md`) |
+| 1.0.1 | no: upgrade to 1.0.4, which includes the 1.0.2 APT hook order fix (`docs/upgrading-to-1.0.2.md`, then `docs/upgrading-to-1.0.4.md`) |
+| 1.0.0 | no: upgrade to 1.0.4 (`docs/upgrading-to-1.0.1.md`, `docs/upgrading-to-1.0.2.md`, `docs/upgrading-to-1.0.4.md`) |
+| earlier development snapshots (phases 1 to 5A) | no: upgrade to 1.0.4 |
 
-Fixes are released as 1.0.x updates that keep the frozen 1.x interfaces (report schema 1.0, rule identifiers, exit and error codes, configuration format 1; see "Compatibility" in `README.md`). Only the latest 1.0.x release receives fixes. 1.0.1 changed detection and scoring without changing an interface; 1.0.2 changed the APT hook's link name and added its order check; 1.0.3 changed the shell analyzer (globs in tests, `eval` in loops over literal words) without changing an interface; `CHANGELOG.md` lists what changed.
+Fixes are released as 1.0.x updates that keep the frozen 1.x interfaces (report schema 1.0, rule identifiers, exit and error codes, configuration format 1; see "Compatibility" in `README.md`). Only the latest 1.0.x release receives fixes. 1.0.1 changed detection and scoring without changing an interface; 1.0.2 changed the APT hook's link name and added its order check; 1.0.3 changed the shell analyzer (globs in tests, `eval` in loops over literal words) without changing an interface; 1.0.4 added the analysis of the files that the system runs and fixed evasions of the shell analyzer, also without changing an interface; `CHANGELOG.md` lists what changed.
 
 ## Fixed vulnerabilities
+
+### 1.0.4: install scripts could hide commands from the shell analyzer
+
+* **Affected:** 1.0.0 to 1.0.3, on every distribution: the APT and pacman hooks and the CLI, for `.deb` maintainer scripts, `.INSTALL` files and PKGBUILDs.
+* **Impact:** a script written for the purpose could run any command, such as a download piped to a shell, and be reported as clean (exit 0). The kinds of construct:
+  * syntax that the Bash grammar reads as text or as an argument, and that the checks of the parse tree did not cover: a group after `!`, `time` or `coproc`; a substitution at the start of an indented here-document line or inside `${x#…}`; nested backquotes; a redirection in front of the operands of `sh -c`, or on its own;
+  * code that other commands run: `trap`, `find -exec sh -c`, `flock -c`, `setpriv`, `systemd-run`, `start-stop-daemon`; a shell that `su user`, `chroot dir` or `sudo -s` starts and that reads a here-document;
+  * a file that the script writes and then runs, `cat > /tmp/x <<EOF … EOF; sh /tmp/x`, or that another file of the package runs: a script written by the `preinst` and run by the `postinst`, or a data file that the `postinst` copies to the path that a service starts;
+  * variables whose value the model took from the last assignment in the text, although that assignment is in a branch that does not run, in a function or in a loop; `read` and `printf -v`;
+  * a command whose words are not in one place: in an unquoted variable (`CMD='curl …'; $CMD | sh`), an array, the arguments of a function or of the script, a loop, or text that `read`, `xargs` or `find -exec` turns into a command; and a program under another name or named by a pattern;
+  * differences between the shells: `echo` and `printf` of dash decode escapes that those of Bash do not; and what a compound command with a here-document writes to a pipe;
+  * aliases, and functions with the name of a command whose output the model predicts (`echo`, `cat`, `tr`).
+* **Found:** 2026-12-29 and 2026-12-30, in a review of the shell analyzer for 1.0.4: by hand, with a generator of random valid scripts whose commands are known, and by writing every known way to run a download in 17 other ways. There is no sign of use. In the maintainer scripts of Ubuntu 22.04, 24.04, 25.04 and 26.04, 159 620 in all, the fixed analyzer finds no hidden download.
+* **Fix:** each construct is read, or the script is refused (exit 2). Variables are analysed with every value they can have, and files that the script writes and runs with every rule. `CHANGELOG.md`, A2 to A8, F5 and F6.
+* **Check a system:** scan again, with 1.0.4, the packages you installed from outside your distribution: `packguard scan FILE`.
 
 ### 1.0.2: the APT hook ran after other `DPkg::Pre-Install-Pkgs` commands
 

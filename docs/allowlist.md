@@ -6,7 +6,7 @@
 This guide covers day-to-day work with `/etc/packguard/allowlist.toml`, the file of reviewed,
 hash-pinned exceptions: what an entry can approve, how to write one from a report, when its
 digests must be regenerated, and how upgrades avoid the problem altogether. It applies to
-PackGuard 1.0.1. `packguard-policy(5)` is the reference for the file format.
+PackGuard 1.0.1 and later. `packguard-policy(5)` is the reference for the file format.
 
 ## What an entry approves
 
@@ -25,6 +25,9 @@ reason       = "base-passwd 3.6.7 owns /etc/passwd; reviewed by <name>, <date>."
   maintainer script, an ELF file, a regular file of the payload). For `CONT-*` findings, and
   for filesystem findings about directories and links, it is the package file itself. Every
   report prints it: `sha256` in the terminal report, `findings[].artifact_sha256` in JSON.
+  For a finding whose evidence ends with `[run by …]` (1.0.4), it is the script that holds the
+  code, not the unit or job that runs it: the entry survives a change of the unit and expires
+  with the script.
 * **`package_name`** narrows the entry to one package. **Always set it.**
 * **`reason`** is required. It is printed next to every suppressed finding, so write down who
   reviewed what and when.

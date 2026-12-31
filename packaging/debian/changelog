@@ -1,3 +1,32 @@
+packguard (1.0.4-1) unstable; urgency=high
+
+  * Security: install scripts could hide commands from the shell analyzer
+    (1.0.0 to 1.0.3; SECURITY.md, "Fixed vulnerabilities"). Syntax the Bash
+    grammar takes for text, code given to trap, find -exec sh -c, flock and
+    the like, variables with more than one possible value, commands kept in
+    variables, arrays or the arguments of functions, aliases, functions
+    named like echo or cat, and files that the script writes and runs are
+    now read, or the script is refused.
+  * Files that the system runs after the installation are analysed (rule
+    FS-PATH-001): systemd units, D-Bus services, udev, modprobe and sysctl
+    rules, cron, logrotate and init jobs, login, network, power, kernel,
+    initramfs and boot-loader hooks, with the package's scripts they call.
+    So are the scripts of the package that an install script runs, and the
+    files that it writes or copies to such a place.
+  * Downloads and decoded data are followed through pipes, variables, files,
+    functions and nested code to the command that executes them
+    (AST-NET-001, AST-OBF-001).
+  * Shell syntax that used to fail closed (exit 2) is analysed: samba,
+    cryptsetup, libvirt-daemon-system, spamassassin and others.
+  * packguard diff reports other content in a file that the system runs
+    (DIFF-PERSIST-001 LOW).
+  * New guides: docs/servers.md and docs/upgrading-to-1.0.4.md.
+  * Exit codes, error codes, rule identifiers, report schema 1.0,
+    configuration formats, policy keys, the APT hook and
+    /etc/packguard/policy.toml are unchanged; no new dependencies.
+
+ -- PackGuard Contributors <packguard@example.org>  Wed, 30 Dec 2026 06:00:00 +0000
+
 packguard (1.0.3-1) unstable; urgency=medium
 
   * Shell analyzer fixes for real Debian 13 security updates (QA week 4);

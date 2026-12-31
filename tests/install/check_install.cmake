@@ -98,8 +98,10 @@ if(DOCS)
   endforeach()
   # 1.0.1: operational guides and site examples (documentation, never in FULL_CONFDIR).
   # 1.0.2: upgrade notes for the APT hook order fix.
-  foreach(doc docs/allowlist.md docs/site-rule-packs.md docs/upgrading-to-1.0.1.md
-              docs/upgrading-to-1.0.2.md examples/allowlist.toml examples/rules.d/50-site-ssh-key-exfil.toml
+  # 1.0.4: the guide for servers.
+  foreach(doc docs/allowlist.md docs/servers.md docs/site-rule-packs.md
+              docs/upgrading-to-1.0.1.md docs/upgrading-to-1.0.2.md
+              docs/upgrading-to-1.0.4.md examples/allowlist.toml examples/rules.d/50-site-ssh-key-exfil.toml
               examples/rules.d/51-site-statoverride-setuid.toml)
     expect_file("${docdir}/${doc}" 644 "${SOURCE_DIR}/${doc}")
   endforeach()

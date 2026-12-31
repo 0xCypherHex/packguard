@@ -3,7 +3,7 @@
 .\"
 .\" packguard-rules(5). Paths are written for the distribution layout
 .\" (prefix /usr); the build rewrites them for other install prefixes.
-.TH PACKGUARD-RULES 5 2026-12-27 "PackGuard 1.0.3" "File Formats"
+.TH PACKGUARD-RULES 5 2026-12-30 "PackGuard 1.0.4" "File Formats"
 .SH NAME
 packguard\-rules \- PackGuard rule packs, rule identifiers and report formats
 .SH SYNOPSIS
@@ -316,10 +316,21 @@ Bidirectional and zero\-width characters (Trojan Source), with exact line
 and column; runs on every script, even one that cannot be parsed.
 .TP
 .B AST\-OBF\-001
-Decode\-to\-exec: decoded data executed by a shell or eval.
+Decode\-to\-exec: decoded data executed by a shell or eval, directly or by way
+of variables, files, functions and pipes (1.0.4).
 .TP
 .B AST\-OBF\-002
 Dynamic evaluation of computed code.
+What is written in code with unknown values, such as
+.RI \(lq "sh \-c \(dqcurl $URL | sh\(dq" \(rq,
+is analysed as well, with every rule (1.0.4).
+A command is found wherever its words are: in variables and arrays, in the
+arguments of the script and of its functions, in loops and in here\-documents
+(1.0.4).
+A script that combines them in too many ways is reported.
+A file that the script writes and runs is analysed like nested code; text that
+a program changes first, or that the script takes from its own comments, is
+reported (1.0.4).
 An eval inside a for loop over literal words is analysed once per value
 instead, as nested code, when nothing in the script can change the loop
 variable before the eval (1.0.3).
@@ -344,9 +355,14 @@ interpreter is still
 .BR AST\-OBF\-001 .
 .TP
 .B AST\-NET\-001
-Network access (download tools, sockets,
+Network access (download tools,
+.B git clone
+and the like, sockets,
 .IR /dev/tcp ),
-critical when the data reaches a shell or interpreter.
+critical when the data reaches a shell or interpreter: through a pipe or a
+substitution, and since 1.0.4 also through variables, files, archives,
+here\-documents, file descriptors, functions and nested code.
+High (1.0.4) for text with such a command that another program may run.
 .TP
 .B AST\-PERSIST\-007
 systemd units, generators and targets written, linked or enabled.
@@ -594,6 +610,31 @@ Executables and /etc entries owned by unexpected users or groups.
 .B FS\-PATH\-001
 Files installed into sensitive locations (ld.so.preload, sudoers, APT and
 pacman hooks, cron, PAM, root's SSH directory, /home).
+.IP
+Since 1.0.4 also what the files do that the system runs by itself: systemd
+units and generators, D\-Bus services, desktop autostart, udev, modprobe and
+sysctl rules, cron, logrotate and init jobs, login, network, power, kernel,
+initramfs and boot\-loader hooks, and package\-manager hooks.
+Commands are followed to the scripts of the package that they run, and so are
+the commands of install scripts.
+Files that a script of the package writes, or copies or links from the package,
+are read as if the package shipped them: in these places, and elsewhere when
+another script or a service runs them.
+Critical: downloaded or decoded code is executed, or a shell is attached to a
+network connection.
+High: changes that install scripts are reported for as critical or high (sudo
+rules, accounts, SSH keys, PAM, ld.so.preload, setuid programs, ...); an archive
+or a compressed file that a script unpacks where it runs; a file that downloads
+and runs code and that an install script may copy there; and content that is
+refused because of a limit.
+Medium: shell code that cannot be analysed next to signs of a download, and a
+login script that edits its user's startup files.
+Info: one finding per package that lists files in languages that are not
+analysed.
+.IP
+The finding names, and is bound to, the file that holds the code; its evidence
+ends with the file that leads there:
+.RI \(lq "[run by systemd unit " UNIT " via " SCRIPT ] \(rq.
 .TP
 .B FS\-CAP\-001
 File capabilities.
@@ -612,7 +653,8 @@ A binary lost NX, PIE, RELRO or BIND_NOW, or gained a dangerous search
 path.
 .TP
 .B DIFF\-PERSIST\-001
-A new persistence location.
+A new persistence location, or (1.0.4, low) other content in an existing file
+that the system runs by itself.
 .TP
 .B DIFF\-SCRIPT\-001
 A new install\-time script, or a changed script interpreter.

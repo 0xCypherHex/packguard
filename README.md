@@ -7,7 +7,7 @@ PackGuard (`packguard`) audits packages for security problems **before they are 
 
 It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. When it is unsure, it fails closed: if an artifact could not be fully analysed, PackGuard never reports it as clean.
 
-## Status: v1.0.3
+## Status: v1.0.4
 
 | Component | State |
 |---|---|
@@ -34,10 +34,11 @@ It treats every package, maintainer script, PKGBUILD and ELF binary as hostile. 
 | v1.0.1 calibration against a 239-package field sweep: analyzer fixes C1–C6, default-pack matchers R1–R3, per-rule score decay S1, 41-test calibration suite, site examples (see [`CHANGELOG.md`](CHANGELOG.md)) | ✅ 1.0.1 |
 | v1.0.2 security fix: the APT hook runs before every other `DPkg::Pre-Install-Pkgs` command (`00packguard`; `dpkg-preconfigure` used to execute debconf `config` scripts before the audit), migration in the maintainer scripts, and a fail-closed order check in `scan-hook --apt` | ✅ 1.0.2 |
 | v1.0.3 shell analyzer fixes from real Debian 13 security updates: a glob in a `[ ... ]` test word no longer fails closed (unattended-upgrades), an `eval` in a loop over literal words is analysed per value (kernel image `postrm`), calibration suite of 46 tests | ✅ 1.0.3 |
+| v1.0.4 security release: **reads the files that the system runs after the installation** (systemd units, D-Bus, udev, cron, init, login, boot and kernel hooks) and the package's scripts they call, follows downloads to where they are executed, reads shell syntax that used to fail closed, and closes ways to hide commands in install scripts, such as a command kept in a variable or a script that the script writes and runs; calibration suite of 116 tests | ✅ 1.0.4 |
 
-Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, every ELF binary, file modes, owners and capabilities, and package metadata, and the result is a full verdict (exit 0/10/20/30). `packguard diff` runs that complete analysis for both package versions and judges what the new version introduces (see "Package diff" below).
+Every scan runs end to end: two sandboxed workers ingest and analyse the artifact, including the content of every install-time shell script, every file that the system runs by itself after the installation, every ELF binary, file modes, owners and capabilities, and package metadata, and the result is a full verdict (exit 0/10/20/30). `packguard diff` runs that complete analysis for both package versions and judges what the new version introduces (see "Package diff" below).
 
-**Coverage gate.** PackGuard never reports an artifact as clean without analysing it. Install-time content that this build cannot verify still goes through the complete sandboxed analysis and then fails closed with **exit code 2** (`internal_analyzer_unavailable`); the error lists exactly what was not analysed and summarises the findings. Today that is: script members that are not regular files (a symlinked `.INSTALL`), scripts for interpreters other than a Bourne shell or perl (`#!/usr/bin/python3`, zsh, an ELF), scripts that tree-sitter-bash cannot parse the way bash would (see "Parser differentials" below) or that exceed the analysis limits, Perl maintainer scripts the Perl analyzer cannot verify statically (see "Perl maintainer scripts" below: obfuscated, eval-packed, source-filtered or ambiguous code). A `diff` fails closed (exit 2) when either of its two packages has such content or any container, sandbox or protocol failure.
+**Coverage gate.** PackGuard never reports an artifact as clean without analysing it. Install-time content that this build cannot verify still goes through the complete sandboxed analysis and then fails closed with **exit code 2** (`internal_analyzer_unavailable`); the error lists exactly what was not analysed and summarises the findings. Today that is: script members that are not regular files (a symlinked `.INSTALL`), scripts for interpreters other than a Bourne shell or perl (`#!/usr/bin/python3`, zsh, an ELF), scripts that PackGuard cannot parse the way bash would (see "Parser differentials" below) or that exceed the analysis limits, Perl maintainer scripts the Perl analyzer cannot verify statically (see "Perl maintainer scripts" below: obfuscated, eval-packed, source-filtered or ambiguous code). A `diff` fails closed (exit 2) when either of its two packages has such content or any container, sandbox or protocol failure.
 
 ## Installation
 
@@ -47,9 +48,9 @@ The packaging lives in `packaging/`; each package is built from this source tree
 
 | Distribution | Build | Install |
 |---|---|---|
-| Debian 12/13 (and Ubuntu) | `cp -r packaging/debian debian && dpkg-buildpackage -b --no-sign` | `sudo apt install ../packguard_1.0.3-1_amd64.deb` |
-| Arch Linux | `cd packaging/arch && makepkg -s` | `sudo pacman -U packguard-1.0.3-1-x86_64.pkg.tar.zst` |
-| Fedora, openSUSE Tumbleweed | `cp packguard-v1.0.3.tar.gz ~/rpmbuild/SOURCES/ && rpmbuild -ba packaging/rpm/packguard.spec` | `sudo dnf install packguard-1.0.3-1.*.rpm` (or `zypper install`) |
+| Debian 12/13 (and Ubuntu) | `cp -r packaging/debian debian && dpkg-buildpackage -b --no-sign` | `sudo apt install ../packguard_1.0.4-1_amd64.deb` |
+| Arch Linux | `cd packaging/arch && makepkg -s` | `sudo pacman -U packguard-1.0.4-1-x86_64.pkg.tar.zst` |
+| Fedora, openSUSE Tumbleweed | `cp packguard-v1.0.4.tar.gz ~/rpmbuild/SOURCES/ && rpmbuild -ba packaging/rpm/packguard.spec` | `sudo dnf install packguard-1.0.4-1.*.rpm` (or `zypper install`) |
 
 Every package:
 
@@ -111,7 +112,8 @@ packguard (supervisor; may run as root; never parses artifact content)
       container integrity analyzer
       AST script analyzer over manifest.script_entries (blobs re-hashed first)
       ELF hardening analyzer over manifest.elf_candidates (blobs re-hashed first)
-      filesystem / capability / supply-chain analyzer over the manifest
+      filesystem / capability / supply-chain analyzer over the manifest, with the
+      files the system runs by itself (blobs re-hashed first)
       → WorkerFindings batches (≤ 4 MiB each) + per-script coverage records + per-ELF summaries
       → supervisor re-validates (caps, digest binding, coverage, ELF summaries) → coverage gate → scorer
 
@@ -154,7 +156,12 @@ All container findings are bound to the SHA-256 of the scanned artifact, so `[[a
 Worker B analyses every entry of `manifest.script_entries`: Debian `preinst`, `postinst`, `prerm`, `postrm` and `config`; Arch `.INSTALL`; the `PKGBUILD` and top-level `*.install` files of a build directory. Scripts are parsed with [tree-sitter-bash](https://github.com/tree-sitter/tree-sitter-bash) under hard limits (4 MiB, 2 000 000 nodes, depth 256, 10 s, NUL bytes rejected). Every traversal is iterative, so adversarial nesting cannot overflow the stack. Detection runs on a normalised script model, not on text:
 
 * **Static deobfuscation.** Quote splitting (`b""a""s""h`, `'c''u''r''l'`), ANSI-C strings (`$'\x63\x75\x72\x6c'`), backslash-escaped names (`\c\u\r\l`), variables and concatenation (`a=cu; b=rl; $a$b`, `+=`, `local`, subshell scoping), `${x:offset:length}`, `${x/a/b}`, `${x#…}`, `${x,,}`, defaults for names the script never assigns (`${Z:-curl}`), brace expansion, and static evaluation of `echo`, `printf`, `base64`/`base32`/`openssl base64` decoding, `xxd -r -p`, `rev` and `tr` inside `$(…)`.
-* **Wrappers and nested code.** `sudo`, `env -S`, `nohup`, `timeout`, `nice`, `busybox`, `xargs`, `exec`, `command`, `setsid`, `chroot` and similar wrappers are unwrapped. Static code given to `eval`, `sh -c`, `su -c`, a here-document or a static or decoded pipeline into a shell is parsed and analysed as nested code (depth 3, 64 scripts, 1 MiB). An `eval` inside a `for` loop over literal words is analysed once per value (at most 64 combinations) when nothing in the script can change the loop variable first: no assignment, `read`, `printf -v`, function call, `trap`, nameref or `IFS` change (1.0.3). Nested code that cannot be analysed is itself reported.
+* **Wrappers and nested code.** `sudo`, `env -S`, `nohup`, `timeout`, `nice`, `busybox`, `xargs`, `exec`, `command`, `setsid`, `chroot` and similar wrappers are unwrapped. Static code given to `eval`, `sh -c`, `su -c`, `trap`, `at`, `find -exec sh -c`, `flock -c`, `setpriv`, `systemd-run`, `start-stop-daemon`, `tar --to-command` (1.0.4), a here-document or a static or decoded pipeline into a shell is parsed and analysed as nested code (depth 3, 64 scripts, 1 MiB). `su user`, `chroot dir` and `sudo -s` without a command count as shells (1.0.4). Code with values that are not known (`sh -c "curl $URL | sh"`) stays reported as computed code, and what is written in it is analysed too (1.0.4). An `eval` inside a `for` loop over literal words is analysed once per value (at most 64 combinations) when nothing in the script can change the loop variable first: no assignment, `read`, `printf -v`, function call, `trap`, nameref or `IFS` change (1.0.3). Nested code that cannot be analysed is itself reported.
+* **Every value a variable can have (1.0.4).** The model follows the text, so after `c=curl; if …; then c=true; fi` the variable is `true`. When an assignment is in a branch, a loop or a function, or a command such as `read` or `printf -v` writes the variable, the script is analysed again with the other values (at most 7), and what is worse with one of them is reported. Aliases are expanded next to the command as written, and the output of `echo`, `cat` and the like is not predicted when the script defines a function with that name.
+* **Commands whose words are somewhere else (1.0.4).** `get='curl -s URL'; $get | sh` is analysed like the same words in one place, and so is a command in the arguments of a function (`run() { "$@"; }`), of the script (`set --`) or of `sh -c`, in an array, in the words of a loop, in a here-document that is read line by line, in the input of `xargs`, behind `find -exec`, `systemd-run`, `start-stop-daemon` and the like, or behind a variable that may be empty (`$sudo curl …`); also when only a part of a value is known, and when the program has another name (`ln -s /usr/bin/curl x`, `/usr/bin/cur?`). The evidence says where it comes from: `[inside function run]`. `echo` and `printf` are read as dash prints them as well as Bash. Paths, modes and account names that a function gets as arguments are not looked at.
+* **Files that the script writes and runs (1.0.4).** `cat > "$f" <<'EOF' … EOF; sh "$f"` is code like the argument of `sh -c`: the text is analysed with every rule where the script runs it, however it gets into the file (`echo`, `printf`, `tee`, several appends, a function, a copy) and whatever runs it (`sh`, `.`, the file itself, `run-parts`, `BASH_ENV`). Text that a program such as `sed` changes first, and text that the script takes from its own comments (`sed -n 's/^#x //p' "$0" | sh`), is reported as computed code.
+* **Text for other programs (1.0.4).** Many programs run a command they are given: `make`, `vim -c`, `gdb`, `sed '1e …'`, `ssh`, a crontab, the shell's own arithmetic. PackGuard does not model them, so text that says `curl … | sh` or the like is reported wherever the script uses it, unless the script only prints it.
+* **Data flow (1.0.4).** What a script downloads or decodes is followed through pipes (also inside other pipes), substitutions, variables, here-documents, files, archives, file descriptors, functions and nested code to the command that executes it: `x=$(curl …); eval "$x"`, `curl -o "$t" …; chmod +x "$t"; "$t"`, `mkfifo f; cat f | sh | nc … > f`. Data that is only an argument is not reported as executed.
 * **Contexts.** PKGBUILD commands are attributed to top level, `prepare()`, `build()`, `check()`, `package()`, `pkgver()` or other functions; `.install` commands to the `pre_/post_install/upgrade/remove` hooks. Writes under `$pkgdir`/`$srcdir` are staging, not host changes; `$DPKG_ROOT` is the host root.
 
 ### Built-in detectors
@@ -163,10 +170,10 @@ Worker B analyses every entry of `manifest.script_entries`: Debian `preinst`, `p
 |---|---|---|
 | `AST-UNI-001` | critical | Bidi controls (U+202A–U+202E, U+2066–U+2069) and zero-width characters (U+200B–U+200D, U+FEFF after offset 0), with exact 1-based line and column (code points). Runs on every script, even one that cannot be parsed. |
 | `AST-OBF-001` | high/critical | Decode-to-exec: `base64 -d \| sh`, `xxd -r \| bash`, `rev \| sh`, `openssl enc -d \| sh`, `gzip -dc \| sh`, decoded `eval`, decoded files that are executed |
-| `AST-OBF-002` | high | Dynamic evaluation: `eval` of computed text, `source <(…)`, `sh -c "$x"`, a shell executing computed standard input, static code that cannot be analysed |
-| `AST-OBF-003` | low/medium/high | Inline interpreter code (`python3 -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`, interpreters fed by here-documents, `awk` with `system()`/`getline`/`/inet/`); high when the code is computed or uses process, socket or eval primitives |
+| `AST-OBF-002` | high | Dynamic evaluation: `eval` of computed text, `source <(…)`, `sh -c "$x"`, a shell executing computed standard input, static code that cannot be analysed, text of the script itself that it executes (1.0.4) |
+| `AST-OBF-003` | low/medium/high | Inline interpreter code (`python3 -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`, interpreters fed by here-documents, a program that the script writes to a file and runs (1.0.4; only when high), `awk` with `system()`/`getline`/`/inet/`); high when the code is computed or uses process, socket or eval primitives |
 | `AST-OBF-004` | medium | String literals ≥ 48 bytes from an encoding alphabet with Shannon entropy > 4.8 bits/char; hex and PKGBUILD checksum/key arrays (`sha256sums`, `b2sums`, `validpgpkeys`, …) are excluded. At most one finding per literal (1.0.1): base64/base32 blocks wrapped at 60, 64 or 76 columns are joined first and reported as `N lines, M encoded chars, H bits/char[, gzip\|xz\|zstd\|bzip2 header]` |
-| `AST-NET-001` | high, critical | `curl`, `wget`, `fetch`, `nc`/`ncat`/`socat`, `scp`/`sftp`/`aria2c` and similar fetchers, `rsync` to remote hosts, text browsers given a URL, `/dev/tcp`/`/dev/udp`, `dig`/`nslookup`/`host`/`drill` with computed names. Critical when the data reaches a shell or interpreter (pipe, `$(…)`, download-then-execute) or a socket gets a shell. In PKGBUILDs, network access anywhere outside `source=()` is reported. |
+| `AST-NET-001` | high, critical | `curl`, `wget`, `fetch`, `git clone`, `nc`/`ncat`/`socat`, `scp`/`sftp`/`aria2c` and similar fetchers, `rsync` to remote hosts, text browsers given a URL, `/dev/tcp`/`/dev/udp`, `dig`/`nslookup`/`host`/`drill` with computed names. Critical when the data reaches a shell or interpreter in any of the ways listed under "Data flow", or a socket gets a shell. High for text with such a command that another program may run (1.0.4). In PKGBUILDs, network access anywhere outside `source=()` is reported. |
 | `AST-PERSIST-007` | low…high | systemd: units and generators written or linked by the script, `systemctl link`/`set-default`, enabling units the package does not ship. `deb-systemd-helper`, `daemon-reload` and enabling units shipped in the payload stay silent. |
 
 ### Declarative rules
@@ -224,7 +231,9 @@ Each script (shell or Perl) yields at most 64 findings per rule (a final note co
 
 ### Parser differentials
 
-tree-sitter-bash does not parse every construct the way bash does. PackGuard verifies each tree before trusting it: missing or error nodes, line continuations, here-document delimiters and bodies, brace groups, variable names and command boundaries are checked against the source. A small set of repairs that bash treats identically (a space or `;` inserted where bash ends a command, `""` for a line continuation inside a word, `_` for the `[` and `]` of a glob in a plain word of a `[ ... ]` test since 1.0.3) is applied to a private copy and mapped back, so reported locations always refer to the original bytes. Anything the verifier cannot reconcile makes the script unanalysable, which trips the coverage gate (exit 2).
+tree-sitter-bash does not parse every construct the way bash does. PackGuard verifies each tree before trusting it: missing or error nodes, line continuations, here-document delimiters and bodies, brace groups, variable names, the ends of strings and backquotes, reserved words, redirections and command boundaries are checked against the source. Edits that bash treats identically (a space or `;` where bash ends a command, `""` for a line continuation inside a word, `_` for the brackets of a glob in a `[ ... ]` test) are applied to a private copy and mapped back, so reported locations always refer to the original bytes.
+
+Since 1.0.4 a script is read in up to three ways: as written with those repairs; with a longer list of edits for valid syntax the grammar rejects (`[ \( … \) -o … ]`, `case` without blanks, `( … ) then`, `for x do`, nested backquotes, …); and with the text of backquotes set aside and read separately. Every reading has to pass the same checks, and a tree with an error node is never accepted. Commands that the grammar silently took for text, such as `if ! { cmd; }`, `$(cmd)` at the start of an indented here-document line or `${x#$(cmd)}`, are seen or refused. Anything the verifier cannot reconcile makes the script unanalysable, which trips the coverage gate (exit 2). The unit tests compare the result with thousands of randomly generated scripts whose commands are known.
 
 ## ELF analysis
 
@@ -250,15 +259,47 @@ ELF findings are bound to the SHA-256 of the **binary member**, like script find
 | `FS-PERM-002` | high | world-writable files; world-writable directories without the sticky bit |
 | `FS-PERM-003` | medium / high | executables and `/etc` entries owned by a non-root user (high for UIDs ≥ 1000) or by a group that is not a static system group (high when group-writable) |
 | `FS-PATH-001` | high / critical | files dropped into `/etc/ld.so.preload`, `/etc/sudoers*`, `/etc/apt/apt.conf.d/` (command hooks), `/etc/pacman.d/hooks/`, `/etc/cron*`, `/var/spool/cron`, `/etc/pam.d/`, `/root/.ssh/`, `/home/` |
+| | critical / high / medium / info | since 1.0.4: what the files that the system runs by itself do (next section) |
 | `FS-CAP-001` | high / critical | file capabilities from `security.capability` pax records; critical for root-equivalent ones (`cap_sys_admin`, `cap_setuid`, `cap_setgid`, `cap_dac_override`, `cap_sys_ptrace`, `cap_sys_module`, `cap_chown`, `cap_fowner`, `cap_dac_read_search`, `cap_setpcap`, `cap_sys_rawio`, `cap_setfcap`, `cap_bpf`) |
 | `SUP-SRC-001` | medium / high | PKGBUILD `source=()` entries over plaintext http/ftp, from raw IP addresses or URL shorteners, or remote non-VCS files whose checksum is `SKIP` without a PGP signature (`.sig` + `validpgpkeys`) |
 | `SUP-META-001` | high | a package outside the family of `libc6`, `glibc`, `sudo`, `openssh-server`, `systemd`, `apt`, `pacman`, `dpkg` or `bash` that declares `Replaces`, `Provides` or `Conflicts` on it without an upper version bound (Debian `control`, `.PKGINFO`, PKGBUILD arrays including split `package_*()` functions) |
 
 The filesystem rules look at what is installed (a `.deb`'s `data.tar`, a `.pkg.tar.*` payload without its top-level metadata files), never at `.deb` control files or PKGBUILD build directories. Packages' own service files are expected: a cron job or APT hook whose name relates to the package, whose content runs a program the package ships, or that links into the package is not reported unless it downloads or pipes code into a shell; a PAM file is reported when it replaces a core stack (`common-*`, `system-auth`, `login`, `su`, `sudo`, `sshd`, …) from outside the owning packages or uses `pam_exec`, modules outside the system library directories or `auth sufficient pam_permit.so`; the owning families (`sudo*` for `/etc/sudoers`, cron implementations for `/etc/crontab`, the PAM and login packages for core PAM stacks) are exempt; static system groups (gid ≤ 100, e.g. `shadow` or `tty` on setgid helpers) are normal. Findings about regular files carry the member's SHA-256; findings about directories, links and package metadata carry the artifact's.
 
+### Files that the system runs after the installation (1.0.4)
+
+A package does not need an install script to run code as root. PackGuard reads these files and judges what they run:
+
+| Kind | Where | What is read |
+|---|---|---|
+| systemd services, sockets and drop-ins, system and user | every unit directory below `/usr/lib`, `/etc`, `/usr/share`, `/usr/local` and `/run`, `/etc/skel` | `Exec*=`, with systemd's own quoting and escapes, `Environment=` and the `EnvironmentFile=` of the package |
+| D-Bus services, desktop autostart | `/usr/share/dbus-1/`, `/etc/xdg/autostart/` | `Exec=` |
+| udev, modprobe, sysctl, acpid, ifupdown | `udev/rules.d`, `modprobe.d`, `sysctl.d`, `/etc/acpi/events/`, `/etc/network/interfaces.d/` | `RUN`, `PROGRAM`, `IMPORT{program}`; `install` and `remove`; `kernel.core_pattern=\|program` and the like; `action=`; `up`, `down`, … |
+| cron, anacron, logrotate | `/etc/cron*`, `/etc/logrotate.d/` | the commands and the scripts between `postrotate` and `endscript` |
+| APT, dpkg and pacman hooks | `apt.conf.d`, `dpkg.cfg.d`, `libalpm/hooks` | the commands |
+| Whole scripts | `/etc/init.d`, `cron.*`, `profile.d` and the other shell startup files, `update-motd.d`, NetworkManager, networkd-dispatcher, ifupdown, ppp and DHCP hooks, systemd generators, `system-sleep`, `system-shutdown`, kernel, initramfs, dracut, mkinitcpio and `grub.d` hooks, `Xsession.d`, `rc.local` | the script |
+
+* **Calls are followed.** A command is followed to the script of the same package it runs, sources or names, at any depth, also through links, `PATH`, `run-parts` and globs. `ExecStartPre=curl -o /tmp/x …` and `ExecStart=/tmp/x` are judged together. An install script leads to the package's scripts it runs in the same way: a clean `postinst` that calls `/usr/lib/x/setup` does not hide what `setup` does.
+* **Files that a script puts somewhere count too.** What a `postinst` writes (`cat > /etc/cron.d/x <<EOF`), and the files of the package that it copies, links or moves (`ln -s /usr/share/x/hook /etc/kernel/postinst.d/`, also through variables, loops, patterns and directories, `update-alternatives` and `systemctl enable FILE`), are read as if the package shipped them there: in one of these places, or when another script or a service runs them. So a `preinst` that writes a script and a `postinst` that runs it are judged together, and so are a job that stores a download and the service that runs it. The same holds for the package's scripts that an install script or a service runs.
+* **What cannot be followed is reported.** Decoded data that is put where it runs is critical, an archive or a compressed file that is unpacked there is high. When an install script copies files there in a way that is not followed (`find … -exec cp`, `tar | tar`, Perl), the package's files that it names are read, and one that downloads and runs code is high.
+* **Shell and Perl are analysed** with the analyzers for install scripts, but only results that mean the same in a daemon's helper scripts are reported:
+
+| Severity | Reported for |
+|---|---|
+| critical | downloaded or decoded data is executed, made executable, or stored where it runs; a shell on a network connection |
+| high | changes that install scripts are blocked for (sudo rules, accounts, UID 0, SSH keys, PAM, `ld.so.preload`, setuid programs, AppArmor or SELinux, …); a shell that executes the output of an unknown program; hidden Unicode; content refused because of its size, its nesting or a NUL byte |
+| medium | shell syntax that cannot be analysed next to signs of a download; a login script that edits its own user's startup files |
+| info | one note per package that lists files in other languages (Python, Ruby, csh, …): they are not analysed. A line such as `curl … \| sh` in them is still critical |
+
+* **The finding names the file with the code**, and the evidence says what runs it: `[run by systemd unit /usr/lib/systemd/system/x.service via /usr/lib/x/start]`, `[run by cron job /etc/cron.d/x that control/postinst writes]`, `[run by systemd unit … as /usr/lib/x/run that control/postinst installs]`. An allowlist entry is pinned to that file, so it expires when the script changes.
+* **Limits.** At most 2 048 files and 16 MiB per package, far above the largest package seen; more than that is itself a high finding. A payload file never causes exit code 2.
+* **Measured** on the 2 905 Ubuntu 24.04 packages that ship such files or run their own scripts in an install script. Ten that 1.0.3 allowed are now refused, all for what they do by design: five open a remote shell or run what they download (`epoptes-client`, `obs-worker`, `open-infrastructure-system-config`, `openrocket`, `rear`), four change the security of the system (`dropbear-initramfs`, `oar-common`, `oar-server`, and `man-db` in its own `postinst`), and the `postinst` of `mailman3-web` runs code that it puts together with the administrator's password. Three get a warning (`budgie-desktop-environment`, `byobu`, `dbconfig-common`). About one in eight gets the info note.
+
+What it cannot see is listed in [`SECURITY.md`](SECURITY.md) ("Residual risks").
+
 ### Output bounds
 
-Every analyzer has a fixed share of the worker's finding budget, checked at compile time against the IPC cap of 8192: container 5 × 256, scripts 4096, ELF 1024 (200 per rule), filesystem and supply chain 1024 (140 per rule). When a rule overflows, a more severe newcomer replaces the least severe kept finding, so the findings that decide the exit code are never dropped, and the last kept finding counts the omitted ones. The supervisor re-checks the per-category totals and the digest binding of every category: script and ELF findings must name their member and carry its digest, filesystem findings must name an installed entry, container findings must carry the artifact digest.
+Every analyzer has a fixed share of the worker's finding budget, checked at compile time against the IPC cap of 8192: container 5 × 256, scripts 4096, ELF 1024 (200 per rule), filesystem and supply chain 1024 (140 per rule). When a rule overflows, a more severe newcomer replaces the least severe kept finding, so the findings that decide the exit code are never dropped, and the last kept finding counts the omitted ones. The supervisor re-checks the per-category totals and the digest binding of every category: script and ELF findings must name their member and carry its digest, filesystem findings must name an installed entry (or, for `FS-PATH-001`, the install script that writes the file), container findings must carry the artifact digest.
 
 ## Package diff
 
@@ -266,7 +307,7 @@ Every analyzer has a fixed share of the worker's finding budget, checked at comp
 
 * **Two complete analyses.** Each package goes through Worker A and Worker B exactly like `packguard scan`, one after the other, each with its own workspace and workers. The coverage gate applies to both: content no analyzer verifies in *either* package (a Python maintainer script, unverifiable Perl, an unparsable script), or any container, sandbox or protocol failure of either run, fails the diff closed with exit 2, and the message names the package (`baseline (old) package: …` / `candidate (new) package: …`).
 * **No untrusted parsing in the supervisor.** The diff engine (`include/packguard/diff/diff_engine.hpp`) runs in the supervisor and reads only the two validated results: the manifests (now carrying the package relations Worker A parsed), the findings, the per-script coverage records, and one validated ELF summary per ELF member (classification and hardening weakness bits, reported by Worker B). It never opens an archive, script or ELF file.
-* **Finding delta.** Findings are matched by `(rule, member path, evidence)`, with what changes between builds removed from the evidence (source lines and columns, "N more occurrences omitted" notes, the package file name; ELF findings are matched by rule and member alone, because the ELF analyzer reports at most one finding per rule and binary). Payload text such as a download URL is never normalised. Each candidate finding is **added** (new), **escalated** (more severe than in the baseline) or **unchanged** (pre-existing, as severe or less); baseline findings without a counterpart are **resolved**.
+* **Finding delta.** Findings are matched by `(rule, member path, evidence)`, with what changes between builds removed from the evidence (source lines and columns, "N more occurrences omitted" notes, the package file name, which unit runs a script; ELF findings are matched by rule and member alone, because the ELF analyzer reports at most one finding per rule and binary). Payload text such as a download URL is never normalised. Each candidate finding is **added** (new), **escalated** (more severe than in the baseline) or **unchanged** (pre-existing, as severe or less); baseline findings without a counterpart are **resolved**.
 * **Exit code and verdict.** Only unsuppressed *added* and *escalated* findings set the exit code (0/10/20/30), the verdict and the risk score. Unchanged findings are pre-existing risks the operator already accepted with the baseline; they stay in every report, marked, but do not count. The allowlist works as for scans: a pin on the new member's digest suppresses a finding of the new version.
 * **Attack-surface delta.** Install-time scripts added, removed or modified (SHA-256, analyzer); setuid/setgid bits and file capabilities gained; world-writable entries added; persistence locations added or modified; ELF objects added, removed or rebuilt; ELF hardening regressions; package name, architecture, version order and relations (`Depends`, `Pre-Depends`, `Recommends`, `Suggests`, `Enhances`, `Breaks`, `Conflicts`, `Replaces`, `Provides`; Arch `depend`, `optdepend`, `conflict`, `provides`, `replaces`). Versions are ordered with dpkg's and libalpm's algorithms.
 
@@ -274,8 +315,8 @@ Every analyzer has a fixed share of the worker's finding budget, checked at comp
 |---|---|---|
 | `DIFF-ELF-001` | high (critical if privileged) | a binary that lost NX (an executable stack or a writable+executable segment appeared), lost PIE, or whose library search path became dangerous |
 | | medium (high if privileged) | lost RELRO, lost BIND_NOW (privileged executables), or no longer a Linux userland object the hardening rules can check |
-| `DIFF-PERSIST-001` | medium | a new dynamic-linker, sudo, PAM configuration, SSH, polkit, package-manager hook, repository/key, shell-startup, login, udev, kernel-module, sysctl, binfmt or systemd-generator location |
-| | low | a new systemd unit or preset, init script, cron job, tmpfiles rule, logrotate script, D-Bus service, desktop autostart, network hook or PAM module |
+| `DIFF-PERSIST-001` | medium | a new dynamic-linker, sudo, PAM configuration, SSH, polkit, package-manager hook, repository/key, shell-startup, login, udev, kernel-module, sysctl, binfmt or systemd-generator location; since 1.0.4 also boot-loader, kernel, initramfs, sleep and shutdown hooks |
+| | low | a new systemd unit or preset, init script, cron job, tmpfiles rule, logrotate script, D-Bus service, desktop autostart, network or power event hook or PAM module; since 1.0.4 also other content in an existing file that the system runs |
 | `DIFF-SCRIPT-001` | low | a new install-time script, or a script whose interpreter changed (shell ↔ perl) |
 | `DIFF-META-001` | medium | the package name or architecture changed: not an upgrade of the same package |
 | `DIFF-META-002` | medium (low for a repackaging) | a downgrade (rollback), or the same version with other content (low when only the archive bytes differ and every member is identical) |
@@ -365,6 +406,9 @@ cmake --build build-fuzz
 ./build-fuzz/fuzz/fuzz_elf_analyzer       -max_total_time=600 -max_len=262144 elf-seeds/
 # Perl analyzer: first byte selects small limits (bit 0), no Bash grammar (bit 1), env #! (bit 2)
 ./build-fuzz/fuzz/fuzz_perl_analyzer      -max_total_time=600 perl-seeds/
+# files the system runs, and shell scripts compared with their own commands (1.0.4)
+./build-fuzz/fuzz/fuzz_autorun            -max_total_time=600 -max_len=4096
+./build-fuzz/fuzz/fuzz_shell_reading      -max_total_time=600 -max_len=400
 # diff path: first byte selects version ordering (0), relation parsing (1) or the diff engine (2)
 ./build-fuzz/fuzz/fuzz_diff_engine        -max_total_time=600
 ```
@@ -452,7 +496,7 @@ An entry suppresses a finding only if **both** `rule_id` and the full `sha256` m
 
 **Pin every entry by `sha256` and `package_name`.** Never approve a package by its name alone: the name is metadata that whoever builds the package controls, so the format has no name-only entries and no tooling should emulate them.
 
-**Regenerate digests after every security update.** A rebuilt package (a Debian DSA, a new Arch `pkgrel`) has new digests, so its findings return until the new build is reviewed. This matters for **fresh installs** of packages that install setuid programs (sudo, passwd, mount, …): their HIGH findings block unattended runs unless a site pre-approves them, and those entries must be regenerated from the new package's JSON report after each update. **Upgrades** through the hooks need none of this while the package manager keeps the installed version's package file (APT: `Binary::apt::APT::Keep-Downloaded-Packages "true";` for the `apt` command, and no `clean`/`autoclean` of `/var/cache/apt/archives`; pacman keeps installed versions in its cache by default). The hook then compares the new version with the installed one, and findings present in both do not block. [`docs/allowlist.md`](docs/allowlist.md) has the procedure and a `jq` recipe.
+**Regenerate digests after every security update.** A rebuilt package (a Debian DSA, a new Arch `pkgrel`) has new digests, so its findings return until the new build is reviewed. This matters for **fresh installs** of packages that install setuid programs (sudo, passwd, mount, …): their HIGH findings block unattended runs unless a site pre-approves them, and those entries must be regenerated from the new package's JSON report after each update. **Upgrades** through the hooks need none of this while the package manager keeps the installed version's package file (APT: `Binary::apt::APT::Keep-Downloaded-Packages "true";` for the `apt` command, and no `clean`/`autoclean` of `/var/cache/apt/archives`; pacman keeps installed versions in its cache by default). The hook then compares the new version with the installed one, and findings present in both do not block. [`docs/allowlist.md`](docs/allowlist.md) has the procedure and a `jq` recipe, and [`docs/servers.md`](docs/servers.md) the setup for servers with unattended upgrades, including how to fill the cache once for the packages that are already installed.
 
 Script findings (`AST-*` and custom rules), ELF findings (`ELF-*`) and filesystem findings about regular files (`FS-*`) are bound to the SHA-256 of the member they were found in, which every report prints (`sha256` in the terminal report, `artifact_sha256` in JSON). Pin that digest, not the package's:
 
@@ -485,7 +529,7 @@ PackGuard 1.0.0 freezes the interfaces that allowlists, dashboards, scripts and 
 * **Exit codes** (`0`, `1`, `2`, `10`, `20`, `30`, and the `scan-hook` decision codes) and the **error codes** of JSON error reports keep their meaning.
 * **Configuration formats**: policy, allowlist and rule-pack `schema_version = 1` files valid for 1.0.0 stay valid with the same meaning.
 
-1.0.1, 1.0.2 and 1.0.3 keep all of these. 1.0.1 changed what some rules report and how repeated findings of one rule are scored; 1.0.2 changed the name and the order check of the APT hook; 1.0.3 changed how the shell analyzer parses globs in tests and models `eval` in loops over literal words (see [`CHANGELOG.md`](CHANGELOG.md)). Supported versions: 1.0.3 receives security fixes; 1.0.0 to 1.0.2 users should upgrade (see `SECURITY.md`).
+1.0.1 to 1.0.4 keep all of these. 1.0.1 changed what some rules report and how repeated findings of one rule are scored; 1.0.2 changed the name and the order check of the APT hook; 1.0.3 changed how the shell analyzer parses globs in tests and models `eval` in loops over literal words; 1.0.4 reads the files the system runs after the installation, reads more shell syntax and closes ways to hide commands from the shell analyzer (see [`CHANGELOG.md`](CHANGELOG.md)). Supported versions: 1.0.4 receives security fixes; 1.0.0 to 1.0.3 users should upgrade (see `SECURITY.md`).
 
 `tests/data/frozen/` holds the registries (schema digest, identifiers, error codes) that the unit tests compare with the build, so a change can only happen as a deliberate, reviewed edit.
 
@@ -505,8 +549,9 @@ include/packguard/sandbox/       Privilege drop, IPC, rlimits, namespaces, Landl
                                  worker manager, sandboxed analysis backend
 include/packguard/ingestion/     Magic bytes, PackageManifest, libarchive readers, bomb guard,
                                  file capability decoding
-include/packguard/analyzers/     Container integrity analyzer; Bash AST wrapper, script model,
-                                 text scanning, AST script analyzer; ELF hardening analyzer;
+include/packguard/analyzers/     Container integrity analyzer; Bash AST wrapper, script model, data
+                                 flow, text scanning, AST script analyzer; files the system
+                                 runs (autorun); Perl analyzer; ELF hardening analyzer;
                                  filesystem/capability/supply-chain analyzer; finding budget
 include/packguard/diff/          Package diff engine (finding delta, attack surface, DIFF-* rules),
                                  dpkg/libalpm version ordering
@@ -517,7 +562,8 @@ src/                             Implementations, CLI (src/cli), main
 config/policy.toml               Documented default policy
 config/allowlist.toml            Documented (empty) administrator allowlist
 examples/                        Site examples (never active by default): rules.d packs, allowlist
-docs/                            Operational guides: allowlist, site rule packs, upgrading to 1.0.1 and 1.0.2
+docs/                            Operational guides: servers, allowlist, site rule packs, upgrading
+                                 to 1.0.1, 1.0.2 and 1.0.4
 CHANGELOG.md                     Release notes
 packaging/hooks/                 APT and pacman hook templates (*.in, configure_file()) and their
                                  renderings for the prefix /usr
@@ -536,8 +582,8 @@ tests/install                    Release checks: DESTDIR layout, manual pages, d
 tests/data/frozen                v1.0 registries: schema digest, rule identifiers, error codes
 tests/integration                Real sandboxed workers, backend over the corpus, pipeline
 tests/corpus                     Reproducible synthetic adversarial corpus (libarchive writer)
-tests/data/calibration           Calibration suite (1.0.1, extended in 1.0.3): fixtures.toml (39
-                                 fixtures) and the expected.tsv oracle (46 CTests
+tests/data/calibration           Calibration suite (1.0.1, extended since): fixtures.toml (109
+                                 fixtures) and the expected.tsv oracle (116 CTests
                                  calibration.<fixture>.<config>)
 tests/calibration, tests/tools   Calibration payload ELF, fixture generator and row checker
 tests/tools/script_probe.cpp     Unsandboxed developer tools for false-positive sweeps (not installed)

@@ -174,8 +174,9 @@ endif()
 # documentation: they go to DOCDIR/examples, never into the configuration
 # directory, so none of them is active until an administrator copies it.
 # 1.0.2: the upgrade notes for the APT hook order fix.
-set(PACKGUARD_DOC_GUIDES docs/allowlist.md docs/site-rule-packs.md docs/upgrading-to-1.0.1.md
-                         docs/upgrading-to-1.0.2.md)
+set(PACKGUARD_DOC_GUIDES docs/allowlist.md docs/servers.md docs/site-rule-packs.md
+                         docs/upgrading-to-1.0.1.md docs/upgrading-to-1.0.2.md
+                         docs/upgrading-to-1.0.4.md)
 set(PACKGUARD_EXAMPLE_RULE_PACKS examples/rules.d/50-site-ssh-key-exfil.toml
                                  examples/rules.d/51-site-statoverride-setuid.toml)
 if(PACKGUARD_INSTALL_DOCS)
